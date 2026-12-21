@@ -38,8 +38,10 @@ jobs:
       - name: Run release tests
         run: cargo test --workspace --release --locked
 
-      - name: Run comparator self-tests
-        run: python3 -B tools/compat/test_comparator.py -v
+      - name: Run comparator and partial PHPT self-tests
+        run: |
+          python3 -B tools/compat/test_comparator.py -v
+          python3 -B tools/compat/test_phpt.py -v
 
       - name: Verify PHP-less binary execution on Stage 1 cases
         run: |

@@ -11,22 +11,68 @@ pub struct Token {
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     InlineHtml(Vec<u8>),
+    // Keywords
     Echo,
+    True,
+    False,
+    Null,
+    If,
+    ElseIf,
+    Else,
+    While,
+    Do,
+    For,
+    Switch,
+    Case,
+    Default,
+    Break,
+    Continue,
+    Exit,
+    LogicalAndWord, // and
+    LogicalOrWord,  // or
+    // Literals & identifiers
     Int(i64),
     Float(f64),
     Bytes(Vec<u8>),
     Variable(Vec<u8>),
     Ident(Vec<u8>),
-    Assign,    // =
-    Plus,      // +
-    Minus,     // -
-    Star,      // *
-    Dot,       // .
-    LParen,    // (
-    RParen,    // )
-    Comma,     // ,
-    Semicolon, // ;
-    CloseTag,  // ?>
+    // Operators & punctuation
+    Assign,        // =
+    PlusAssign,    // +=
+    MinusAssign,   // -=
+    StarAssign,    // *=
+    SlashAssign,   // /=
+    PercentAssign, // %=
+    DotAssign,     // .=
+    Plus,          // +
+    Minus,         // -
+    Star,          // *
+    Slash,         // /
+    Percent,       // %
+    Dot,           // .
+    PlusPlus,      // ++
+    MinusMinus,    // --
+    EqEq,          // ==
+    NotEq,         // != or <>
+    EqEqEq,        // ===
+    NotEqEq,       // !==
+    Lt,            // <
+    Lte,           // <=
+    Gt,            // >
+    Gte,           // >=
+    AndAnd,        // &&
+    OrOr,          // ||
+    Bang,          // !
+    Question,      // ?
+    Colon,         // :
+    At,            // @
+    LParen,        // (
+    RParen,        // )
+    LBrace,        // {
+    RBrace,        // }
+    Comma,         // ,
+    Semicolon,     // ;
+    CloseTag,      // ?>
     Eof,
 }
 
@@ -35,6 +81,23 @@ impl TokenKind {
         match self {
             Self::InlineHtml(_) => "inline HTML".to_string(),
             Self::Echo => "token \"echo\"".to_string(),
+            Self::True => "identifier \"true\"".to_string(),
+            Self::False => "identifier \"false\"".to_string(),
+            Self::Null => "identifier \"null\"".to_string(),
+            Self::If => "token \"if\"".to_string(),
+            Self::ElseIf => "token \"elseif\"".to_string(),
+            Self::Else => "token \"else\"".to_string(),
+            Self::While => "token \"while\"".to_string(),
+            Self::Do => "token \"do\"".to_string(),
+            Self::For => "token \"for\"".to_string(),
+            Self::Switch => "token \"switch\"".to_string(),
+            Self::Case => "token \"case\"".to_string(),
+            Self::Default => "token \"default\"".to_string(),
+            Self::Break => "token \"break\"".to_string(),
+            Self::Continue => "token \"continue\"".to_string(),
+            Self::Exit => "token \"exit\"".to_string(),
+            Self::LogicalAndWord => "token \"and\"".to_string(),
+            Self::LogicalOrWord => "token \"or\"".to_string(),
             Self::Int(n) => format!("integer \"{n}\""),
             Self::Float(f) => format!("floating-point number \"{f}\""),
             Self::Bytes(_) => "string literal".to_string(),
@@ -43,12 +106,38 @@ impl TokenKind {
             }
             Self::Ident(name) => format!("identifier \"{}\"", String::from_utf8_lossy(name)),
             Self::Assign => "token \"=\"".to_string(),
+            Self::PlusAssign => "token \"+=\"".to_string(),
+            Self::MinusAssign => "token \"-=\"".to_string(),
+            Self::StarAssign => "token \"*=\"".to_string(),
+            Self::SlashAssign => "token \"/=\"".to_string(),
+            Self::PercentAssign => "token \"%=\"".to_string(),
+            Self::DotAssign => "token \".=\"".to_string(),
             Self::Plus => "token \"+\"".to_string(),
             Self::Minus => "token \"-\"".to_string(),
             Self::Star => "token \"*\"".to_string(),
+            Self::Slash => "token \"/\"".to_string(),
+            Self::Percent => "token \"%\"".to_string(),
             Self::Dot => "token \".\"".to_string(),
+            Self::PlusPlus => "token \"++\"".to_string(),
+            Self::MinusMinus => "token \"--\"".to_string(),
+            Self::EqEq => "token \"==\"".to_string(),
+            Self::NotEq => "token \"!=\"".to_string(),
+            Self::EqEqEq => "token \"===\"".to_string(),
+            Self::NotEqEq => "token \"!==\"".to_string(),
+            Self::Lt => "token \"<\"".to_string(),
+            Self::Lte => "token \"<=\"".to_string(),
+            Self::Gt => "token \">\"".to_string(),
+            Self::Gte => "token \">=\"".to_string(),
+            Self::AndAnd => "token \"&&\"".to_string(),
+            Self::OrOr => "token \"||\"".to_string(),
+            Self::Bang => "token \"!\"".to_string(),
+            Self::Question => "token \"?\"".to_string(),
+            Self::Colon => "token \":\"".to_string(),
+            Self::At => "token \"@\"".to_string(),
             Self::LParen => "token \"(\"".to_string(),
             Self::RParen => "token \")\"".to_string(),
+            Self::LBrace => "token \"{\"".to_string(),
+            Self::RBrace => "token \"}\"".to_string(),
             Self::Comma => "token \",\"".to_string(),
             Self::Semicolon => "token \";\"".to_string(),
             Self::CloseTag => "token \"?>\"".to_string(),
@@ -89,7 +178,6 @@ impl<'a> Lexer<'a> {
                 if self.starts_with(b"?>") {
                     let start = self.pos;
                     self.pos += 2;
-                    // PHP strips a single trailing newline directly following `?>`.
                     if self.starts_with(b"\r\n") {
                         self.pos += 2;
                     } else if matches!(self.peek(), Some(b'\n' | b'\r')) {
@@ -137,7 +225,6 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    /// Match case-insensitive `<?php` followed by whitespace or EOF.
     fn match_open_tag(&self) -> Option<usize> {
         let rest = &self.bytes[self.pos..];
         if rest.len() < 5 {
@@ -167,7 +254,6 @@ impl<'a> Lexer<'a> {
             }
             if self.starts_with(b"//") || self.starts_with(b"#") {
                 if self.starts_with(b"#[") {
-                    // Attribute syntax starts with `#[`; leave for parser/future milestones.
                     break;
                 }
                 while self.pos < self.bytes.len() {
@@ -207,85 +293,177 @@ impl<'a> Lexer<'a> {
     fn lex_php_token(&mut self) -> Result<Token, Diagnostic> {
         let start = self.pos;
         let b = self.bytes[self.pos];
-        match b {
+        let kind = match b {
             b'=' => {
-                self.pos += 1;
-                Ok(Token {
-                    kind: TokenKind::Assign,
-                    span: Span::new(start, self.pos),
-                })
+                if self.starts_with(b"===") {
+                    self.pos += 3;
+                    TokenKind::EqEqEq
+                } else if self.starts_with(b"==") {
+                    self.pos += 2;
+                    TokenKind::EqEq
+                } else {
+                    self.pos += 1;
+                    TokenKind::Assign
+                }
+            }
+            b'!' => {
+                if self.starts_with(b"!==") {
+                    self.pos += 3;
+                    TokenKind::NotEqEq
+                } else if self.starts_with(b"!=") {
+                    self.pos += 2;
+                    TokenKind::NotEq
+                } else {
+                    self.pos += 1;
+                    TokenKind::Bang
+                }
             }
             b'+' => {
-                self.pos += 1;
-                Ok(Token {
-                    kind: TokenKind::Plus,
-                    span: Span::new(start, self.pos),
-                })
+                if self.starts_with(b"++") {
+                    self.pos += 2;
+                    TokenKind::PlusPlus
+                } else if self.starts_with(b"+=") {
+                    self.pos += 2;
+                    TokenKind::PlusAssign
+                } else {
+                    self.pos += 1;
+                    TokenKind::Plus
+                }
             }
             b'-' => {
-                self.pos += 1;
-                Ok(Token {
-                    kind: TokenKind::Minus,
-                    span: Span::new(start, self.pos),
-                })
+                if self.starts_with(b"--") {
+                    self.pos += 2;
+                    TokenKind::MinusMinus
+                } else if self.starts_with(b"-=") {
+                    self.pos += 2;
+                    TokenKind::MinusAssign
+                } else {
+                    self.pos += 1;
+                    TokenKind::Minus
+                }
             }
             b'*' => {
-                self.pos += 1;
-                Ok(Token {
-                    kind: TokenKind::Star,
-                    span: Span::new(start, self.pos),
-                })
+                if self.starts_with(b"*=") {
+                    self.pos += 2;
+                    TokenKind::StarAssign
+                } else {
+                    self.pos += 1;
+                    TokenKind::Star
+                }
+            }
+            b'/' => {
+                if self.starts_with(b"/=") {
+                    self.pos += 2;
+                    TokenKind::SlashAssign
+                } else {
+                    self.pos += 1;
+                    TokenKind::Slash
+                }
+            }
+            b'%' => {
+                if self.starts_with(b"%=") {
+                    self.pos += 2;
+                    TokenKind::PercentAssign
+                } else {
+                    self.pos += 1;
+                    TokenKind::Percent
+                }
             }
             b'.' => {
+                if self.starts_with(b".=") {
+                    self.pos += 2;
+                    TokenKind::DotAssign
+                } else {
+                    self.pos += 1;
+                    TokenKind::Dot
+                }
+            }
+            b'<' => {
+                if self.starts_with(b"<=") {
+                    self.pos += 2;
+                    TokenKind::Lte
+                } else if self.starts_with(b"<>") {
+                    self.pos += 2;
+                    TokenKind::NotEq
+                } else {
+                    self.pos += 1;
+                    TokenKind::Lt
+                }
+            }
+            b'>' => {
+                if self.starts_with(b">=") {
+                    self.pos += 2;
+                    TokenKind::Gte
+                } else {
+                    self.pos += 1;
+                    TokenKind::Gt
+                }
+            }
+            b'&' if self.starts_with(b"&&") => {
+                self.pos += 2;
+                TokenKind::AndAnd
+            }
+            b'|' if self.starts_with(b"||") => {
+                self.pos += 2;
+                TokenKind::OrOr
+            }
+            b'?' => {
                 self.pos += 1;
-                Ok(Token {
-                    kind: TokenKind::Dot,
-                    span: Span::new(start, self.pos),
-                })
+                TokenKind::Question
+            }
+            b':' => {
+                self.pos += 1;
+                TokenKind::Colon
+            }
+            b'@' => {
+                self.pos += 1;
+                TokenKind::At
             }
             b'(' => {
                 self.pos += 1;
-                Ok(Token {
-                    kind: TokenKind::LParen,
-                    span: Span::new(start, self.pos),
-                })
+                TokenKind::LParen
             }
             b')' => {
                 self.pos += 1;
-                Ok(Token {
-                    kind: TokenKind::RParen,
-                    span: Span::new(start, self.pos),
-                })
+                TokenKind::RParen
+            }
+            b'{' => {
+                self.pos += 1;
+                TokenKind::LBrace
+            }
+            b'}' => {
+                self.pos += 1;
+                TokenKind::RBrace
             }
             b',' => {
                 self.pos += 1;
-                Ok(Token {
-                    kind: TokenKind::Comma,
-                    span: Span::new(start, self.pos),
-                })
+                TokenKind::Comma
             }
             b';' => {
                 self.pos += 1;
-                Ok(Token {
-                    kind: TokenKind::Semicolon,
-                    span: Span::new(start, self.pos),
-                })
+                TokenKind::Semicolon
             }
-            b'"' => self.lex_double_quoted_string(),
-            b'\'' => self.lex_single_quoted_string(),
-            b'$' => self.lex_variable(),
-            b'0'..=b'9' => self.lex_number(),
-            c if is_ident_start(c) => Ok(self.lex_ident_or_keyword()),
-            other => Err(self.parse_error(
-                format!("syntax error, unexpected character 0x{other:02x}"),
-                start,
-            )),
-        }
+            b'"' => return self.lex_double_quoted_string(),
+            b'\'' => return self.lex_single_quoted_string(),
+            b'$' => return self.lex_variable(),
+            b'0'..=b'9' => return self.lex_number(),
+            c if is_ident_start(c) => return Ok(self.lex_ident_or_keyword()),
+            other => {
+                return Err(self.parse_error(
+                    format!("syntax error, unexpected character 0x{other:02x}"),
+                    start,
+                ));
+            }
+        };
+        Ok(Token {
+            kind,
+            span: Span::new(start, self.pos),
+        })
     }
 
     fn lex_variable(&mut self) -> Result<Token, Diagnostic> {
         let start = self.pos;
-        self.pos += 1; // consume `$`
+        self.pos += 1;
         let name_start = self.pos;
         match self.peek() {
             Some(c) if is_ident_start(c) => {
@@ -311,6 +489,40 @@ impl<'a> Lexer<'a> {
         let slice = &self.bytes[start..self.pos];
         let kind = if slice.eq_ignore_ascii_case(b"echo") {
             TokenKind::Echo
+        } else if slice.eq_ignore_ascii_case(b"true") {
+            TokenKind::True
+        } else if slice.eq_ignore_ascii_case(b"false") {
+            TokenKind::False
+        } else if slice.eq_ignore_ascii_case(b"null") {
+            TokenKind::Null
+        } else if slice.eq_ignore_ascii_case(b"if") {
+            TokenKind::If
+        } else if slice.eq_ignore_ascii_case(b"elseif") {
+            TokenKind::ElseIf
+        } else if slice.eq_ignore_ascii_case(b"else") {
+            TokenKind::Else
+        } else if slice.eq_ignore_ascii_case(b"while") {
+            TokenKind::While
+        } else if slice.eq_ignore_ascii_case(b"do") {
+            TokenKind::Do
+        } else if slice.eq_ignore_ascii_case(b"for") {
+            TokenKind::For
+        } else if slice.eq_ignore_ascii_case(b"switch") {
+            TokenKind::Switch
+        } else if slice.eq_ignore_ascii_case(b"case") {
+            TokenKind::Case
+        } else if slice.eq_ignore_ascii_case(b"default") {
+            TokenKind::Default
+        } else if slice.eq_ignore_ascii_case(b"break") {
+            TokenKind::Break
+        } else if slice.eq_ignore_ascii_case(b"continue") {
+            TokenKind::Continue
+        } else if slice.eq_ignore_ascii_case(b"exit") || slice.eq_ignore_ascii_case(b"die") {
+            TokenKind::Exit
+        } else if slice.eq_ignore_ascii_case(b"and") {
+            TokenKind::LogicalAndWord
+        } else if slice.eq_ignore_ascii_case(b"or") {
+            TokenKind::LogicalOrWord
         } else {
             TokenKind::Ident(slice.to_vec())
         };
@@ -357,7 +569,7 @@ impl<'a> Lexer<'a> {
 
     fn lex_single_quoted_string(&mut self) -> Result<Token, Diagnostic> {
         let start = self.pos;
-        self.pos += 1; // opening `'`
+        self.pos += 1;
         let mut out = Vec::new();
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
@@ -388,7 +600,7 @@ impl<'a> Lexer<'a> {
 
     fn lex_double_quoted_string(&mut self) -> Result<Token, Diagnostic> {
         let start = self.pos;
-        self.pos += 1; // opening `"`
+        self.pos += 1;
         let mut out = Vec::new();
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];

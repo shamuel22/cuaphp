@@ -42,6 +42,15 @@ impl Diagnostic {
         }
     }
 
+    pub fn warning(message: impl Into<String>, path: Option<PathBuf>, line: Option<u32>) -> Self {
+        Self {
+            kind: DiagnosticKind::Warning,
+            message: message.into(),
+            path,
+            location: line.map(|l| LineCol { line: l, col: 1 }),
+        }
+    }
+
     pub fn runtime_error(
         message: impl Into<String>,
         path: Option<PathBuf>,

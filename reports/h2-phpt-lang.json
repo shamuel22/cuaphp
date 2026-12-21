@@ -1,0 +1,55 @@
+{
+  "adapter": "partial-phpt (TEST/FILE/EXPECT only)",
+  "php_version": "8.5.14",
+  "php_sha256": "20b0ccb22d91001b18ce1616d10160ca186d2f435ad09746cfeac0555c25ba86",
+  "php_src_commit": "190cfe4561e2cb241c255bb77e81eb51312faf2b",
+  "candidate_sha256": "2a432468e40aa1605d254b6ea85a6183eda2fb7b6a123714fa768db9773011cc",
+  "total": 6,
+  "passed": 6,
+  "ref_only": 0,
+  "issues": 0,
+  "cases": [
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/001.phpt",
+      "title": "Simple If condition test",
+      "status": "PASS",
+      "sha256": "14a5aa607a33beab0a35ab1551958b3a32ee5440db4878367b3e9186ae239128",
+      "relative": "tests/lang/001.phpt"
+    },
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/002.phpt",
+      "title": "Simple While Loop Test",
+      "status": "PASS",
+      "sha256": "94617158225f3e50e4537fb40b1a18505440aae065c9626cfa92e159bcd4b7c2",
+      "relative": "tests/lang/002.phpt"
+    },
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/003.phpt",
+      "title": "Simple Switch Test",
+      "status": "PASS",
+      "sha256": "a6489b9ed12733649d8f4854ade2ec8171e4955dbf81fb12ee7eb8466fd57555",
+      "relative": "tests/lang/003.phpt"
+    },
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/004.phpt",
+      "title": "Simple If/Else Test",
+      "status": "PASS",
+      "sha256": "7ead3cea5dfb55db0b3031598d7b3196de95d1f043dac4ce39532e53af2c69de",
+      "relative": "tests/lang/004.phpt"
+    },
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/005.phpt",
+      "title": "Simple If/ElseIf/Else Test",
+      "status": "PASS",
+      "sha256": "8a959d20f7ec434033831c962f9302ca23ebd3b424ac0595f6bd239f7bbc1e48",
+      "relative": "tests/lang/005.phpt"
+    },
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/006.phpt",
+      "title": "Nested If/ElseIf/Else Test",
+      "status": "PASS",
+      "sha256": "1e4a4580d0c4420c2f39adfdc93573be52b008ed481072e8bf48fb87c7188830",
+      "relative": "tests/lang/006.phpt"
+    }
+  ]
+}

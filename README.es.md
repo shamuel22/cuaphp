@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/logo.png" alt="Mascota de PHPX" width="144"></p>
 
-<h1 align="center">PHPX — PHP Next-Generation Runtime</h1>
+<h1 align="center">PHP Next-Generation Runtime</h1>
 
 <h3 align="center">El PHP que conoces. Una nueva forma de ejecutarlo.</h3>
 
@@ -156,7 +156,7 @@ La validación incluirá errores, efectos secundarios, estados de salida, integr
 <table width="100%">
   <tr>
     <th colspan="6" align="center">
-      <h2>PHPX — PHP Next-Generation Runtime</h2>
+      <h2>PHP Next-Generation Runtime</h2>
       <p>Compatibilidad con PHP y Composer</p>
     </th>
   </tr>
