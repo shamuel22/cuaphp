@@ -4,7 +4,7 @@
 
 - **Active milestone:** Claude Opus audit P0 and high-impact P1 fixes complete — next: **remaining engine contracts (user classes extending `Exception`, `include` scope sharing, destructuring) & H7**
 - **Session date:** 2026-12-21
-- **Last verified commit:** Opus P1 commit on branch `fix/opus-audit-p1` (prior commit: `5c960fd`)
+- **Last verified commit:** merged `main` (`phpinfo()` + Claude Opus 5.6 P0/P1 audit fixes from `2e81d73`)
 - **What works (with evidence):**
   - **20 honest built-in PHP modules (`phpx -m`):** `Core`, `ctype`, `date`, `dom`, `fileinfo`, `filter`, `hash`, `json`, `mbstring`, `pcre` (`libpcre2-8`), `PDO`, `pdo_pgsql` (safe-Rust wire v3.0), `pdo_sqlite` (`libsqlite3`), `Reflection`, `session`, `SPL`, `standard`, `tokenizer`, `xml`, `zlib` (`libz`).
   - **Engine hooks & modern syntax:** `static function`/`static fn`, casts `(int)`/`(float)`/`(string)`/`(bool)`/`(array)`/`(object)`, bitwise ops (`&`, `|`, `^`, `~`, `<<`, `>>`), `**`, `<=>`, `?:`, `??=`, heredoc/nowdoc, hex/bin/oct/sci numbers, shebang `#!`, `<?=`, `const`, `ob_start`/`ob_get_clean`, `ArrayAccess`, `Countable`, `__toString()`, `JsonSerializable`, `__invoke()`, `IteratorAggregate`.
@@ -15,8 +15,9 @@
     - SQLite FFI `c_int::try_from` length guard (closing >2 GiB UB) and last-statement `changes` accuracy.
     - PDO UTF-8 safe SQL placeholder scanner (comments, quoted identifiers, `??`, `::`) + `SQLSTATE[HY093]` on missing bindings + `PDO::quote()`.
     - `json_encode` visibility filtering (never leaks `private`/`protected` properties), static method visibility enforcement, array copy refcount-1 alias unwrapping, `InvalidArgumentException` -> `LogicException` hierarchy, and `str_repeat`/`range` allocation bounds.
-  - **Opus audit P1 round:** see the `Fixed` section of `CHANGELOG.md`; regression tests in `tests/h7_opus_audit_p1.rs`.
-  - **Verification:** `69/69` Rust workspace tests PASS (release), `20/20` Stage 4 differential PASS, `10/10` HTTP/PDO Invoice parity vs PHP `8.5.14` PASS, and all `5/5` Brief §8 Invoice scenarios PASS on SQLite & real PostgreSQL 18. The official `php-src/run-tests.php` subset (`10/10` at `5c960fd`) was not rerun this round.
+  - **Built-in `phpinfo()`:** CLI plain-text and HTTP HTML renderer (`src/phpinfo.rs`, `examples/phpinfo/index.php`, `tests/phpinfo.rs`) with `INFO_*` constants, output buffering support, embedded PHPX logo, and strict HTML escaping on live superglobals.
+  - **Opus 5.6 audit P0/P1 round:** see the `Fixed` section of `CHANGELOG.md`; 25 regression tests in `tests/h7_opus_audit_p1.rs` (zero-leak heap checks + PHP 8.5 golden outputs).
+  - **Verification:** `71/71` Rust workspace tests PASS (release), `20/20` Stage 4 differential PASS, `10/10` official `php-src/run-tests.php` PASS, `10/10` HTTP/PDO Invoice parity vs PHP `8.5.14` PASS, and all `5/5` Brief §8 Invoice scenarios PASS on SQLite & real PostgreSQL 18.
 - **Next atomic objective (Opus P1 + Composer/Laravel boot):**
   1. Allow user classes to extend `Exception` and other built-in classes.
   2. Share variable scope with `include`/`require`; support `global $x`, array destructuring, argument unpacking, `$this->items[] = $x`, and user `Iterator` objects in `foreach`.
