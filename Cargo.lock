@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "phpx"
 version = "0.1.0-alpha.0"
+dependencies = [
+ "phpx-pdo-sqlite",
+]
+
+[[package]]
+name = "phpx-pdo-sqlite"
+version = "0.1.0-alpha.0"

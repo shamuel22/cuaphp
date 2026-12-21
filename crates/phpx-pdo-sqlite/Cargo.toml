@@ -1,0 +1,18 @@
+[package]
+name = "phpx-pdo-sqlite"
+version = "0.1.0-alpha.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT"
+description = "Audited minimal FFI boundary to libsqlite3 for PHPX PDO"
+repository = "https://github.com/shamuel22/phpx"
+
+[lib]
+name = "phpx_pdo_sqlite"
+path = "src/lib.rs"
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }

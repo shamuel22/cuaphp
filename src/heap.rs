@@ -212,6 +212,7 @@ pub struct ClosureObject {
 pub struct ExceptionObject {
     pub class_name: Vec<u8>,
     pub message: Vec<u8>,
+    pub code: Vec<u8>,
     pub file: Option<PathBuf>,
     pub line: u32,
 }

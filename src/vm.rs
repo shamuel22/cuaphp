@@ -14,10 +14,12 @@ use crate::heap::{
     normalize_class_name,
 };
 use crate::host::{Diagnostic, Host};
+use crate::http::HttpContext;
 use crate::json::{
     JSON_HEX_TAG, JSON_PRETTY_PRINT, JSON_THROW_ON_ERROR, JSON_UNESCAPED_SLASHES,
     JSON_UNESCAPED_UNICODE,
 };
+use crate::pdo::PdoRegistry;
 use crate::source::SourceFile;
 use crate::stdlib::BuiltinOutcome;
 use crate::value::{Value, ValueError, check_or_coerce_type};
@@ -104,6 +106,8 @@ pub struct Vm {
     pub(crate) last_json_error: i64,
     pub(crate) last_json_error_msg: String,
     pub(crate) raw_request_body: Vec<u8>,
+    pub(crate) pdo: PdoRegistry,
+    pub(crate) http: HttpContext,
     nested_return: Option<Value>,
     included_files: HashSet<PathBuf>,
     steps: u64,
@@ -172,6 +176,8 @@ impl Vm {
             last_json_error: 0,
             last_json_error_msg: "No error".to_string(),
             raw_request_body: Vec::new(),
+            pdo: PdoRegistry::default(),
+            http: HttpContext::default(),
             nested_return: None,
             included_files: HashSet::new(),
             steps: 0,
@@ -231,6 +237,19 @@ impl Vm {
 
     pub fn set_raw_request_body(&mut self, body: Vec<u8>) {
         self.raw_request_body = body;
+    }
+
+    pub fn set_sapi(&mut self, sapi: &str) {
+        self.constants
+            .insert(b"PHP_SAPI".to_vec(), Value::Bytes(sapi.as_bytes().to_vec()));
+    }
+
+    pub fn http(&self) -> &HttpContext {
+        &self.http
+    }
+
+    pub fn http_mut(&mut self) -> &mut HttpContext {
+        &mut self.http
     }
 
     fn bind_frame_superglobals(
@@ -325,7 +344,13 @@ impl Vm {
             self.release_frame(frame);
             let _ = self.process_finalizers(&mut frames, host);
         }
-        // Release autoloaders, static properties, enum singletons, and superglobals at teardown.
+        // Persist active HTTP session before releasing superglobals.
+        if self.http.session_started {
+            let sess_arr = self.read_superglobal_array(b"_SESSION");
+            self.http.save_or_destroy_session(sess_arr, &self.heap);
+        }
+        // Release autoloaders, static properties, enum singletons, PDO handles, and superglobals.
+        self.pdo.clear();
         let loaders = std::mem::take(&mut self.autoloaders);
         for cb in loaders {
             self.heap.release_value(&cb);
@@ -990,6 +1015,7 @@ impl Vm {
                         let eid = self.heap.alloc_exception(ExceptionObject {
                             class_name: resolved,
                             message: msg,
+                            code: b"0".to_vec(),
                             file: self.units[unit_id.0].source_path.clone(),
                             line: line.unwrap_or(0),
                         });
@@ -1473,6 +1499,16 @@ impl Vm {
                         Value::Exception(eid) => {
                             let res = if mlower == b"getmessage" {
                                 Value::Bytes(self.heap.exception(eid).message.clone())
+                            } else if mlower == b"getcode" {
+                                let code_b = self.heap.exception(eid).code.clone();
+                                if let Ok(s) = std::str::from_utf8(&code_b)
+                                    && let Ok(n) = s.parse::<i64>()
+                                    && self.heap.exception(eid).class_name != b"PDOException"
+                                {
+                                    Value::Int(n)
+                                } else {
+                                    Value::Bytes(code_b)
+                                }
                             } else if mlower == b"getline" {
                                 Value::Int(i64::from(self.heap.exception(eid).line))
                             } else {
@@ -1789,6 +1825,12 @@ impl Vm {
                     let resolved = self.resolve_runtime_class_keyword(frames, &raw);
                     if kname.eq_ignore_ascii_case(b"class") {
                         self.write_temp(frames, dst, Value::Bytes(resolved));
+                        continue;
+                    }
+                    if resolved.eq_ignore_ascii_case(b"PDO")
+                        && let Some(val) = self.pdo_class_const(&kname)
+                    {
+                        self.write_temp(frames, dst, val);
                         continue;
                     }
                     let _ = self.ensure_class_loaded(frames, &resolved, host)?;
@@ -3160,6 +3202,7 @@ impl Vm {
         self.heap.alloc_exception(ExceptionObject {
             class_name: class_name.to_vec(),
             message: message.into_bytes(),
+            code: b"0".to_vec(),
             file: self.units[unit_id.0].source_path.clone(),
             line: line.unwrap_or(0),
         })

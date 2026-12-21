@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "crates/phpx-pdo-sqlite"]
+resolver = "2"
+
 [package]
 name = "phpx"
 version = "0.1.0-alpha.0"
@@ -16,6 +20,7 @@ name = "phpx"
 path = "src/main.rs"
 
 [dependencies]
+phpx-pdo-sqlite = { path = "crates/phpx-pdo-sqlite" }
 
 [lints.rust]
 unsafe_code = "forbid"

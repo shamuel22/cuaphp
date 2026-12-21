@@ -31,6 +31,7 @@ impl Vm {
     ) -> Result<Option<BuiltinOutcome>, Diagnostic> {
         let key = normalize_class_name(class_name);
         match key.as_str() {
+            "pdo" => Ok(Some(self.construct_pdo(spec, frames, unit_id, line))),
             "stdclass" => {
                 let oid = self.heap.alloc_object(ObjectInstance {
                     class_name: b"stdClass".to_vec(),
@@ -150,6 +151,12 @@ impl Vm {
     ) -> Result<Option<BuiltinOutcome>, Diagnostic> {
         let ckey = normalize_class_name(cname);
         match ckey.as_str() {
+            "pdo" => Ok(Some(
+                self.call_pdo_method(oid, mlower, spec, frames, unit_id, line),
+            )),
+            "pdostatement" => Ok(Some(
+                self.call_pdo_stmt_method(oid, mlower, spec, frames, unit_id, line),
+            )),
             "arrayobject" => {
                 let res = self.call_array_object_method(oid, mlower, spec, frames);
                 Ok(Some(BuiltinOutcome::Value(res)))
@@ -2049,18 +2056,133 @@ impl Vm {
                 let ext = self.arg_string(spec, frames, 0).to_ascii_lowercase();
                 let loaded = matches!(
                     ext.as_str(),
-                    "core" | "json" | "reflection" | "spl" | "standard"
+                    "core"
+                        | "json"
+                        | "pdo"
+                        | "pdo_pgsql"
+                        | "pdo_sqlite"
+                        | "reflection"
+                        | "session"
+                        | "spl"
+                        | "standard"
                 );
                 Ok(Some(BuiltinOutcome::Value(Value::Bool(loaded))))
             }
             b"get_loaded_extensions" => {
                 let mut arr = PhpArray::new();
-                for name in ["Core", "json", "Reflection", "SPL", "standard"] {
+                for name in [
+                    "Core",
+                    "json",
+                    "PDO",
+                    "pdo_pgsql",
+                    "pdo_sqlite",
+                    "Reflection",
+                    "session",
+                    "SPL",
+                    "standard",
+                ] {
                     arr.push(Value::Bytes(name.as_bytes().to_vec()));
                 }
                 Ok(Some(BuiltinOutcome::Value(Value::Array(
                     self.heap.alloc_array(arr),
                 ))))
+            }
+            b"header" => {
+                let line_str = self.arg_string(spec, frames, 0);
+                let replace = spec.args.get(1).is_none_or(|a| {
+                    frames.last().unwrap().regs[a.reg.0 as usize].to_bool(&self.heap)
+                });
+                let code = spec.args.get(2).map(|a| {
+                    frames.last().unwrap().regs[a.reg.0 as usize]
+                        .to_int(&self.heap)
+                        .clamp(0, 999) as u16
+                });
+                self.http.add_header(&line_str, replace, code);
+                Ok(Some(BuiltinOutcome::Value(Value::Null)))
+            }
+            b"http_response_code" => {
+                let prev = i64::from(self.http.status_code);
+                if let Some(first) = spec.args.first() {
+                    let v = self.read_deref(frames, first.reg);
+                    if !matches!(v, Value::Null | Value::Undefined) {
+                        let c = v.to_int(&self.heap).clamp(100, 599) as u16;
+                        if !self.http.headers_sent {
+                            self.http.status_code = c;
+                        }
+                    }
+                    self.heap.release_value(&v);
+                }
+                Ok(Some(BuiltinOutcome::Value(Value::Int(prev))))
+            }
+            b"setcookie" => {
+                let name = self.arg_string(spec, frames, 0);
+                let val = self.arg_string(spec, frames, 1);
+                let expires = self.arg_int(spec, frames, 2, 0);
+                let path = if spec.args.len() > 3 {
+                    self.arg_string(spec, frames, 3)
+                } else {
+                    "/".to_string()
+                };
+                let httponly = spec.args.get(6).is_some_and(|a| {
+                    frames.last().unwrap().regs[a.reg.0 as usize].to_bool(&self.heap)
+                });
+                let mut cookie = format!("Set-Cookie: {name}={val}");
+                if expires > 0 {
+                    cookie.push_str(&format!("; Max-Age={expires}"));
+                }
+                if !path.is_empty() {
+                    cookie.push_str(&format!("; Path={path}"));
+                }
+                if httponly {
+                    cookie.push_str("; HttpOnly");
+                }
+                self.http.add_header(&cookie, false, None);
+                Ok(Some(BuiltinOutcome::Value(Value::Bool(true))))
+            }
+            b"headers_sent" => Ok(Some(BuiltinOutcome::Value(Value::Bool(
+                self.http.headers_sent,
+            )))),
+            b"headers_list" => {
+                let mut arr = PhpArray::new();
+                for (k, v) in &self.http.headers {
+                    arr.push(Value::Bytes(format!("{k}: {v}").into_bytes()));
+                }
+                Ok(Some(BuiltinOutcome::Value(Value::Array(
+                    self.heap.alloc_array(arr),
+                ))))
+            }
+            b"session_start" => {
+                if !self.http.session_started {
+                    let loaded = self.http.load_session(&mut self.heap);
+                    self.http.session_started = true;
+                    self.http.session_destroyed = false;
+                    self.set_superglobal_array(b"_SESSION", loaded);
+                }
+                Ok(Some(BuiltinOutcome::Value(Value::Bool(true))))
+            }
+            b"session_id" => {
+                let prev = self.http.session_id.clone().unwrap_or_default();
+                if let Some(first) = spec.args.first() {
+                    let s = String::from_utf8_lossy(
+                        &frames.last().unwrap().regs[first.reg.0 as usize]
+                            .to_echo_bytes(&self.heap),
+                    )
+                    .into_owned();
+                    if !s.is_empty() {
+                        self.http.session_id = Some(s);
+                    }
+                }
+                Ok(Some(BuiltinOutcome::Value(Value::Bytes(prev.into_bytes()))))
+            }
+            b"session_destroy" => {
+                self.http.session_destroyed = true;
+                self.set_superglobal_array(b"_SESSION", PhpArray::new());
+                Ok(Some(BuiltinOutcome::Value(Value::Bool(true))))
+            }
+            b"usleep" => {
+                let usec = self.arg_int(spec, frames, 0, 0).max(0) as u64;
+                std::thread::sleep(std::time::Duration::from_micros(usec));
+                Ok(Some(BuiltinOutcome::Value(Value::Null)))
             }
             b"zend_version" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
                 format!("phpx-{}", env!("CARGO_PKG_VERSION")).into_bytes(),

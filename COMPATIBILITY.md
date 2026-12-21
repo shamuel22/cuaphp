@@ -9,7 +9,7 @@ PHPX targets observable behavioral parity with pinned official PHP releases. We 
 | **PHP Version** | PHP `8.5.14` (CLI SAPI, 64-bit integers, NTS) |
 | **Platform** | Linux `x86_64` |
 | **Execution Path** | Independent Rust runtime (zero Zend / `libphp` in execution path) |
-| **Status** | Experimental / H5 complete (`20 of 20` Stage 4 PASS, `10 of 10` official `run-tests.php` PASS — H6 in progress) |
+| **Status** | Experimental / H6 complete (`20 of 20` Stage 4 PASS, `10 of 10` official `run-tests.php` PASS, `10 of 10` H6 HTTP/PDO Invoice parity PASS + real PostgreSQL 18) |
 | **PHPX Release Version** | `0.1.0-alpha.0` (versioned independently from PHP) |
 
 ## Consolidated Test Outcome Taxonomy
@@ -33,6 +33,7 @@ The initial 20 differential cases are rapid milestone smoke checks (Stages 1–4
 | Stage 3 | H3 · Arrays, Refs, Functions, Exceptions | 16 cumulative (`1_01`–`3_16`) | **16 of 16 PASS** (`reports/h3-stage3-release.json`) + **10 of 10** `php-src` PHPT (`reports/h3-phpt-lang.json`) |
 | Stage 4 | H4 · Objects, Autoload, Generators, GC | 20 cumulative (`1_01`–`4_20`) | **20 of 20 PASS** (`reports/h4-stage4-release.json`) + PSR-4 autoload library + cycle GC verified |
 | H5 Suite | H5 · Modern PHP 8.5, Reflection, JSON, SPL, CLI | 20 Stage 4 + 10 `run-tests.php` + 4 H5 suites | **20 of 20** Stage 4 (`reports/h5-stage4-release.json`) + **10 of 10** official `run-tests.php` + Reflection/Attributes DI CLI app (`docs/H5_COMPOSER_LARAVEL_GAPS.md`) |
+| H6 Suite | H6 · Classic HTTP, PDO (SQLite & PostgreSQL), Invoice App | 10 HTTP/PDO diff checks + 5 Brief §8 scenarios | **10 of 10** HTTP/PDO parity vs PHP `8.5.14` (`reports/h6-invoice-parity.json`) + all **5 of 5** transactional Invoice scenarios on SQLite & real PostgreSQL 18 (`docs/H6_HTTP_PDO_AND_LARAVEL_STATUS.md`) |
 
 ## Non-Goals for Initial Profiles
 

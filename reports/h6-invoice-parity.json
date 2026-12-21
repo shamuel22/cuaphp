@@ -1,0 +1,9 @@
+{
+  "ref_binary": "/home/lu/phpx/.local/php-8.5.14/bin/php",
+  "engine_binary": "/home/lu/phpx/target/release/phpx",
+  "app": "examples/invoice-app/public/index.php",
+  "total_checks": 10,
+  "passed": 10,
+  "failed": 0,
+  "diffs": []
+}

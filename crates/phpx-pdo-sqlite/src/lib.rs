@@ -1,0 +1,431 @@
+//! Audited minimal FFI wrapper around system `libsqlite3`.
+//!
+//! Keeps core `phpx` 100% `#![forbid(unsafe_code)]` while providing real,
+//! transactional SQLite 3 execution with prepared statements and SQLSTATE mapping.
+
+use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
+use std::ptr;
+
+#[repr(C)]
+struct sqlite3 {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct sqlite3_stmt {
+    _private: [u8; 0],
+}
+
+const SQLITE_OK: c_int = 0;
+const SQLITE_ROW: c_int = 100;
+const SQLITE_DONE: c_int = 101;
+const SQLITE_CONSTRAINT: c_int = 19;
+
+const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
+const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
+
+const SQLITE_INTEGER: c_int = 1;
+const SQLITE_FLOAT: c_int = 2;
+const SQLITE_TEXT: c_int = 3;
+const SQLITE_BLOB: c_int = 4;
+const SQLITE_NULL: c_int = 5;
+
+/// `SQLITE_TRANSIENT` tells SQLite to make its own private copy of bound buffers immediately.
+const SQLITE_TRANSIENT: isize = -1;
+
+#[link(name = "sqlite3")]
+unsafe extern "C" {
+    fn sqlite3_open_v2(
+        filename: *const c_char,
+        pp_db: *mut *mut sqlite3,
+        flags: c_int,
+        z_vfs: *const c_char,
+    ) -> c_int;
+    fn sqlite3_close_v2(db: *mut sqlite3) -> c_int;
+    fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int;
+    fn sqlite3_prepare_v2(
+        db: *mut sqlite3,
+        z_sql: *const c_char,
+        n_byte: c_int,
+        pp_stmt: *mut *mut sqlite3_stmt,
+        pz_tail: *mut *const c_char,
+    ) -> c_int;
+    fn sqlite3_bind_null(stmt: *mut sqlite3_stmt, idx: c_int) -> c_int;
+    fn sqlite3_bind_int64(stmt: *mut sqlite3_stmt, idx: c_int, val: i64) -> c_int;
+    fn sqlite3_bind_double(stmt: *mut sqlite3_stmt, idx: c_int, val: c_double) -> c_int;
+    fn sqlite3_bind_text(
+        stmt: *mut sqlite3_stmt,
+        idx: c_int,
+        val: *const c_char,
+        n: c_int,
+        destructor: isize,
+    ) -> c_int;
+    fn sqlite3_bind_blob(
+        stmt: *mut sqlite3_stmt,
+        idx: c_int,
+        val: *const c_void,
+        n: c_int,
+        destructor: isize,
+    ) -> c_int;
+    fn sqlite3_step(stmt: *mut sqlite3_stmt) -> c_int;
+    fn sqlite3_finalize(stmt: *mut sqlite3_stmt) -> c_int;
+    fn sqlite3_column_count(stmt: *mut sqlite3_stmt) -> c_int;
+    fn sqlite3_column_name(stmt: *mut sqlite3_stmt, idx: c_int) -> *const c_char;
+    fn sqlite3_column_type(stmt: *mut sqlite3_stmt, idx: c_int) -> c_int;
+    fn sqlite3_column_int64(stmt: *mut sqlite3_stmt, idx: c_int) -> i64;
+    fn sqlite3_column_double(stmt: *mut sqlite3_stmt, idx: c_int) -> c_double;
+    fn sqlite3_column_blob(stmt: *mut sqlite3_stmt, idx: c_int) -> *const c_void;
+    fn sqlite3_column_bytes(stmt: *mut sqlite3_stmt, idx: c_int) -> c_int;
+    fn sqlite3_changes(db: *mut sqlite3) -> c_int;
+    fn sqlite3_last_insert_rowid(db: *mut sqlite3) -> i64;
+    fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char;
+    fn sqlite3_errcode(db: *mut sqlite3) -> c_int;
+    fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int;
+}
+
+/// Typed SQLite parameter or column value.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqliteValue {
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(Vec<u8>),
+    Blob(Vec<u8>),
+}
+
+/// Structured SQLite error with SQLSTATE mapping.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqliteError {
+    pub sqlstate: String,
+    pub code: i32,
+    pub message: String,
+}
+
+/// Result of executing a single SQLite statement.
+#[derive(Debug, Clone)]
+pub struct SqliteQueryResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<SqliteValue>>,
+    pub affected_rows: i64,
+}
+
+/// Safe owned handle to a `sqlite3*` database connection.
+pub struct SqliteConnection {
+    db: *mut sqlite3,
+}
+
+impl SqliteConnection {
+    /// Open a SQLite database file or `:memory:`.
+    pub fn open(path: &str) -> Result<Self, SqliteError> {
+        let c_path = CString::new(path).map_err(|_| SqliteError {
+            sqlstate: "HY000".to_string(),
+            code: 21,
+            message: "SQLite path contains interior NUL byte".to_string(),
+        })?;
+        let mut db: *mut sqlite3 = ptr::null_mut();
+        // SAFETY: `c_path` is a valid NUL-terminated C string; `db` is a valid out-pointer.
+        let rc = unsafe {
+            sqlite3_open_v2(
+                c_path.as_ptr(),
+                &mut db,
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                ptr::null(),
+            )
+        };
+        if rc != SQLITE_OK {
+            let msg = if !db.is_null() {
+                let m = unsafe { read_errmsg(db) };
+                unsafe { sqlite3_close_v2(db) };
+                m
+            } else {
+                format!("sqlite3_open_v2 failed with code {rc}")
+            };
+            return Err(SqliteError {
+                sqlstate: map_sqlstate(rc),
+                code: rc,
+                message: msg,
+            });
+        }
+        // Set a sensible 5-second busy timeout for concurrent writes.
+        // SAFETY: `db` is a live open connection handle.
+        unsafe {
+            sqlite3_busy_timeout(db, 5_000);
+        }
+        Ok(Self { db })
+    }
+
+    /// Execute one or more semicolon-separated SQL statements without bound parameters.
+    pub fn exec_batch(&mut self, sql: &str) -> Result<i64, SqliteError> {
+        let mut rest = sql.as_bytes();
+        let mut total_changes = 0i64;
+        while !rest.is_empty() {
+            let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+            let mut tail: *const c_char = ptr::null();
+            let rc = unsafe {
+                sqlite3_prepare_v2(
+                    self.db,
+                    rest.as_ptr().cast::<c_char>(),
+                    rest.len() as c_int,
+                    &mut stmt,
+                    &mut tail,
+                )
+            };
+            if rc != SQLITE_OK {
+                return Err(self.last_error(rc));
+            }
+            if !stmt.is_null() {
+                let step_rc = loop {
+                    let s = unsafe { sqlite3_step(stmt) };
+                    if s == SQLITE_ROW {
+                        continue;
+                    }
+                    break s;
+                };
+                unsafe { sqlite3_finalize(stmt) };
+                if step_rc != SQLITE_DONE {
+                    return Err(self.last_error(step_rc));
+                }
+                total_changes += i64::from(unsafe { sqlite3_changes(self.db) });
+            }
+            if tail.is_null() {
+                break;
+            }
+            let consumed = (tail as usize).saturating_sub(rest.as_ptr() as usize);
+            if consumed == 0 || consumed >= rest.len() {
+                break;
+            }
+            rest = &rest[consumed..];
+        }
+        Ok(total_changes)
+    }
+
+    /// Prepare, bind 1-based positional parameters, execute, and collect all rows.
+    pub fn execute_bound(
+        &mut self,
+        sql: &str,
+        params: &[SqliteValue],
+    ) -> Result<SqliteQueryResult, SqliteError> {
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        let bytes = sql.as_bytes();
+        let rc = unsafe {
+            sqlite3_prepare_v2(
+                self.db,
+                bytes.as_ptr().cast::<c_char>(),
+                bytes.len() as c_int,
+                &mut stmt,
+                ptr::null_mut(),
+            )
+        };
+        if rc != SQLITE_OK {
+            return Err(self.last_error(rc));
+        }
+        if stmt.is_null() {
+            return Ok(SqliteQueryResult {
+                columns: Vec::new(),
+                rows: Vec::new(),
+                affected_rows: 0,
+            });
+        }
+
+        // Bind positional parameters (1-based).
+        for (i, val) in params.iter().enumerate() {
+            let idx = (i + 1) as c_int;
+            let brc = match val {
+                SqliteValue::Null => unsafe { sqlite3_bind_null(stmt, idx) },
+                SqliteValue::Int(n) => unsafe { sqlite3_bind_int64(stmt, idx, *n) },
+                SqliteValue::Float(f) => unsafe { sqlite3_bind_double(stmt, idx, *f) },
+                SqliteValue::Text(b) => unsafe {
+                    sqlite3_bind_text(
+                        stmt,
+                        idx,
+                        b.as_ptr().cast::<c_char>(),
+                        b.len() as c_int,
+                        SQLITE_TRANSIENT,
+                    )
+                },
+                SqliteValue::Blob(b) => unsafe {
+                    sqlite3_bind_blob(
+                        stmt,
+                        idx,
+                        b.as_ptr().cast::<c_void>(),
+                        b.len() as c_int,
+                        SQLITE_TRANSIENT,
+                    )
+                },
+            };
+            if brc != SQLITE_OK {
+                unsafe { sqlite3_finalize(stmt) };
+                return Err(self.last_error(brc));
+            }
+        }
+
+        let col_count = unsafe { sqlite3_column_count(stmt) } as usize;
+        let mut columns = Vec::with_capacity(col_count);
+        for c in 0..col_count {
+            let ptr_name = unsafe { sqlite3_column_name(stmt, c as c_int) };
+            let name = if ptr_name.is_null() {
+                format!("{c}")
+            } else {
+                unsafe { CStr::from_ptr(ptr_name) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            columns.push(name);
+        }
+
+        let mut rows = Vec::new();
+        loop {
+            let step_rc = unsafe { sqlite3_step(stmt) };
+            match step_rc {
+                SQLITE_ROW => {
+                    let mut row = Vec::with_capacity(col_count);
+                    for c in 0..col_count {
+                        let ci = c as c_int;
+                        let cty = unsafe { sqlite3_column_type(stmt, ci) };
+                        let val = match cty {
+                            SQLITE_NULL => SqliteValue::Null,
+                            SQLITE_INTEGER => {
+                                SqliteValue::Int(unsafe { sqlite3_column_int64(stmt, ci) })
+                            }
+                            SQLITE_FLOAT => {
+                                SqliteValue::Float(unsafe { sqlite3_column_double(stmt, ci) })
+                            }
+                            SQLITE_TEXT | SQLITE_BLOB => {
+                                let len = unsafe { sqlite3_column_bytes(stmt, ci) }.max(0) as usize;
+                                let ptr_b = unsafe { sqlite3_column_blob(stmt, ci) };
+                                let slice = if len == 0 || ptr_b.is_null() {
+                                    Vec::new()
+                                } else {
+                                    unsafe { std::slice::from_raw_parts(ptr_b.cast::<u8>(), len) }
+                                        .to_vec()
+                                };
+                                if cty == SQLITE_TEXT {
+                                    SqliteValue::Text(slice)
+                                } else {
+                                    SqliteValue::Blob(slice)
+                                }
+                            }
+                            _ => SqliteValue::Null,
+                        };
+                        row.push(val);
+                    }
+                    rows.push(row);
+                }
+                SQLITE_DONE => break,
+                other => {
+                    let err = self.last_error(other);
+                    unsafe { sqlite3_finalize(stmt) };
+                    return Err(err);
+                }
+            }
+        }
+
+        let fin_rc = unsafe { sqlite3_finalize(stmt) };
+        if fin_rc != SQLITE_OK {
+            return Err(self.last_error(fin_rc));
+        }
+
+        let affected_rows = if col_count == 0 {
+            i64::from(unsafe { sqlite3_changes(self.db) })
+        } else {
+            rows.len() as i64
+        };
+
+        Ok(SqliteQueryResult {
+            columns,
+            rows,
+            affected_rows,
+        })
+    }
+
+    pub fn last_insert_rowid(&self) -> i64 {
+        unsafe { sqlite3_last_insert_rowid(self.db) }
+    }
+
+    pub fn in_transaction(&self) -> bool {
+        unsafe { sqlite3_get_autocommit(self.db) == 0 }
+    }
+
+    fn last_error(&self, fallback_rc: c_int) -> SqliteError {
+        let code = unsafe { sqlite3_errcode(self.db) };
+        let effective = if code == SQLITE_OK { fallback_rc } else { code };
+        let message = unsafe { read_errmsg(self.db) };
+        SqliteError {
+            sqlstate: map_sqlstate(effective),
+            code: effective,
+            message,
+        }
+    }
+}
+
+impl Drop for SqliteConnection {
+    fn drop(&mut self) {
+        if !self.db.is_null() {
+            // SAFETY: `self.db` was opened by `sqlite3_open_v2` and is closed once here.
+            unsafe {
+                sqlite3_close_v2(self.db);
+            }
+            self.db = ptr::null_mut();
+        }
+    }
+}
+
+unsafe fn read_errmsg(db: *mut sqlite3) -> String {
+    let ptr_msg = unsafe { sqlite3_errmsg(db) };
+    if ptr_msg.is_null() {
+        "unknown SQLite error".to_string()
+    } else {
+        unsafe { CStr::from_ptr(ptr_msg) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn map_sqlstate(code: c_int) -> String {
+    let primary = code & 0xff;
+    match primary {
+        SQLITE_CONSTRAINT => "23000".to_string(),
+        _ => "HY000".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sqlite_memory_transactions_and_unique_constraint() {
+        let mut conn = SqliteConnection::open(":memory:").expect("open memory db");
+        conn.exec_batch("CREATE TABLE items (id INTEGER PRIMARY KEY, sku TEXT UNIQUE, qty INT);")
+            .expect("create table");
+        conn.exec_batch("BEGIN").expect("begin");
+        assert!(conn.in_transaction());
+        conn.execute_bound(
+            "INSERT INTO items (sku, qty) VALUES (?, ?)",
+            &[SqliteValue::Text(b"SKU-1".to_vec()), SqliteValue::Int(10)],
+        )
+        .expect("insert 1");
+        assert_eq!(conn.last_insert_rowid(), 1);
+        conn.exec_batch("COMMIT").expect("commit");
+        assert!(!conn.in_transaction());
+
+        // Duplicate unique key produces SQLSTATE 23000
+        let dup = conn.execute_bound(
+            "INSERT INTO items (sku, qty) VALUES (?, ?)",
+            &[SqliteValue::Text(b"SKU-1".to_vec()), SqliteValue::Int(5)],
+        );
+        let err = dup.expect_err("expected unique violation");
+        assert_eq!(err.sqlstate, "23000");
+
+        let res = conn
+            .execute_bound(
+                "SELECT sku, qty FROM items WHERE id = ?",
+                &[SqliteValue::Int(1)],
+            )
+            .expect("select");
+        assert_eq!(res.columns, vec!["sku", "qty"]);
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0][0], SqliteValue::Text(b"SKU-1".to_vec()));
+        assert_eq!(res.rows[0][1], SqliteValue::Int(10));
+    }
+}

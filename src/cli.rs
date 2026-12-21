@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use crate::compile;
 use crate::host::{DiagnosticKind, Host, StdHost};
+use crate::http::{HttpServerConfig, serve_blocking};
 use crate::source::SourceFile;
 use crate::vm::{ExecutionBudget, Vm};
 
@@ -23,8 +24,14 @@ where
 {
     let args: Vec<String> = args.into_iter().map(Into::into).collect();
     if args.is_empty() {
-        let _ = host.write_stderr(b"Usage: phpx [options] [-f] <script.php> [--] [args...]\n");
+        let _ = host.write_stderr(
+            b"Usage: phpx [options] [-f] <script.php> [--] [args...]\n       phpx serve [--host 127.0.0.1] [--port 8000] [--root .] [--router index.php]\n       phpx -S <host:port> [-t <docroot>] [router.php]\n",
+        );
         return 2;
+    }
+
+    if args[0] == "serve" {
+        return run_serve_subcommand(&args[1..], host);
     }
 
     let mut i = 0;
@@ -32,6 +39,8 @@ where
     let mut script_file: Option<String> = None;
     let mut script_args: Vec<String> = Vec::new();
     let mut ini_overrides: Vec<(String, String)> = Vec::new();
+    let mut serve_addr: Option<String> = None;
+    let mut serve_root = PathBuf::from(".");
 
     let mut seen_double_dash = false;
     while i < args.len() {
@@ -56,10 +65,23 @@ where
                 return 0;
             }
             "-m" => {
-                let mods =
-                    b"[PHP Modules]\nCore\njson\nReflection\nSPL\nstandard\n\n[Zend Modules]\n\n";
+                let mods = b"[PHP Modules]\nCore\njson\nPDO\npdo_pgsql\npdo_sqlite\nReflection\nsession\nSPL\nstandard\n\n[Zend Modules]\n\n";
                 let _ = host.write_stdout(mods);
                 return 0;
+            }
+            "-S" => {
+                i += 1;
+                if let Some(addr) = args.get(i) {
+                    serve_addr = Some(addr.clone());
+                    i += 1;
+                }
+            }
+            "-t" => {
+                i += 1;
+                if let Some(dir) = args.get(i) {
+                    serve_root = PathBuf::from(dir);
+                    i += 1;
+                }
             }
             "-n" | "-q" | "-C" => {
                 i += 1;
@@ -124,6 +146,27 @@ where
         }
     }
 
+    if let Some(addr) = serve_addr {
+        let (host_str, port) = match addr.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse::<u16>().unwrap_or(8000)),
+            None => (addr, 8000),
+        };
+        let cfg = HttpServerConfig {
+            host: host_str,
+            port,
+            doc_root: serve_root,
+            router: script_file.map(PathBuf::from),
+            session_dir: std::env::temp_dir().join("phpx_sessions"),
+        };
+        return match serve_blocking(cfg) {
+            Ok(()) => 0,
+            Err(e) => {
+                let _ = host.write_stderr(format!("{e}\n").as_bytes());
+                1
+            }
+        };
+    }
+
     let (source, argv) = if let Some(code) = eval_code {
         let mut full = Vec::with_capacity(code.len() + 6);
         full.extend_from_slice(b"<?php ");
@@ -176,6 +219,65 @@ where
                 DiagnosticKind::Warning => 0,
                 DiagnosticKind::InternalError => 70,
             }
+        }
+    }
+}
+
+fn run_serve_subcommand(args: &[String], host: &mut dyn Host) -> i32 {
+    let mut bind_host = "127.0.0.1".to_string();
+    let mut port = 8000u16;
+    let mut doc_root = PathBuf::from(".");
+    let mut router: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" => {
+                if let Some(v) = args.get(i + 1) {
+                    bind_host = v.clone();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--port" => {
+                if let Some(v) = args.get(i + 1) {
+                    port = v.parse::<u16>().unwrap_or(8000);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--root" => {
+                if let Some(v) = args.get(i + 1) {
+                    doc_root = PathBuf::from(v);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--router" => {
+                if let Some(v) = args.get(i + 1) {
+                    router = Some(PathBuf::from(v));
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    let cfg = HttpServerConfig {
+        host: bind_host,
+        port,
+        doc_root,
+        router,
+        session_dir: std::env::temp_dir().join("phpx_sessions"),
+    };
+    match serve_blocking(cfg) {
+        Ok(()) => 0,
+        Err(e) => {
+            let _ = host.write_stderr(format!("{e}\n").as_bytes());
+            1
         }
     }
 }
