@@ -1,2 +1,236 @@
-# phpx
-An open-source PHP runtime written in Rust, designed for maximum compatibility, memory safety, high performance, native concurrency, and portability. Reinventing the way PHP runs.
+<!--
+  Temporary descriptive title. Replace it when the final project name is chosen.
+  To incorporate the selected identity, add:
+  <p align="center"><img src="assets/logo.png" alt="Project mascot" width="144"></p>
+-->
+
+<h1 align="center">PHP Runtime in Rust</h1>
+
+<h3 align="center">The PHP you know. A new way to run it.</h3>
+
+<p align="center">
+  An open-source PHP runtime written in Rust,<br>
+  designed to preserve the language, improve performance and strengthen security.
+</p>
+
+<p align="center">
+  <strong>PHP compatibility</strong> · <strong>Rust</strong> · <strong>Open Source</strong>
+</p>
+
+<p align="center">
+  <a href="README.md">Español</a> · English
+</p>
+
+<p align="center">
+  <a href="#our-vision">Vision</a> ·
+  <a href="#what-we-want-to-build">Benefits</a> ·
+  <a href="#compatibility">Compatibility</a> ·
+  <a href="#roadmap">Roadmap</a> ·
+  <a href="#contributing">Contributing</a>
+</p>
+
+> [!IMPORTANT]
+> **Early-stage project.** This document describes the architecture and capabilities we want to develop. There is no stable release or independent project benchmark demonstrating these improvements yet. The runtime must not be used in production until a supported profile has been validated.
+
+## Our vision
+
+> **Keep PHP. Reinvent the way PHP runs.**
+
+For many of us, PHP was where our story as developers began. We wrote our first websites with it, learned to solve problems, and discovered what we could create.
+
+We want to contribute to its future through a runtime independent of Zend Engine, written in Rust and guided by the highest possible compatibility with the existing ecosystem.
+
+Our goal is to let you keep writing PHP, use Composer, build with your favorite frameworks, and benefit from a modern execution architecture. Changing the runtime should be enough to unlock its fundamental improvements, without rewriting application logic.
+
+## What we want to build
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>⚡ Performance</h3>
+      <p>An efficient bytecode VM, code caching and measurable optimizations. Explore JIT compilation and profile-guided optimization over time.</p>
+      <p><strong>Goal:</strong> lower CPU usage, latency and cost per correct request.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🛡️ Memory safety</h3>
+      <p>A core built with safe Rust and explicit, auditable native boundaries. Reduce exposure to memory corruption and segmentation faults.</p>
+      <p><strong>Goal:</strong> a runtime more resilient to critical failures.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🧠 Memory efficiency</h3>
+      <p>Compact value representations, reusable immutable code, copy-on-write and PHP-compatible cycle collection.</p>
+      <p><strong>Goal:</strong> handle more useful work with the same resources.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🧵 Native concurrency</h3>
+      <p>Independent workers, multicore parallelism and asynchronous I/O architecture. Preserve observable PHP ordering and effects.</p>
+      <p><strong>Goal:</strong> scale connections and requests efficiently.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🚀 Fast startup</h3>
+      <p>Preload verified programs and research initial-state snapshots. Reuse startup work without sharing private data across requests.</p>
+      <p><strong>Goal:</strong> reduce cold starts for scripts and services.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🔒 Isolation</h3>
+      <p>Independent execution contexts, resource quotas, controlled cancellation and worker supervision. Use operating-system isolation where required.</p>
+      <p><strong>Goal:</strong> contain failures and preserve data integrity.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🌐 WebAssembly</h3>
+      <p>Research a portable runtime for WASI and a browser-hosted version with appropriate adapters. Each target will have its own compatibility matrix.</p>
+      <p><strong>Goal:</strong> bring PHP to new execution environments.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>📦 Standalone binaries</h3>
+      <p>Package the runtime, PHP code, dependencies and resources into a single executable where the target platform permits.</p>
+      <p><strong>Goal:</strong> simplify distribution and deployment.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🧩 Rust extensions</h3>
+      <p>Design a versioned API for native functions, classes and services with explicit ownership, memory and error-handling contracts.</p>
+      <p><strong>Goal:</strong> modern, safer and maintainable extensions.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🔍 Built-in observability</h3>
+      <p>Compatibility diagnostics, CPU and memory metrics, execution profiles and optional tracing that respects application privacy.</p>
+      <p><strong>Goal:</strong> understand failures without complicated setup.</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>♻️ Development and deployment</h3>
+      <p>Explore code reloading, consistent application generations, graceful worker draining and reproducible environments.</p>
+      <p><strong>Goal:</strong> simplify operating PHP services.</p>
+    </td>
+    <td width="50%" valign="top">
+      <h3>🔌 Embeddable PHP</h3>
+      <p>Provide a library with independent runtime instances, so other applications can use PHP as a scripting language.</p>
+      <p><strong>Goal:</strong> integrate PHP into more types of software.</p>
+    </td>
+  </tr>
+</table>
+
+## Compatibility
+
+The language, its data and existing applications form the contract guiding our decisions.
+
+<table>
+  <tr>
+    <td width="33%" align="center"><h3>PHP</h3><p>Syntax, types, errors and observable semantics.</p></td>
+    <td width="33%" align="center"><h3>Composer</h3><p>Dependencies, autoload and platform requirements.</p></td>
+    <td width="33%" align="center"><h3>Frameworks</h3><p>Laravel, Symfony, WordPress and other applications.</p></td>
+  </tr>
+</table>
+
+Our primary references will be [the official PHP source code](https://github.com/php/php-src), [its documentation](https://www.php.net/docs.php) and [its PHPT test suite](https://php.github.io/php-src/miscellaneous/writing-tests.html). Each compatibility profile will identify the PHP version, platform, extensions and tests involved.
+
+Binary extensions built for Zend will not automatically work on an independent virtual machine. We will document these differences and progressively support their APIs and equivalents.
+
+### The experience we want
+
+Application code will remain PHP:
+
+```php
+<?php
+
+function greet(string $name): string
+{
+    return "Hello, {$name}!";
+}
+
+echo greet('PHP');
+```
+
+We aim for both runtimes to execute the same program, from a greeting to a complete Laravel application, with equivalent observable results.
+
+Validation will include errors, side effects, exit codes, data integrity, transactions and request isolation. A seemingly correct response is insufficient if the database ends up in a different state.
+
+## Proposed architecture
+
+```text
+                 PHP source code
+                        |
+                   Lexer / Parser
+                        |
+                Compiler / Bytecode
+                        |
+              +---------v---------+
+              |  Rust Virtual     |
+              |      Machine      |
+              +---------+---------+
+                        |
+      +-----------------+-----------------+
+      |                 |                 |
+   Values & GC     Extensions        I/O Runtime
+      |                 |                 |
+      +-----------------+-----------------+
+                        |
+          CLI / HTTP / Embedding / Wasm
+```
+
+Development will begin on Linux x86-64 with an exact PHP 8.x reference version pinned for testing. Additional targets will be introduced when they can be verified.
+
+The candidate's execution path will be independent of Zend. Official PHP will remain an essential external reference and validation tool.
+
+## How we will measure success
+
+| Dimension | Required evidence |
+| --- | --- |
+| Compatibility | Official and differential tests, with visible outcomes, exclusions and pending cases. |
+| Performance | Execution time, latency, throughput, and CPU per correct operation. |
+| Memory | Peak and retained memory, including all relevant processes. |
+| Stability | Sustained workloads, failure recovery and no known regressions within the published profile. |
+| Portability | Verified builds and execution for every advertised target. |
+
+Comparisons will include official PHP with representative configuration and relevant optimizations. We will publish favorable and unfavorable results together with the commands, versions and workload used.
+
+Safe Rust provides stronger memory-safety guarantees for code within its safe subset. No language alone guarantees zero crashes, lower consumption or higher performance. These outcomes must be demonstrated.
+
+## Roadmap
+
+The following are pending milestones, ordered by dependencies. There is no promised release date.
+
+- [ ] **Foundations.** Official reference, differential testing and minimal architecture.
+- [ ] **Core.** Lexer, parser, bytecode, VM, CLI and basic types.
+- [ ] **Language.** Arrays, references, functions, classes, exceptions and modern objects.
+- [ ] **Ecosystem.** Standard library, extensions, autoload and Composer dependencies.
+- [ ] **Real applications.** Laravel and other reference projects without private patches.
+- [ ] **Server.** HTTP, request isolation, workers, quotas and supervision.
+- [ ] **Optimization.** Caching, preloading, concurrency, profiling and experimental JIT.
+- [ ] **Portability.** Embedding, standalone binaries and WebAssembly.
+- [ ] **Stability.** Profile validation, audits, documentation and reproducible releases.
+
+Every milestone will preserve the tests for earlier features.
+
+## Contributing
+
+We hope to grow with the PHP and Rust communities.
+
+Valuable contributions start with a reproducible incompatibility, a compatibility test, an honest measurement or better documentation.
+
+- Use official PHP as the behavioral reference.
+- Record minimal reproductions and preserve regression tests.
+- Keep the core safe and native dependencies auditable.
+- Document architecture changes and their consequences.
+- Validate optimizations before claiming their benefits.
+
+**The final open-source license will be published before accepting external contributions.** The project's final name and visual identity are still to be chosen.
+
+---
+
+<p align="center">
+  <strong>Built with respect for PHP and a commitment to its future.</strong>
+</p>
+
+<p align="center">
+  Keep PHP. Reinvent the way PHP runs.
+</p>
