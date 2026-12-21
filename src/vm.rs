@@ -242,6 +242,35 @@ impl Vm {
             b"DATE_ISO8601".to_vec(),
             Value::Bytes(b"Y-m-d\\TH:i:sO".to_vec()),
         );
+        constants.insert(
+            b"INFO_GENERAL".to_vec(),
+            Value::Int(crate::phpinfo::INFO_GENERAL),
+        );
+        constants.insert(
+            b"INFO_CREDITS".to_vec(),
+            Value::Int(crate::phpinfo::INFO_CREDITS),
+        );
+        constants.insert(
+            b"INFO_CONFIGURATION".to_vec(),
+            Value::Int(crate::phpinfo::INFO_CONFIGURATION),
+        );
+        constants.insert(
+            b"INFO_MODULES".to_vec(),
+            Value::Int(crate::phpinfo::INFO_MODULES),
+        );
+        constants.insert(
+            b"INFO_ENVIRONMENT".to_vec(),
+            Value::Int(crate::phpinfo::INFO_ENVIRONMENT),
+        );
+        constants.insert(
+            b"INFO_VARIABLES".to_vec(),
+            Value::Int(crate::phpinfo::INFO_VARIABLES),
+        );
+        constants.insert(
+            b"INFO_LICENSE".to_vec(),
+            Value::Int(crate::phpinfo::INFO_LICENSE),
+        );
+        constants.insert(b"INFO_ALL".to_vec(), Value::Int(crate::phpinfo::INFO_ALL));
         Self {
             budget,
             heap,

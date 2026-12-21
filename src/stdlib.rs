@@ -2045,6 +2045,14 @@ impl Vm {
             b"phpversion" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
                 b"8.5.14".to_vec(),
             )))),
+            b"phpinfo" => {
+                let flags = spec.args.first().map_or(crate::phpinfo::INFO_ALL, |a| {
+                    frames.last().unwrap().regs[a.reg.0 as usize].to_int(&self.heap)
+                });
+                let rendered = crate::phpinfo::render_phpinfo(self, flags);
+                let _ = self.write_output(rendered.as_bytes(), host);
+                Ok(Some(BuiltinOutcome::Value(Value::Bool(true))))
+            }
             b"php_sapi_name" => Ok(Some(BuiltinOutcome::Value(
                 self.constants
                     .get(b"PHP_SAPI".as_slice())

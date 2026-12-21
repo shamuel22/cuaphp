@@ -13,6 +13,7 @@ pub mod http;
 pub mod json;
 pub mod pdo;
 pub mod pdo_pgsql;
+pub mod phpinfo;
 pub mod source;
 pub mod stdlib;
 pub mod syntax;
