@@ -1,0 +1,54 @@
+{
+  "php_version": "8.5.14",
+  "php_sha256": "20b0ccb22d91001b18ce1616d10160ca186d2f435ad09746cfeac0555c25ba86",
+  "flags_reference": [
+    "-n",
+    "-d",
+    "display_errors=stderr",
+    "-d",
+    "log_errors=0",
+    "-d",
+    "error_reporting=-1",
+    "-d",
+    "html_errors=0",
+    "-d",
+    "date.timezone=UTC",
+    "-d",
+    "opcache.enable_cli=0"
+  ],
+  "candidate_sha256": null,
+  "stage": 1,
+  "exploratory": false,
+  "cases": [
+    {
+      "case": "cases/1_01_hello.php",
+      "sha256": "0b2e2996fe8940eb9a4c3dec0f7bdd5055ffc42d5d7e27915a058a8a3f6e2c5e",
+      "reference": {
+        "exit": 0,
+        "out": "SGVsbG8sIFBIUAo=",
+        "err": ""
+      },
+      "status": "REF"
+    },
+    {
+      "case": "cases/1_02_bytes.php",
+      "sha256": "16e944bac0fba3c186912a50f2a7fbdf9875cd43733fe71756ee7fe9e310440a",
+      "reference": {
+        "exit": 0,
+        "out": "QQBC/w==",
+        "err": ""
+      },
+      "status": "REF"
+    },
+    {
+      "case": "cases/1_03_precedence.php",
+      "sha256": "cdfbfdf185132a9d14eb8679d444fbb3c063ef2cb79e99900f2bd833fa47bb20",
+      "reference": {
+        "exit": 0,
+        "out": "MTQK",
+        "err": ""
+      },
+      "status": "REF"
+    }
+  ]
+}

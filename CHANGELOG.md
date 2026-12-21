@@ -10,3 +10,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Initial repository structure with English-default `README.md`, Spanish `README.es.md`, and PHPX pangolin mascot (`assets/logo.png`).
 - MIT `LICENSE`, `STATUS.md`, `COMPATIBILITY.md`, `CONTRIBUTING.md`, `SECURITY.md`, and GitHub Issue templates.
 - Differential compatibility harness and 20 staged PHP test cases under `tools/compat/`.
+- Certified PHP `8.5.14` reference captures (`reports/ref-8.5.14-stage1-initial.json`, `reports/ref-8.5.14-stage4-initial.json`).
+- `docs/adr/ADR-001-core-architecture-and-reuse.md` recording empirical candidate engine evaluation and clean-room safe-Rust core decision.
