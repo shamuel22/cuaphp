@@ -1,0 +1,324 @@
+{
+  "php_version": "8.5.14",
+  "php_sha256": "20b0ccb22d91001b18ce1616d10160ca186d2f435ad09746cfeac0555c25ba86",
+  "flags_reference": [
+    "-n",
+    "-d",
+    "display_errors=stderr",
+    "-d",
+    "log_errors=0",
+    "-d",
+    "error_reporting=-1",
+    "-d",
+    "html_errors=0",
+    "-d",
+    "date.timezone=UTC",
+    "-d",
+    "opcache.enable_cli=0"
+  ],
+  "candidate_sha256": "cd3ddf0eb6ea45e89340b30ada19442705f7eb871dcbec677a6945fd7d519e19",
+  "stage": 4,
+  "exploratory": false,
+  "cases": [
+    {
+      "case": "cases/1_01_hello.php",
+      "sha256": "0b2e2996fe8940eb9a4c3dec0f7bdd5055ffc42d5d7e27915a058a8a3f6e2c5e",
+      "reference": {
+        "exit": 0,
+        "out": "SGVsbG8sIFBIUAo=",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "SGVsbG8sIFBIUAo=",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/1_02_bytes.php",
+      "sha256": "16e944bac0fba3c186912a50f2a7fbdf9875cd43733fe71756ee7fe9e310440a",
+      "reference": {
+        "exit": 0,
+        "out": "QQBC/w==",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "QQBC/w==",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/1_03_precedence.php",
+      "sha256": "cdfbfdf185132a9d14eb8679d444fbb3c063ef2cb79e99900f2bd833fa47bb20",
+      "reference": {
+        "exit": 0,
+        "out": "MTQK",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "MTQK",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/2_04_short_circuit.php",
+      "sha256": "cf98ac4f2fce43543d5a92b179bf101fa3500071fe65a898b9aac9c1a224944e",
+      "reference": {
+        "exit": 0,
+        "out": "MAo=",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "MAo=",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/2_05_coercion.php",
+      "sha256": "c97f7f12d6374bc45b11cfa72b3a5fdbcb28a780448e5844a3ab33c7d1dcbc64",
+      "reference": {
+        "exit": 0,
+        "out": "Ym9vbChmYWxzZSkKYm9vbCh0cnVlKQpib29sKGZhbHNlKQppbnQoNykK",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "Ym9vbChmYWxzZSkKYm9vbCh0cnVlKQpib29sKGZhbHNlKQppbnQoNykK",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/2_06_warning.php",
+      "sha256": "06d17a60ebfd87046891f9e344577f485df5999e1bd514640ba74304b5f1549e",
+      "reference": {
+        "exit": 0,
+        "out": "YmVmb3JlCmFmdGVyCg==",
+        "err": "V2FybmluZzogVW5kZWZpbmVkIHZhcmlhYmxlICRtaXNzaW5nIGluIC9ob21lL2x1L3BocHgvdG9vbHMvY29tcGF0L2Nhc2VzLzJfMDZfd2FybmluZy5waHAgb24gbGluZSAzCg=="
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "YmVmb3JlCmFmdGVyCg==",
+        "err": "V2FybmluZzogVW5kZWZpbmVkIHZhcmlhYmxlICRtaXNzaW5nIGluIC9ob21lL2x1L3BocHgvdG9vbHMvY29tcGF0L2Nhc2VzLzJfMDZfd2FybmluZy5waHAgb24gbGluZSAzCg=="
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/2_07_exit.php",
+      "sha256": "e09e55858cc57593015a09802709407a128cf0427d37b5ca51660f0824368d61",
+      "reference": {
+        "exit": 7,
+        "out": "ZG9uZQo=",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 7,
+        "out": "ZG9uZQo=",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/2_08_syntax_error.php",
+      "sha256": "01688599ce5dd64af4124fc9a52282f11a44fac24915cef45889abe0da5913c4",
+      "reference": {
+        "exit": 255,
+        "out": "",
+        "err": "UGFyc2UgZXJyb3I6IHN5bnRheCBlcnJvciwgdW5leHBlY3RlZCB0b2tlbiAiOyIgaW4gL2hvbWUvbHUvcGhweC90b29scy9jb21wYXQvY2FzZXMvMl8wOF9zeW50YXhfZXJyb3IucGhwIG9uIGxpbmUgMwo="
+      },
+      "candidate": {
+        "exit": 255,
+        "out": "",
+        "err": "UGFyc2UgZXJyb3I6IHN5bnRheCBlcnJvciwgdW5leHBlY3RlZCB0b2tlbiAiOyIgaW4gL2hvbWUvbHUvcGhweC90b29scy9jb21wYXQvY2FzZXMvMl8wOF9zeW50YXhfZXJyb3IucGhwIG9uIGxpbmUgMwo="
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/2_09_loop.php",
+      "sha256": "4b53daf341aacc92357c15d1732bc15199a6152674dd6f04e34c60a182aad2b9",
+      "reference": {
+        "exit": 0,
+        "out": "MTIK",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "MTIK",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/3_10_keys.php",
+      "sha256": "bba34245f653a0205fe056181d9c30999be1a05b34177ec702ab1250569d5463",
+      "reference": {
+        "exit": 0,
+        "out": "aW50KDgpCnN0cmluZygxKSAiYyIKc3RyaW5nKDIpICIwOCIKc3RyaW5nKDEpICJiIgppbnQoLTIpCnN0cmluZygxKSAiZCIKaW50KDkpCnN0cmluZygxKSAiZSIK",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "aW50KDgpCnN0cmluZygxKSAiYyIKc3RyaW5nKDIpICIwOCIKc3RyaW5nKDEpICJiIgppbnQoLTIpCnN0cmluZygxKSAiZCIKaW50KDkpCnN0cmluZygxKSAiZSIK",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/3_11_nested_copy.php",
+      "sha256": "81231b4e9c815eacf8b1c0bf3a085464e30286fdfa9cc36ad300dd1456bcaf00",
+      "reference": {
+        "exit": 0,
+        "out": "MS8yCg==",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "MS8yCg==",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/3_12_alias_in_copy.php",
+      "sha256": "5a52648aa3981f708c87c21f0c8599d2f4f8c1daa4bccd8916a8fa68de7940ed",
+      "reference": {
+        "exit": 0,
+        "out": "OTI5OAo=",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "OTI5OAo=",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/3_13_foreach_alias.php",
+      "sha256": "7ccf5df3f86512683813035e34e1056cddf30c0e7835e91421309119978270de",
+      "reference": {
+        "exit": 0,
+        "out": "YXJyYXkoMykgewogIFswXT0+CiAgaW50KDEpCiAgWzFdPT4KICBpbnQoMikKICBbMl09PgogIGludCgyKQp9Cg==",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "YXJyYXkoMykgewogIFswXT0+CiAgaW50KDEpCiAgWzFdPT4KICBpbnQoMikKICBbMl09PgogIGludCgyKQp9Cg==",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/3_14_closure.php",
+      "sha256": "a942bc677e92096b4ff6f087fdb09f19ff9ba113c28464f0528792eaad4aa798",
+      "reference": {
+        "exit": 0,
+        "out": "MTIvMTMvMTMK",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "MTIvMTMvMTMK",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/3_15_finally.php",
+      "sha256": "e53da753d94e33633e8ba7092268afd205f5df3a9648bfb7bd0a46b0b7162620",
+      "reference": {
+        "exit": 0,
+        "out": "Y2xlYW51cAoxCg==",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "Y2xlYW51cAoxCg==",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/3_16_strict_types.php",
+      "sha256": "9d2b540a3fd95a67a94f3d0907fc505a0e09585773567581780bc3c03ca4fb84",
+      "reference": {
+        "exit": 0,
+        "out": "VHlwZUVycm9yCg==",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "VHlwZUVycm9yCg==",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/4_17_identity.php",
+      "sha256": "72b3f8db923105931ebd7da6f4de2c92e011767ed3a8464097889a93498998b2",
+      "reference": {
+        "exit": 0,
+        "out": "Ym9vbCh0cnVlKQpib29sKGZhbHNlKQppbnQoMikKaW50KDEpCg==",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "Ym9vbCh0cnVlKQpib29sKGZhbHNlKQppbnQoMikKaW50KDEpCg==",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/4_18_destructor.php",
+      "sha256": "6a99da0ea84288a5023638eb2da3fc223cda9a2ad5afe43aa6629364b10f4b0f",
+      "reference": {
+        "exit": 0,
+        "out": "c3RpbGwKZnJlZWQKZW5kCg==",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "c3RpbGwKZnJlZWQKZW5kCg==",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/4_19_autoload.php",
+      "sha256": "bfbe4f7453975171e8a2207c76484df8b70e5b9e3281b69af6e4449fdba6747c",
+      "reference": {
+        "exit": 0,
+        "out": "U2VydmljZQo=",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "U2VydmljZQo=",
+        "err": ""
+      },
+      "status": "PASS"
+    },
+    {
+      "case": "cases/4_20_generator.php",
+      "sha256": "88d3928062b0eaa353df3c2ffbf27ffaad960e4f9471e6171a59a9df78b9019f",
+      "reference": {
+        "exit": 0,
+        "out": "MQpjbG9zZWQK",
+        "err": ""
+      },
+      "candidate": {
+        "exit": 0,
+        "out": "MQpjbG9zZWQK",
+        "err": ""
+      },
+      "status": "PASS"
+    }
+  ]
+}

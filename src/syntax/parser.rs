@@ -2,9 +2,9 @@ use crate::bytecode::{ClassKind, IncludeKind, TypeHint, Visibility};
 use crate::host::Diagnostic;
 use crate::source::{SourceFile, Span};
 use crate::syntax::ast::{
-    ArrayItem, BinaryOp, CallArgExpr, CallTarget, CatchBlock, ClassConstDecl, ClassDecl,
-    ClosureUse, Expr, ExprKind, LValue, LogicalOp, MethodDecl, NewTarget, Param, Program,
-    PropertyDecl, Stmt, StmtKind, SwitchCase, UnaryOp, UseItem,
+    ArrayItem, AttributeDecl, BinaryOp, CallArgExpr, CallTarget, CatchBlock, ClassConstDecl,
+    ClassDecl, ClosureUse, EnumCaseDecl, Expr, ExprKind, LValue, LogicalOp, MatchArm, MethodDecl,
+    NewTarget, Param, Program, PropertyDecl, Stmt, StmtKind, SwitchCase, UnaryOp, UseItem,
 };
 use crate::syntax::lexer::{StringPart, Token, TokenKind};
 
@@ -118,11 +118,29 @@ impl<'a> Parser<'a> {
             TokenKind::LBrace => self.parse_block(),
             TokenKind::Namespace => self.parse_namespace_stmt(),
             TokenKind::Use => self.parse_use_import_stmt(),
+            TokenKind::HashLBracket => {
+                let attrs = self.parse_attributes()?;
+                match self.peek().kind {
+                    TokenKind::Class
+                    | TokenKind::Interface
+                    | TokenKind::Trait
+                    | TokenKind::Enum
+                    | TokenKind::Abstract
+                    | TokenKind::Final
+                    | TokenKind::Readonly => self.parse_class_like_decl(attrs),
+                    TokenKind::Function if self.is_named_function_decl() => {
+                        self.parse_function_decl(attrs)
+                    }
+                    _ => Err(self.unexpected_token(self.peek())),
+                }
+            }
             TokenKind::Class
             | TokenKind::Interface
             | TokenKind::Trait
+            | TokenKind::Enum
             | TokenKind::Abstract
-            | TokenKind::Final => self.parse_class_like_decl(),
+            | TokenKind::Final
+            | TokenKind::Readonly => self.parse_class_like_decl(Vec::new()),
             TokenKind::Echo => self.parse_echo_stmt(),
             TokenKind::If => self.parse_if_stmt(),
             TokenKind::While => self.parse_while_stmt(),
@@ -133,7 +151,9 @@ impl<'a> Parser<'a> {
             TokenKind::Break => self.parse_jump_stmt(true),
             TokenKind::Continue => self.parse_jump_stmt(false),
             TokenKind::Unset => self.parse_unset_stmt(),
-            TokenKind::Function if self.is_named_function_decl() => self.parse_function_decl(),
+            TokenKind::Function if self.is_named_function_decl() => {
+                self.parse_function_decl(Vec::new())
+            }
             TokenKind::Return => self.parse_return_stmt(),
             TokenKind::Throw => self.parse_throw_stmt(),
             TokenKind::Try => self.parse_try_stmt(),
@@ -220,10 +240,48 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_class_like_decl(&mut self) -> Result<Stmt, Diagnostic> {
+    fn parse_attributes(&mut self) -> Result<Vec<AttributeDecl>, Diagnostic> {
+        let mut attrs = Vec::new();
+        while matches!(self.peek().kind, TokenKind::HashLBracket) {
+            let group_start = self.peek().span;
+            self.pos += 1;
+            loop {
+                let a_start = self.peek().span;
+                let name = self.parse_qualified_name()?;
+                let (args, a_end) = if matches!(self.peek().kind, TokenKind::LParen) {
+                    let (call_args, end) = self.parse_call_args()?;
+                    (call_args.into_iter().map(|a| a.value).collect(), end)
+                } else {
+                    (Vec::new(), self.tokens[self.pos - 1].span)
+                };
+                attrs.push(AttributeDecl {
+                    name,
+                    args,
+                    span: a_start.merge(a_end),
+                });
+                if matches!(self.peek().kind, TokenKind::Comma) {
+                    self.pos += 1;
+                    if matches!(self.peek().kind, TokenKind::RBracket) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let _ = group_start;
+            self.expect_kind(&TokenKind::RBracket)?;
+        }
+        Ok(attrs)
+    }
+
+    fn parse_class_like_decl(
+        &mut self,
+        attributes: Vec<AttributeDecl>,
+    ) -> Result<Stmt, Diagnostic> {
         let start = self.peek().span;
         let mut is_abstract = false;
         let mut is_final = false;
+        let mut is_readonly = false;
         loop {
             match self.peek().kind {
                 TokenKind::Abstract => {
@@ -232,6 +290,10 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Final => {
                     is_final = true;
+                    self.pos += 1;
+                }
+                TokenKind::Readonly => {
+                    is_readonly = true;
                     self.pos += 1;
                 }
                 _ => break,
@@ -256,9 +318,19 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 ClassKind::Trait
             }
+            TokenKind::Enum => {
+                self.pos += 1;
+                ClassKind::Enum
+            }
             _ => return Err(self.unexpected_token(self.peek())),
         };
         let name = self.expect_ident()?;
+
+        let mut enum_backing = None;
+        if kind == ClassKind::Enum && matches!(self.peek().kind, TokenKind::Colon) {
+            self.pos += 1;
+            enum_backing = self.try_parse_type_hint()?;
+        }
 
         let mut parent = None;
         let mut interfaces = Vec::new();
@@ -288,6 +360,7 @@ impl<'a> Parser<'a> {
         let mut properties = Vec::new();
         let mut constants = Vec::new();
         let mut methods = Vec::new();
+        let mut enum_cases = Vec::new();
 
         while !self.at_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
             if matches!(self.peek().kind, TokenKind::Use) {
@@ -301,11 +374,37 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
+            let member_attrs = if matches!(self.peek().kind, TokenKind::HashLBracket) {
+                self.parse_attributes()?
+            } else {
+                Vec::new()
+            };
+
+            if kind == ClassKind::Enum && matches!(self.peek().kind, TokenKind::Case) {
+                let c_start = self.peek().span;
+                self.pos += 1;
+                let cname = self.expect_member_name()?;
+                let val = if matches!(self.peek().kind, TokenKind::Assign) {
+                    self.pos += 1;
+                    Some(self.parse_expr(0)?)
+                } else {
+                    None
+                };
+                let c_end = self.expect_kind(&TokenKind::Semicolon)?;
+                enum_cases.push(EnumCaseDecl {
+                    name: cname,
+                    value: val,
+                    span: c_start.merge(c_end),
+                });
+                continue;
+            }
+
             let m_start = self.peek().span;
             let mut visibility = Visibility::Public;
             let mut is_static = false;
             let mut m_abstract = false;
             let mut m_final = false;
+            let mut m_readonly = false;
             loop {
                 match self.peek().kind {
                     TokenKind::Public => {
@@ -330,6 +429,10 @@ impl<'a> Parser<'a> {
                     }
                     TokenKind::Final => {
                         m_final = true;
+                        self.pos += 1;
+                    }
+                    TokenKind::Readonly => {
+                        m_readonly = true;
                         self.pos += 1;
                     }
                     _ => break,
@@ -372,6 +475,7 @@ impl<'a> Parser<'a> {
                     is_final: m_final,
                     params,
                     return_type,
+                    attributes: member_attrs,
                     body,
                     span: m_start.merge(end),
                 });
@@ -391,8 +495,10 @@ impl<'a> Parser<'a> {
                         name: pname,
                         visibility,
                         is_static,
+                        is_readonly: m_readonly || is_readonly,
                         type_hint: type_hint.clone(),
                         default_expr,
+                        attributes: member_attrs.clone(),
                         span: m_start.merge(p_end),
                     });
                     if matches!(self.peek().kind, TokenKind::Comma) {
@@ -411,12 +517,16 @@ impl<'a> Parser<'a> {
             kind: StmtKind::ClassDecl(ClassDecl {
                 name,
                 kind,
+                is_readonly,
                 parent,
                 interfaces,
                 traits,
                 properties,
                 constants,
                 methods,
+                attributes,
+                enum_backing,
+                enum_cases,
                 span,
             }),
             span,
@@ -717,7 +827,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_function_decl(&mut self) -> Result<Stmt, Diagnostic> {
+    fn parse_function_decl(&mut self, attributes: Vec<AttributeDecl>) -> Result<Stmt, Diagnostic> {
         let start = self.peek().span;
         self.pos += 1;
         if matches!(self.peek().kind, TokenKind::Amp) {
@@ -732,6 +842,7 @@ impl<'a> Parser<'a> {
                 name,
                 params,
                 return_type,
+                attributes,
                 body,
             },
             span: start.merge(body_span),
@@ -743,6 +854,34 @@ impl<'a> Parser<'a> {
         let mut params = Vec::new();
         while !matches!(self.peek().kind, TokenKind::RParen | TokenKind::Eof) {
             let p_start = self.peek().span;
+            let attributes = if matches!(self.peek().kind, TokenKind::HashLBracket) {
+                self.parse_attributes()?
+            } else {
+                Vec::new()
+            };
+            let mut visibility = None;
+            let mut is_readonly = false;
+            loop {
+                match self.peek().kind {
+                    TokenKind::Public => {
+                        visibility = Some(Visibility::Public);
+                        self.pos += 1;
+                    }
+                    TokenKind::Protected => {
+                        visibility = Some(Visibility::Protected);
+                        self.pos += 1;
+                    }
+                    TokenKind::Private => {
+                        visibility = Some(Visibility::Private);
+                        self.pos += 1;
+                    }
+                    TokenKind::Readonly => {
+                        is_readonly = true;
+                        self.pos += 1;
+                    }
+                    _ => break,
+                }
+            }
             let type_hint = self.try_parse_type_hint()?;
             let mut by_ref = false;
             if matches!(self.peek().kind, TokenKind::Amp) {
@@ -767,9 +906,12 @@ impl<'a> Parser<'a> {
             params.push(Param {
                 name,
                 type_hint,
+                visibility,
+                is_readonly,
                 by_ref,
                 variadic,
                 default_expr,
+                attributes,
                 span: p_start.merge(p_end),
             });
             if matches!(self.peek().kind, TokenKind::Comma) {
@@ -794,6 +936,40 @@ impl<'a> Parser<'a> {
         }
     }
 
+    fn try_parse_single_type(&mut self) -> Result<Option<TypeHint>, Diagnostic> {
+        match self.peek().kind.clone() {
+            TokenKind::Array => {
+                self.pos += 1;
+                Ok(Some(TypeHint::Array))
+            }
+            TokenKind::Null => {
+                self.pos += 1;
+                Ok(Some(TypeHint::Null))
+            }
+            TokenKind::False => {
+                self.pos += 1;
+                Ok(Some(TypeHint::Bool))
+            }
+            TokenKind::True => {
+                self.pos += 1;
+                Ok(Some(TypeHint::Bool))
+            }
+            TokenKind::Static => {
+                self.pos += 1;
+                Ok(Some(TypeHint::Named(b"static".to_vec())))
+            }
+            TokenKind::Ident(_) | TokenKind::Backslash => {
+                let qname = self.parse_qualified_name()?;
+                if !qname.contains(&b'\\') {
+                    Ok(Some(ident_to_type_hint(&qname)))
+                } else {
+                    Ok(Some(TypeHint::Named(qname)))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn try_parse_type_hint(&mut self) -> Result<Option<TypeHint>, Diagnostic> {
         let nullable = if matches!(self.peek().kind, TokenKind::Question) {
             self.pos += 1;
@@ -801,41 +977,27 @@ impl<'a> Parser<'a> {
         } else {
             false
         };
-        let base = match self.peek().kind.clone() {
-            TokenKind::Array => {
-                self.pos += 1;
-                Some(TypeHint::Array)
-            }
-            TokenKind::Null => {
-                self.pos += 1;
-                Some(TypeHint::Null)
-            }
-            TokenKind::Static => {
-                self.pos += 1;
-                Some(TypeHint::Named(b"static".to_vec()))
-            }
-            TokenKind::Ident(_) | TokenKind::Backslash => {
-                let qname = self.parse_qualified_name()?;
-                if !qname.contains(&b'\\') {
-                    Some(ident_to_type_hint(&qname))
-                } else {
-                    Some(TypeHint::Named(qname))
-                }
-            }
-            _ => {
-                if nullable {
-                    return Err(self.unexpected_token(self.peek()));
-                }
-                None
-            }
-        };
-        Ok(base.map(|h| {
+        let Some(first) = self.try_parse_single_type()? else {
             if nullable {
-                TypeHint::Nullable(Box::new(h))
-            } else {
-                h
+                return Err(self.unexpected_token(self.peek()));
             }
-        }))
+            return Ok(None);
+        };
+        if nullable {
+            return Ok(Some(TypeHint::Nullable(Box::new(first))));
+        }
+        if matches!(self.peek().kind, TokenKind::Pipe) {
+            let mut parts = vec![first];
+            while matches!(self.peek().kind, TokenKind::Pipe) {
+                self.pos += 1;
+                let next = self
+                    .try_parse_single_type()?
+                    .ok_or_else(|| self.unexpected_token(self.peek()))?;
+                parts.push(next);
+            }
+            return Ok(Some(TypeHint::Union(parts)));
+        }
+        Ok(Some(first))
     }
 
     fn parse_qualified_name(&mut self) -> Result<Vec<u8>, Diagnostic> {
@@ -1015,6 +1177,11 @@ impl<'a> Parser<'a> {
             TokenKind::True => b"true".to_vec(),
             TokenKind::False => b"false".to_vec(),
             TokenKind::Null => b"null".to_vec(),
+            TokenKind::Readonly => b"readonly".to_vec(),
+            TokenKind::Enum => b"enum".to_vec(),
+            TokenKind::Match => b"match".to_vec(),
+            TokenKind::Fn => b"fn".to_vec(),
+            TokenKind::Case => b"case".to_vec(),
             _ => return Err(self.unexpected_token(&tok)),
         };
         self.pos += 1;
@@ -1037,8 +1204,9 @@ impl<'a> Parser<'a> {
         loop {
             let tok = self.peek().clone();
 
-            // Postfix `->prop` or `->method(...)`
-            if matches!(tok.kind, TokenKind::Arrow) {
+            // Postfix `->prop`, `->method(...)`, `?->prop`, `?->method(...)`
+            if matches!(tok.kind, TokenKind::Arrow | TokenKind::NullsafeArrow) {
+                let nullsafe = matches!(tok.kind, TokenKind::NullsafeArrow);
                 if 70 < min_bp {
                     break;
                 }
@@ -1050,19 +1218,34 @@ impl<'a> Parser<'a> {
                     end = arg_end;
                     let span = lhs.span.merge(end);
                     lhs = Expr {
-                        kind: ExprKind::MethodCall {
-                            object: Box::new(lhs),
-                            name: member,
-                            args,
+                        kind: if nullsafe {
+                            ExprKind::NullsafeMethodCall {
+                                object: Box::new(lhs),
+                                name: member,
+                                args,
+                            }
+                        } else {
+                            ExprKind::MethodCall {
+                                object: Box::new(lhs),
+                                name: member,
+                                args,
+                            }
                         },
                         span,
                     };
                 } else {
                     let span = lhs.span.merge(end);
                     lhs = Expr {
-                        kind: ExprKind::PropertyFetch {
-                            object: Box::new(lhs),
-                            name: member,
+                        kind: if nullsafe {
+                            ExprKind::NullsafePropertyFetch {
+                                object: Box::new(lhs),
+                                name: member,
+                            }
+                        } else {
+                            ExprKind::PropertyFetch {
+                                object: Box::new(lhs),
+                                name: member,
+                            }
                         },
                         span,
                     };
@@ -1143,6 +1326,25 @@ impl<'a> Parser<'a> {
                         pre: false,
                     },
                     span: tok.span,
+                };
+                continue;
+            }
+
+            // Null coalescing `??` (right-associative, binds tighter than ternary)
+            if matches!(tok.kind, TokenKind::QuestionQuestion) {
+                let (l_bp, r_bp) = (20, 19);
+                if l_bp < min_bp {
+                    break;
+                }
+                self.pos += 1;
+                let rhs = self.parse_expr(r_bp)?;
+                let span = lhs.span.merge(rhs.span);
+                lhs = Expr {
+                    kind: ExprKind::Coalesce {
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(rhs),
+                    },
+                    span,
                 };
                 continue;
             }
@@ -1399,6 +1601,8 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Function => self.parse_closure_expr(),
+            TokenKind::Fn => self.parse_arrow_function_expr(),
+            TokenKind::Match => self.parse_match_expr(),
             TokenKind::Clone => {
                 self.pos += 1;
                 let inner = self.parse_expr(65)?;
@@ -1703,6 +1907,78 @@ impl<'a> Parser<'a> {
         }
         let end = self.expect_kind(close)?;
         Ok((items, end))
+    }
+
+    fn parse_arrow_function_expr(&mut self) -> Result<Expr, Diagnostic> {
+        let start = self.peek().span;
+        self.pos += 1;
+        if matches!(self.peek().kind, TokenKind::Amp) {
+            self.pos += 1;
+        }
+        let params = self.parse_param_list()?;
+        let return_type = self.parse_optional_return_type()?;
+        self.expect_kind(&TokenKind::FatArrow)?;
+        let expr = self.parse_expr(0)?;
+        let span = start.merge(expr.span);
+        Ok(Expr {
+            kind: ExprKind::ArrowFunction {
+                params,
+                return_type,
+                expr: Box::new(expr),
+            },
+            span,
+        })
+    }
+
+    fn parse_match_expr(&mut self) -> Result<Expr, Diagnostic> {
+        let start = self.peek().span;
+        self.pos += 1;
+        self.expect_kind(&TokenKind::LParen)?;
+        let subject = self.parse_expr(0)?;
+        self.expect_kind(&TokenKind::RParen)?;
+        self.expect_kind(&TokenKind::LBrace)?;
+        let mut arms = Vec::new();
+        while !self.at_eof() && !matches!(self.peek().kind, TokenKind::RBrace) {
+            let arm_start = self.peek().span;
+            let conds = if matches!(self.peek().kind, TokenKind::Default) {
+                self.pos += 1;
+                if matches!(self.peek().kind, TokenKind::Comma) {
+                    self.pos += 1;
+                }
+                None
+            } else {
+                let mut list = vec![self.parse_expr(0)?];
+                while matches!(self.peek().kind, TokenKind::Comma) {
+                    self.pos += 1;
+                    if matches!(self.peek().kind, TokenKind::FatArrow) {
+                        break;
+                    }
+                    list.push(self.parse_expr(0)?);
+                }
+                Some(list)
+            };
+            self.expect_kind(&TokenKind::FatArrow)?;
+            let body = self.parse_expr(0)?;
+            let arm_end = body.span;
+            arms.push(MatchArm {
+                conds,
+                body,
+                span: arm_start.merge(arm_end),
+            });
+            if matches!(self.peek().kind, TokenKind::Comma) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let end = self.expect_kind(&TokenKind::RBrace)?;
+        Ok(Expr {
+            kind: ExprKind::Match {
+                subject: Box::new(subject),
+                arms,
+            },
+            span: start.merge(end),
+        })
     }
 
     fn parse_closure_expr(&mut self) -> Result<Expr, Diagnostic> {

@@ -10,10 +10,16 @@ use crate::bytecode::{
 use crate::heap::{
     ArrayId, ArrayKey, ClassDef, ClosureObject, ExceptionId, ExceptionObject, FinalizeEvent,
     GeneratorId, GeneratorObject, GeneratorStatus, Heap, ObjectId, ObjectInstance, PhpArray, RefId,
-    RuntimeMethodDef, RuntimePropDef, exception_matches_catch, normalize_class_name,
+    RuntimeAttribute, RuntimeMethodDef, RuntimePropDef, exception_matches_catch,
+    normalize_class_name,
 };
 use crate::host::{Diagnostic, Host};
+use crate::json::{
+    JSON_HEX_TAG, JSON_PRETTY_PRINT, JSON_THROW_ON_ERROR, JSON_UNESCAPED_SLASHES,
+    JSON_UNESCAPED_UNICODE,
+};
 use crate::source::SourceFile;
+use crate::stdlib::BuiltinOutcome;
 use crate::value::{Value, ValueError, check_or_coerce_type};
 
 /// Independent execution resource budget for a single VM run.
@@ -53,35 +59,52 @@ enum PendingAction {
 }
 
 #[derive(Debug)]
-struct CallFrame {
-    func_ref: FuncRef,
-    regs: Vec<Value>,
-    pc: usize,
-    return_dst: Option<Reg>,
+pub(crate) struct StreamEntry {
+    pub(crate) file: fs::File,
+    pub(crate) eof: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct CallFrame {
+    pub(crate) func_ref: FuncRef,
+    pub(crate) regs: Vec<Value>,
+    pub(crate) pc: usize,
+    pub(crate) return_dst: Option<Reg>,
+    /// When true, store frame return value in `Vm::nested_return` instead of a caller register.
+    pub(crate) capture_nested_return: bool,
     /// Class scope of the currently executing method (for visibility, `self`, `parent`, `static`).
-    called_class: Option<Vec<u8>>,
-    declaring_class: Option<Vec<u8>>,
+    pub(crate) called_class: Option<Vec<u8>>,
+    pub(crate) declaring_class: Option<Vec<u8>>,
     /// When running a generator step, points to the active `GeneratorId`.
-    active_generator: Option<GeneratorId>,
+    pub(crate) active_generator: Option<GeneratorId>,
     /// When returning from a constructor, return the newly created object handle.
-    ctor_return_obj: Option<ObjectId>,
+    pub(crate) ctor_return_obj: Option<ObjectId>,
     /// When returning from an `include`/`require`, default return value is `int(1)`.
-    is_include: bool,
+    pub(crate) is_include: bool,
     foreach_stack: Vec<ForeachTarget>,
     finally_stack: Vec<PendingAction>,
 }
 
 /// Register-based virtual machine with generational heap, CoW arrays, reference cells,
-/// OOP classes/inheritance/interfaces/traits, deterministic `__destruct()`, cycle GC,
-/// namespaces, `include`/`require`, `spl_autoload_register`, and suspendable generators.
+/// OOP classes/inheritance/interfaces/traits/enums, attributes, Reflection, JSON, SPL,
+/// deterministic `__destruct()`, cycle GC, namespaces, `include`/`require`, autoload,
+/// and suspendable generators.
 pub struct Vm {
     budget: ExecutionBudget,
-    heap: Heap,
-    units: Vec<Program>,
-    fn_table: HashMap<Vec<u8>, FuncRef>,
-    classes: HashMap<String, ClassDef>,
-    autoloaders: Vec<Value>,
-    constants: HashMap<Vec<u8>, Value>,
+    pub(crate) heap: Heap,
+    pub(crate) units: Vec<Program>,
+    pub(crate) fn_table: HashMap<Vec<u8>, FuncRef>,
+    pub(crate) classes: HashMap<String, ClassDef>,
+    pub(crate) autoloaders: Vec<Value>,
+    pub(crate) constants: HashMap<Vec<u8>, Value>,
+    pub(crate) superglobals: HashMap<Vec<u8>, RefId>,
+    pub(crate) cli_args: Vec<String>,
+    pub(crate) streams: HashMap<i64, StreamEntry>,
+    pub(crate) next_stream_id: i64,
+    pub(crate) last_json_error: i64,
+    pub(crate) last_json_error_msg: String,
+    pub(crate) raw_request_body: Vec<u8>,
+    nested_return: Option<Value>,
     included_files: HashSet<PathBuf>,
     steps: u64,
     suppress_depth: u32,
@@ -89,6 +112,22 @@ pub struct Vm {
 
 impl Vm {
     pub fn new(budget: ExecutionBudget) -> Self {
+        let mut heap = Heap::new();
+        let mut superglobals = HashMap::new();
+        for name in [
+            b"_GET".as_slice(),
+            b"_POST",
+            b"_SERVER",
+            b"_COOKIE",
+            b"_SESSION",
+            b"_ENV",
+            b"_REQUEST",
+        ] {
+            let aid = heap.alloc_array(PhpArray::new());
+            let rid = heap.alloc_ref(Value::Array(aid));
+            superglobals.insert(name.to_vec(), rid);
+        }
+
         let mut constants = HashMap::new();
         constants.insert(
             b"DIRECTORY_SEPARATOR".to_vec(),
@@ -96,16 +135,44 @@ impl Vm {
         );
         constants.insert(b"PHP_EOL".to_vec(), Value::Bytes(b"\n".to_vec()));
         constants.insert(b"PHP_VERSION".to_vec(), Value::Bytes(b"8.5.14".to_vec()));
+        constants.insert(b"PHP_VERSION_ID".to_vec(), Value::Int(80514));
         constants.insert(b"PHP_INT_SIZE".to_vec(), Value::Int(8));
         constants.insert(b"PHP_SAPI".to_vec(), Value::Bytes(b"cli".to_vec()));
+        constants.insert(b"PHP_OS".to_vec(), Value::Bytes(b"Linux".to_vec()));
+        constants.insert(b"PHP_OS_FAMILY".to_vec(), Value::Bytes(b"Linux".to_vec()));
+        constants.insert(b"PHP_SHLIB_SUFFIX".to_vec(), Value::Bytes(b"so".to_vec()));
+        constants.insert(b"E_ALL".to_vec(), Value::Int(30719));
+        constants.insert(b"FILE_APPEND".to_vec(), Value::Int(8));
+        constants.insert(b"JSON_HEX_TAG".to_vec(), Value::Int(JSON_HEX_TAG));
+        constants.insert(
+            b"JSON_UNESCAPED_SLASHES".to_vec(),
+            Value::Int(JSON_UNESCAPED_SLASHES),
+        );
+        constants.insert(b"JSON_PRETTY_PRINT".to_vec(), Value::Int(JSON_PRETTY_PRINT));
+        constants.insert(
+            b"JSON_UNESCAPED_UNICODE".to_vec(),
+            Value::Int(JSON_UNESCAPED_UNICODE),
+        );
+        constants.insert(
+            b"JSON_THROW_ON_ERROR".to_vec(),
+            Value::Int(JSON_THROW_ON_ERROR),
+        );
         Self {
             budget,
-            heap: Heap::new(),
+            heap,
             units: Vec::new(),
             fn_table: HashMap::new(),
             classes: HashMap::new(),
             autoloaders: Vec::new(),
             constants,
+            superglobals,
+            cli_args: Vec::new(),
+            streams: HashMap::new(),
+            next_stream_id: 1,
+            last_json_error: 0,
+            last_json_error_msg: "No error".to_string(),
+            raw_request_body: Vec::new(),
+            nested_return: None,
             included_files: HashSet::new(),
             steps: 0,
             suppress_depth: 0,
@@ -114,6 +181,86 @@ impl Vm {
 
     pub fn heap(&self) -> &Heap {
         &self.heap
+    }
+
+    pub fn set_cli_args(&mut self, args: Vec<String>) {
+        self.cli_args = args.clone();
+        let mut argv_arr = PhpArray::new();
+        for a in &args {
+            argv_arr.push(Value::Bytes(a.as_bytes().to_vec()));
+        }
+        let argv_id = self.heap.alloc_array(argv_arr);
+        if let Some(&srv_rid) = self.superglobals.get(b"_SERVER".as_slice())
+            && let Value::Array(srv_id) = self.heap.ref_val(srv_rid).clone()
+        {
+            if let Some(old) = self
+                .heap
+                .array_mut(srv_id)
+                .insert(ArrayKey::Bytes(b"argv".to_vec()), Value::Array(argv_id))
+            {
+                self.heap.release_value(&old);
+            }
+            if let Some(old) = self.heap.array_mut(srv_id).insert(
+                ArrayKey::Bytes(b"argc".to_vec()),
+                Value::Int(args.len() as i64),
+            ) {
+                self.heap.release_value(&old);
+            }
+        } else {
+            self.heap.release_array(argv_id);
+        }
+    }
+
+    pub fn set_superglobal_array(&mut self, name: &[u8], arr: PhpArray) {
+        let aid = self.heap.alloc_array(arr);
+        if let Some(&rid) = self.superglobals.get(name) {
+            self.heap.set_ref_val(rid, Value::Array(aid));
+        } else {
+            let rid = self.heap.alloc_ref(Value::Array(aid));
+            self.superglobals.insert(name.to_vec(), rid);
+        }
+    }
+
+    pub fn read_superglobal_array(&self, name: &[u8]) -> Option<&PhpArray> {
+        let &rid = self.superglobals.get(name)?;
+        match self.heap.ref_val(rid) {
+            Value::Array(aid) => Some(self.heap.array(*aid)),
+            _ => None,
+        }
+    }
+
+    pub fn set_raw_request_body(&mut self, body: Vec<u8>) {
+        self.raw_request_body = body;
+    }
+
+    fn bind_frame_superglobals(
+        &mut self,
+        func_ref: FuncRef,
+        regs: &mut [Value],
+        include_cli_argv: bool,
+    ) {
+        let var_slots = self.chunk(func_ref).var_slots.clone();
+        for (vname, slot) in var_slots {
+            if let Some(&rid) = self.superglobals.get(&vname) {
+                self.heap.retain_ref(rid);
+                let old = std::mem::replace(&mut regs[slot.0 as usize], Value::Ref(rid));
+                self.heap.release_value(&old);
+            } else if include_cli_argv && vname == b"argv" && !self.cli_args.is_empty() {
+                let mut arr = PhpArray::new();
+                for a in &self.cli_args {
+                    arr.push(Value::Bytes(a.as_bytes().to_vec()));
+                }
+                let aid = self.heap.alloc_array(arr);
+                let old = std::mem::replace(&mut regs[slot.0 as usize], Value::Array(aid));
+                self.heap.release_value(&old);
+            } else if include_cli_argv && vname == b"argc" && !self.cli_args.is_empty() {
+                let old = std::mem::replace(
+                    &mut regs[slot.0 as usize],
+                    Value::Int(self.cli_args.len() as i64),
+                );
+                self.heap.release_value(&old);
+            }
+        }
     }
 
     fn load_unit(&mut self, program: Program) -> Result<UnitId, Diagnostic> {
@@ -141,7 +288,7 @@ impl Vm {
         Ok(unit)
     }
 
-    fn chunk(&self, fref: FuncRef) -> &FunctionChunk {
+    pub(crate) fn chunk(&self, fref: FuncRef) -> &FunctionChunk {
         &self.units[fref.unit.0].functions[fref.func.0 as usize]
     }
 
@@ -155,12 +302,14 @@ impl Vm {
             unit: entry_unit,
             func: FuncId(0),
         };
-        let main_regs = vec![Value::Undefined; self.chunk(entry_ref).register_count as usize];
+        let mut main_regs = vec![Value::Undefined; self.chunk(entry_ref).register_count as usize];
+        self.bind_frame_superglobals(entry_ref, &mut main_regs, true);
         let mut frames = vec![CallFrame {
             func_ref: entry_ref,
             regs: main_regs,
             pc: 0,
             return_dst: None,
+            capture_nested_return: false,
             called_class: None,
             declaring_class: None,
             active_generator: None,
@@ -176,7 +325,7 @@ impl Vm {
             self.release_frame(frame);
             let _ = self.process_finalizers(&mut frames, host);
         }
-        // Release autoloaders and static properties at script teardown.
+        // Release autoloaders, static properties, enum singletons, and superglobals at teardown.
         let loaders = std::mem::take(&mut self.autoloaders);
         for cb in loaders {
             self.heap.release_value(&cb);
@@ -184,9 +333,22 @@ impl Vm {
         let class_statics: Vec<Value> = self
             .classes
             .values_mut()
-            .flat_map(|c| c.static_props.drain().map(|(_, v)| v))
+            .flat_map(|c| {
+                let mut vals: Vec<Value> = c.static_props.drain().map(|(_, v)| v).collect();
+                vals.extend(c.constants.drain().map(|(_, (_, v))| v));
+                vals.extend(c.enum_cases.drain(..).map(|(_, _, oid)| Value::Object(oid)));
+                vals
+            })
             .collect();
         for v in class_statics {
+            self.heap.release_value(&v);
+        }
+        let sgs = std::mem::take(&mut self.superglobals);
+        for (_, rid) in sgs {
+            self.heap.release_ref(rid);
+        }
+        self.streams.clear();
+        if let Some(v) = self.nested_return.take() {
             self.heap.release_value(&v);
         }
         let _ = self.process_finalizers(&mut frames, host);
@@ -835,6 +997,19 @@ impl Vm {
                         continue;
                     }
 
+                    // Built-in SPL / Reflection / stdClass objects
+                    if let Some(outcome) = self.try_construct_builtin_object(
+                        &resolved, &spec, frames, host, unit_id, line,
+                    )? {
+                        match outcome {
+                            BuiltinOutcome::Value(v) => self.write_temp(frames, dst, v),
+                            BuiltinOutcome::Throw(exc) => {
+                                self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                            }
+                        }
+                        continue;
+                    }
+
                     if !self.ensure_class_loaded(frames, &resolved, host)? {
                         let exc = self.alloc_exc(
                             b"Error",
@@ -850,12 +1025,15 @@ impl Vm {
                     let cdef = self.classes.get(&key).expect("class loaded").clone();
                     if matches!(
                         cdef.kind,
-                        ClassKind::AbstractClass | ClassKind::Interface | ClassKind::Trait
+                        ClassKind::AbstractClass
+                            | ClassKind::Interface
+                            | ClassKind::Trait
+                            | ClassKind::Enum
                     ) {
                         let exc = self.alloc_exc(
                             b"Error",
                             format!(
-                                "Cannot instantiate abstract/interface/trait \"{}\"",
+                                "Cannot instantiate abstract/interface/trait/enum \"{}\"",
                                 String::from_utf8_lossy(&cdef.name)
                             ),
                             unit_id,
@@ -1067,8 +1245,51 @@ impl Vm {
                         Value::Object(oid) => {
                             let cname = self.heap.object(oid).class_name.clone();
                             let ckey = normalize_class_name(&cname);
+                            if self
+                                .classes
+                                .get(&ckey)
+                                .is_some_and(|c| c.kind == ClassKind::Enum)
+                            {
+                                self.heap.release_value(&new_val);
+                                self.heap.release_object(oid);
+                                let exc = self.alloc_exc(
+                                    b"Error",
+                                    format!(
+                                        "Cannot modify readonly property {}::${}",
+                                        String::from_utf8_lossy(&cname),
+                                        String::from_utf8_lossy(&prop_name)
+                                    ),
+                                    unit_id,
+                                    line,
+                                );
+                                self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                                continue;
+                            }
                             let pdef = self.find_prop_def(&ckey, &prop_name);
                             if let Some(pd) = &pdef {
+                                if pd.is_readonly
+                                    && self
+                                        .heap
+                                        .object(oid)
+                                        .props
+                                        .get(&prop_name)
+                                        .is_some_and(|cur| !matches!(cur, Value::Undefined))
+                                {
+                                    self.heap.release_value(&new_val);
+                                    self.heap.release_object(oid);
+                                    let exc = self.alloc_exc(
+                                        b"Error",
+                                        format!(
+                                            "Cannot modify readonly property {}::${}",
+                                            String::from_utf8_lossy(&cname),
+                                            String::from_utf8_lossy(&prop_name)
+                                        ),
+                                        unit_id,
+                                        line,
+                                    );
+                                    self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                                    continue;
+                                }
                                 if !self.can_access(frames, &pd.owner_class, pd.visibility) {
                                     self.heap.release_value(&new_val);
                                     self.heap.release_object(oid);
@@ -1262,6 +1483,18 @@ impl Vm {
                         }
                         Value::Object(oid) => {
                             let cname = self.heap.object(oid).class_name.clone();
+                            if let Some(outcome) = self.try_call_builtin_object_method(
+                                oid, &cname, &mlower, &spec, frames, host, unit_id, line,
+                            )? {
+                                self.heap.release_object(oid);
+                                match outcome {
+                                    BuiltinOutcome::Value(v) => self.write_temp(frames, dst, v),
+                                    BuiltinOutcome::Throw(exc) => {
+                                        self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                                    }
+                                }
+                                continue;
+                            }
                             let ckey = normalize_class_name(&cname);
                             let method_def = self
                                 .classes
@@ -1413,6 +1646,61 @@ impl Vm {
                         continue;
                     }
                     let ckey = normalize_class_name(&lookup_class);
+                    // Built-in Enum static methods: `cases()`, `from()`, `tryFrom()`
+                    if let Some(cdef) = self.classes.get(&ckey).cloned()
+                        && cdef.kind == ClassKind::Enum
+                    {
+                        match mlower.as_slice() {
+                            b"cases" => {
+                                let mut arr = PhpArray::new();
+                                for (_, _, oid) in &cdef.enum_cases {
+                                    self.heap.retain_object(*oid);
+                                    arr.push(Value::Object(*oid));
+                                }
+                                let aid = self.heap.alloc_array(arr);
+                                self.write_temp(frames, dst, Value::Array(aid));
+                                continue;
+                            }
+                            b"from" | b"tryfrom" => {
+                                let needle = spec
+                                    .args
+                                    .first()
+                                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
+                                let found = cdef.enum_cases.iter().find_map(|(_, bval, oid)| {
+                                    bval.as_ref()
+                                        .filter(|bv| bv.php_identical(&needle, &self.heap))
+                                        .map(|_| *oid)
+                                });
+                                let needle_disp =
+                                    String::from_utf8_lossy(&needle.to_echo_bytes(&self.heap))
+                                        .into_owned();
+                                self.heap.release_value(&needle);
+                                match found {
+                                    Some(oid) => {
+                                        self.heap.retain_object(oid);
+                                        self.write_temp(frames, dst, Value::Object(oid));
+                                    }
+                                    None if mlower == b"tryfrom" => {
+                                        self.write_temp(frames, dst, Value::Null);
+                                    }
+                                    None => {
+                                        let exc = self.alloc_exc(
+                                            b"ValueError",
+                                            format!(
+                                                "\"{needle_disp}\" is not a valid backing value for enum {}",
+                                                String::from_utf8_lossy(&cdef.name)
+                                            ),
+                                            unit_id,
+                                            line,
+                                        );
+                                        self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                                    }
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     let m_opt = self
                         .classes
                         .get(&ckey)
@@ -1578,9 +1866,12 @@ impl Vm {
                             self.throw_exception(frames, exc, instr_pc, stop_depth)?;
                         }
                     } else {
-                        let val =
-                            self.invoke_builtin(&fn_name, &spec, frames, host, unit_id, line)?;
-                        self.write_temp(frames, dst, val);
+                        match self.invoke_builtin(&fn_name, &spec, frames, host, unit_id, line)? {
+                            BuiltinOutcome::Value(val) => self.write_temp(frames, dst, val),
+                            BuiltinOutcome::Throw(exc) => {
+                                self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                            }
+                        }
                     }
                 }
                 Instruction::CallValue {
@@ -1624,9 +1915,16 @@ impl Vm {
                                     self.throw_exception(frames, exc, instr_pc, stop_depth)?;
                                 }
                             } else {
-                                let res = self
-                                    .invoke_builtin(&clean, &spec, frames, host, unit_id, line)?;
-                                self.write_temp(frames, dst, res);
+                                match self
+                                    .invoke_builtin(&clean, &spec, frames, host, unit_id, line)?
+                                {
+                                    BuiltinOutcome::Value(res) => {
+                                        self.write_temp(frames, dst, res);
+                                    }
+                                    BuiltinOutcome::Throw(exc) => {
+                                        self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                                    }
+                                }
                             }
                         }
                         other => {
@@ -1726,13 +2024,15 @@ impl Vm {
                         unit: new_unit,
                         func: FuncId(0),
                     };
-                    let new_regs =
+                    let mut new_regs =
                         vec![Value::Undefined; self.chunk(new_ref).register_count as usize];
+                    self.bind_frame_superglobals(new_ref, &mut new_regs, false);
                     frames.push(CallFrame {
                         func_ref: new_ref,
                         regs: new_regs,
                         pc: 0,
                         return_dst: Some(dst),
+                        capture_nested_return: false,
                         called_class: None,
                         declaring_class: None,
                         active_generator: None,
@@ -1891,6 +2191,7 @@ impl Vm {
     fn complete_frame_return(&mut self, frames: &mut Vec<CallFrame>, val: Value) {
         let finished = frames.pop().expect("active frame");
         let ret_dst = finished.return_dst;
+        let capture_nested = finished.capture_nested_return;
         let ctor_obj = finished.ctor_return_obj;
         let active_gen = finished.active_generator;
         self.release_frame(finished);
@@ -1910,7 +2211,11 @@ impl Vm {
             val
         };
 
-        if let Some(dst_reg) = ret_dst
+        if capture_nested {
+            if let Some(old) = self.nested_return.replace(final_val) {
+                self.heap.release_value(&old);
+            }
+        } else if let Some(dst_reg) = ret_dst
             && !frames.is_empty()
         {
             self.write_temp(frames, dst_reg, final_val);
@@ -1954,6 +2259,7 @@ impl Vm {
                                 regs,
                                 pc: 0,
                                 return_dst: None,
+                                capture_nested_return: false,
                                 called_class: Some(cname),
                                 declaring_class: Some(m.owner_class),
                                 active_generator: None,
@@ -1989,6 +2295,7 @@ impl Vm {
                                 regs,
                                 pc: ft as usize,
                                 return_dst: None,
+                                capture_nested_return: false,
                                 called_class: None,
                                 declaring_class: None,
                                 active_generator: None,
@@ -2081,6 +2388,7 @@ impl Vm {
                     regs,
                     pc: 0,
                     return_dst: None,
+                    capture_nested_return: false,
                     called_class: Some(cname),
                     declaring_class: Some(m.owner_class),
                     active_generator: None,
@@ -2133,6 +2441,7 @@ impl Vm {
             regs,
             pc,
             return_dst: None,
+            capture_nested_return: false,
             called_class: None,
             declaring_class: None,
             active_generator: Some(gid),
@@ -2310,38 +2619,51 @@ impl Vm {
         }
 
         // 3. Apply own properties, constants, and methods (overriding inherited/trait members).
+        let eval_attrs = |specs: &[crate::bytecode::AttributeSpec],
+                          consts: &[Constant]|
+         -> Vec<RuntimeAttribute> {
+            specs
+                .iter()
+                .map(|a| RuntimeAttribute {
+                    name: a.name.clone(),
+                    args: a
+                        .args
+                        .iter()
+                        .map(|c| consts[c.0 as usize].to_value())
+                        .collect(),
+                })
+                .collect()
+        };
+
         for p in &bp.properties {
             let default_value = match p.default_const {
                 Some(cid) => self.units[unit_id.0].constants[cid.0 as usize].to_value(),
                 None => {
-                    if p.type_hint.is_some() {
+                    if p.type_hint.is_some() || p.is_readonly {
                         Value::Undefined
                     } else {
                         Value::Null
                     }
                 }
             };
+            let p_attrs = eval_attrs(&p.attributes, &self.units[unit_id.0].constants);
             if p.is_static {
                 static_props.insert(p.name.clone(), default_value.clone());
             }
+            let rdef = RuntimePropDef {
+                name: p.name.clone(),
+                owner_class: bp.name.clone(),
+                visibility: p.visibility,
+                is_static: p.is_static,
+                is_readonly: p.is_readonly || bp.is_readonly,
+                type_hint: p.type_hint.clone(),
+                default_value,
+                attributes: p_attrs,
+            };
             if let Some(existing) = properties.iter_mut().find(|e| e.name == p.name) {
-                *existing = RuntimePropDef {
-                    name: p.name.clone(),
-                    owner_class: bp.name.clone(),
-                    visibility: p.visibility,
-                    is_static: p.is_static,
-                    type_hint: p.type_hint.clone(),
-                    default_value,
-                };
+                *existing = rdef;
             } else {
-                properties.push(RuntimePropDef {
-                    name: p.name.clone(),
-                    owner_class: bp.name.clone(),
-                    visibility: p.visibility,
-                    is_static: p.is_static,
-                    type_hint: p.type_hint.clone(),
-                    default_value,
-                });
+                properties.push(rdef);
             }
         }
 
@@ -2366,6 +2688,7 @@ impl Vm {
                     line,
                 ));
             }
+            let m_attrs = eval_attrs(&m.attributes, &self.units[unit_id.0].constants);
             methods.insert(
                 mkey,
                 RuntimeMethodDef {
@@ -2379,8 +2702,36 @@ impl Vm {
                         unit: unit_id,
                         func: m.func_id,
                     },
+                    attributes: m_attrs,
                 },
             );
+        }
+
+        let class_attrs = eval_attrs(&bp.attributes, &self.units[unit_id.0].constants);
+        let mut enum_cases = Vec::new();
+        if bp.kind == ClassKind::Enum {
+            for ec in &bp.enum_cases {
+                let backing_val = ec
+                    .value
+                    .map(|cid| self.units[unit_id.0].constants[cid.0 as usize].to_value());
+                let mut prop_order = vec![b"name".to_vec()];
+                let mut props = HashMap::new();
+                props.insert(b"name".to_vec(), Value::Bytes(ec.name.clone()));
+                if let Some(bv) = &backing_val {
+                    prop_order.push(b"value".to_vec());
+                    props.insert(b"value".to_vec(), bv.clone());
+                }
+                let oid = self.heap.alloc_object(ObjectInstance {
+                    class_name: bp.name.clone(),
+                    prop_order,
+                    props,
+                    destroyed: false,
+                });
+                // Retain once for `constants` entry (`Enum::CaseName`) and keep base rc for `enum_cases`.
+                self.heap.retain_object(oid);
+                constants.insert(ec.name.clone(), (Visibility::Public, Value::Object(oid)));
+                enum_cases.push((ec.name.clone(), backing_val, oid));
+            }
         }
 
         let key = normalize_class_name(&bp.name);
@@ -2389,18 +2740,22 @@ impl Vm {
             ClassDef {
                 name: bp.name,
                 kind: bp.kind,
+                is_readonly: bp.is_readonly,
                 parent: bp.parent,
                 interfaces,
                 properties,
                 static_props,
                 constants,
                 methods,
+                attributes: class_attrs,
+                enum_backing: bp.enum_backing,
+                enum_cases,
             },
         );
         Ok(())
     }
 
-    fn ensure_class_loaded(
+    pub(crate) fn ensure_class_loaded(
         &mut self,
         frames: &mut Vec<CallFrame>,
         class_name: &[u8],
@@ -2450,11 +2805,13 @@ impl Vm {
                 }
                 self.heap.release_closure(cid);
                 let base_depth = frames.len();
+                self.bind_frame_superglobals(target_ref, &mut regs, false);
                 frames.push(CallFrame {
                     func_ref: target_ref,
                     regs,
                     pc: 0,
                     return_dst: None,
+                    capture_nested_return: true,
                     called_class: None,
                     declaring_class: None,
                     active_generator: None,
@@ -2464,7 +2821,7 @@ impl Vm {
                     finally_stack: Vec::new(),
                 });
                 let _ = self.run_until_depth(frames, base_depth, host)?;
-                Ok(Value::Null)
+                Ok(self.nested_return.take().unwrap_or(Value::Null))
             }
             Value::Array(arr_id) => {
                 // Support `[ClassNameOrObj, 'methodName']` callables (used by Composer `ClassLoader`!).
@@ -2505,11 +2862,13 @@ impl Vm {
                                 regs[param.slot.0 as usize] = val;
                             }
                             let base_depth = frames.len();
+                            self.bind_frame_superglobals(m.func_ref, &mut regs, false);
                             frames.push(CallFrame {
                                 func_ref: m.func_ref,
                                 regs,
                                 pc: 0,
                                 return_dst: None,
+                                capture_nested_return: true,
                                 called_class: Some(cname),
                                 declaring_class: Some(m.owner_class),
                                 active_generator: None,
@@ -2519,7 +2878,7 @@ impl Vm {
                                 finally_stack: Vec::new(),
                             });
                             let _ = self.run_until_depth(frames, base_depth, host)?;
-                            return Ok(Value::Null);
+                            return Ok(self.nested_return.take().unwrap_or(Value::Null));
                         }
                     }
                     _ => {}
@@ -2539,31 +2898,121 @@ impl Vm {
         }
     }
 
-    fn invoke_magic_with_values(
+    pub(crate) fn invoke_callable_returning_value(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        callee: Value,
+        args: Vec<Value>,
+        host: &mut dyn Host,
+    ) -> Result<Value, Diagnostic> {
+        if let Value::Bytes(ref fname) = callee {
+            let clean = fname.strip_prefix(b"\\").unwrap_or(fname).to_vec();
+            let lower: Vec<u8> = clean.iter().map(u8::to_ascii_lowercase).collect();
+            if let Some(&fref) = self.fn_table.get(&lower) {
+                let chunk = self.chunk(fref).clone();
+                let mut regs = vec![Value::Undefined; chunk.register_count as usize];
+                self.bind_frame_superglobals(fref, &mut regs, false);
+                for (param, val) in chunk.params.iter().zip(args) {
+                    regs[param.slot.0 as usize] = val;
+                }
+                let base_depth = frames.len();
+                frames.push(CallFrame {
+                    func_ref: fref,
+                    regs,
+                    pc: 0,
+                    return_dst: None,
+                    capture_nested_return: true,
+                    called_class: None,
+                    declaring_class: None,
+                    active_generator: None,
+                    ctor_return_obj: None,
+                    is_include: false,
+                    foreach_stack: Vec::new(),
+                    finally_stack: Vec::new(),
+                });
+                let _ = self.run_until_depth(frames, base_depth, host)?;
+                return Ok(self.nested_return.take().unwrap_or(Value::Null));
+            }
+        }
+        self.invoke_callable_with_values(frames, callee, args, host)
+    }
+
+    pub(crate) fn instantiate_class_with_values(
+        &mut self,
+        class_name: &[u8],
+        args: Vec<Value>,
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
+    ) -> Result<Value, Diagnostic> {
+        let key = normalize_class_name(class_name);
+        let Some(cdef) = self.classes.get(&key).cloned() else {
+            for a in args {
+                self.heap.release_value(&a);
+            }
+            return Ok(Value::Null);
+        };
+        let mut prop_order = Vec::new();
+        let mut props = HashMap::new();
+        for p in &cdef.properties {
+            if !p.is_static {
+                prop_order.push(p.name.clone());
+                let val = p.default_value.clone();
+                self.heap.retain_value(&val);
+                props.insert(p.name.clone(), val);
+            }
+        }
+        let oid = self.heap.alloc_object(ObjectInstance {
+            class_name: cdef.name.clone(),
+            prop_order,
+            props,
+            destroyed: false,
+        });
+        if let Some(ctor) = cdef.methods.get(b"__construct".as_slice()).cloned() {
+            let _ =
+                self.invoke_method_returning_value(frames, ctor, Some(oid), cdef.name, args, host)?;
+        } else {
+            for a in args {
+                self.heap.release_value(&a);
+            }
+        }
+        Ok(Value::Object(oid))
+    }
+
+    pub(crate) fn invoke_method_returning_value(
         &mut self,
         frames: &mut Vec<CallFrame>,
         method: RuntimeMethodDef,
-        oid: ObjectId,
+        oid: Option<ObjectId>,
         called_class: Vec<u8>,
         args: Vec<Value>,
         host: &mut dyn Host,
     ) -> Result<Value, Diagnostic> {
         let chunk = self.chunk(method.func_ref).clone();
         let mut regs = vec![Value::Undefined; chunk.register_count as usize];
-        if let Some(ts) = chunk.this_slot {
-            self.heap.retain_object(oid);
-            regs[ts.0 as usize] = Value::Object(oid);
+        self.bind_frame_superglobals(method.func_ref, &mut regs, false);
+        if let (Some(ts), Some(obj_id)) = (chunk.this_slot, oid) {
+            self.heap.retain_object(obj_id);
+            regs[ts.0 as usize] = Value::Object(obj_id);
         }
-        for (param, val) in chunk.params.iter().zip(args) {
-            regs[param.slot.0 as usize] = val;
+        for (i, param) in chunk.params.iter().enumerate() {
+            if let Some(val) = args.get(i) {
+                let cv = self.heap.clone_deref(val);
+                regs[param.slot.0 as usize] = cv;
+            } else if let Some(def_c) = param.default_const {
+                regs[param.slot.0 as usize] =
+                    self.units[method.func_ref.unit.0].constants[def_c.0 as usize].to_value();
+            }
         }
-        // Use a dedicated temporary return slot in caller frame if available; else run and drop.
+        for a in args {
+            self.heap.release_value(&a);
+        }
         let base_depth = frames.len();
         frames.push(CallFrame {
             func_ref: method.func_ref,
             regs,
             pc: 0,
             return_dst: None,
+            capture_nested_return: true,
             called_class: Some(called_class),
             declaring_class: Some(method.owner_class),
             active_generator: None,
@@ -2573,7 +3022,19 @@ impl Vm {
             finally_stack: Vec::new(),
         });
         let _ = self.run_until_depth(frames, base_depth, host)?;
-        Ok(Value::Null)
+        Ok(self.nested_return.take().unwrap_or(Value::Null))
+    }
+
+    fn invoke_magic_with_values(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        method: RuntimeMethodDef,
+        oid: ObjectId,
+        called_class: Vec<u8>,
+        args: Vec<Value>,
+        host: &mut dyn Host,
+    ) -> Result<Value, Diagnostic> {
+        self.invoke_method_returning_value(frames, method, Some(oid), called_class, args, host)
     }
 
     fn resolve_runtime_class_keyword(&self, frames: &[CallFrame], raw: &[u8]) -> Vec<u8> {
@@ -2608,7 +3069,7 @@ impl Vm {
         }
     }
 
-    fn find_prop_def(&self, ckey: &str, prop_name: &[u8]) -> Option<RuntimePropDef> {
+    pub(crate) fn find_prop_def(&self, ckey: &str, prop_name: &[u8]) -> Option<RuntimePropDef> {
         self.classes
             .get(ckey)
             .and_then(|c| c.properties.iter().find(|p| p.name == prop_name).cloned())
@@ -2689,7 +3150,7 @@ impl Vm {
         }
     }
 
-    fn alloc_exc(
+    pub(crate) fn alloc_exc(
         &mut self,
         class_name: &[u8],
         message: String,
@@ -2723,7 +3184,7 @@ impl Vm {
         }
     }
 
-    fn read_deref(&mut self, frames: &[CallFrame], reg: Reg) -> Value {
+    pub(crate) fn read_deref(&mut self, frames: &[CallFrame], reg: Reg) -> Value {
         let raw = &frames.last().unwrap().regs[reg.0 as usize];
         self.heap.clone_deref(raw)
     }
@@ -2778,7 +3239,11 @@ impl Vm {
         keys
     }
 
-    fn separate_var_array_clean(&mut self, frames: &mut [CallFrame], slot: Reg) -> ArrayId {
+    pub(crate) fn separate_var_array_clean(
+        &mut self,
+        frames: &mut [CallFrame],
+        slot: Reg,
+    ) -> ArrayId {
         match frames.last().unwrap().regs[slot.0 as usize].clone() {
             Value::Array(id) => {
                 let sep = self.heap.separate_array(id);
@@ -3029,6 +3494,7 @@ impl Vm {
 
         let callee = self.chunk(target_ref).clone();
         let mut new_regs = vec![Value::Undefined; callee.register_count as usize];
+        self.bind_frame_superglobals(target_ref, &mut new_regs, false);
 
         if let (Some(ts), Some(oid)) = (callee.this_slot, this_obj) {
             self.heap.retain_object(oid);
@@ -3229,6 +3695,7 @@ impl Vm {
             regs: new_regs,
             pc: 0,
             return_dst: Some(return_dst),
+            capture_nested_return: false,
             called_class,
             declaring_class,
             active_generator: None,
@@ -3329,9 +3796,14 @@ impl Vm {
         host: &mut dyn Host,
         unit_id: UnitId,
         line: Option<u32>,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<BuiltinOutcome, Diagnostic> {
         let lower: Vec<u8> = name.iter().map(u8::to_ascii_lowercase).collect();
-        match lower.as_slice() {
+        if let Some(outcome) =
+            self.try_invoke_stdlib_builtin(&lower, spec, frames, host, unit_id, line)?
+        {
+            return Ok(outcome);
+        }
+        let val = match lower.as_slice() {
             b"var_dump" => {
                 for arg in &spec.args {
                     let val = &frames.last().unwrap().regs[arg.reg.0 as usize];
@@ -3354,7 +3826,7 @@ impl Vm {
                         frames.last().unwrap().regs[a.reg.0 as usize].to_bool(&self.heap)
                     });
                     if return_str {
-                        return Ok(Value::Bytes(bytes));
+                        return Ok(BuiltinOutcome::Value(Value::Bytes(bytes)));
                     }
                     host.write_stdout(&bytes).map_err(|err| {
                         Diagnostic::runtime_error(
@@ -3722,15 +4194,18 @@ impl Vm {
                     needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle.as_slice());
                 Ok(Value::Bool(found))
             }
-            _ => Err(Diagnostic::runtime_error(
-                format!(
-                    "Uncaught Error: Call to undefined function {}()",
-                    String::from_utf8_lossy(name)
-                ),
-                self.units[unit_id.0].source_path.clone(),
-                line,
-            )),
-        }
+            _ => {
+                return Err(Diagnostic::runtime_error(
+                    format!(
+                        "Uncaught Error: Call to undefined function {}()",
+                        String::from_utf8_lossy(name)
+                    ),
+                    self.units[unit_id.0].source_path.clone(),
+                    line,
+                ));
+            }
+        }?;
+        Ok(BuiltinOutcome::Value(val))
     }
 }
 
@@ -3753,12 +4228,19 @@ fn is_builtin_exception_class(name: &[u8]) -> bool {
         "exception"
             | "runtimeexception"
             | "invalidargumentexception"
+            | "logicexception"
+            | "domainexception"
+            | "outofboundsexception"
+            | "jsonexception"
+            | "reflectionexception"
+            | "pdoexception"
             | "error"
             | "typeerror"
             | "valueerror"
             | "arithmeticerror"
             | "divisionbyzeroerror"
             | "argumentcounterror"
+            | "unhandledmatcherror"
     )
 }
 

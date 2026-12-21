@@ -118,6 +118,7 @@ fn verifier_rejects_out_of_bounds_jump_target() {
             strict_types: false,
             is_generator: false,
             this_slot: None,
+            var_slots: vec![],
             instructions: vec![Instruction::Jump { target: 99 }, Instruction::Halt],
             line_map: vec![1, 1],
             register_count: 0,

@@ -65,6 +65,7 @@ pub enum StmtKind {
         name: Vec<u8>,
         params: Vec<Param>,
         return_type: Option<TypeHint>,
+        attributes: Vec<AttributeDecl>,
         body: Vec<Stmt>,
     },
     Return(Option<Expr>),
@@ -84,15 +85,33 @@ pub struct UseItem {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct AttributeDecl {
+    pub name: Vec<u8>,
+    pub args: Vec<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnumCaseDecl {
+    pub name: Vec<u8>,
+    pub value: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ClassDecl {
     pub name: Vec<u8>,
     pub kind: ClassKind,
+    pub is_readonly: bool,
     pub parent: Option<Vec<u8>>,
     pub interfaces: Vec<Vec<u8>>,
     pub traits: Vec<Vec<u8>>,
     pub properties: Vec<PropertyDecl>,
     pub constants: Vec<ClassConstDecl>,
     pub methods: Vec<MethodDecl>,
+    pub attributes: Vec<AttributeDecl>,
+    pub enum_backing: Option<TypeHint>,
+    pub enum_cases: Vec<EnumCaseDecl>,
     pub span: Span,
 }
 
@@ -101,8 +120,10 @@ pub struct PropertyDecl {
     pub name: Vec<u8>,
     pub visibility: Visibility,
     pub is_static: bool,
+    pub is_readonly: bool,
     pub type_hint: Option<TypeHint>,
     pub default_expr: Option<Expr>,
+    pub attributes: Vec<AttributeDecl>,
     pub span: Span,
 }
 
@@ -123,6 +144,7 @@ pub struct MethodDecl {
     pub is_final: bool,
     pub params: Vec<Param>,
     pub return_type: Option<TypeHint>,
+    pub attributes: Vec<AttributeDecl>,
     pub body: Option<Vec<Stmt>>,
     pub span: Span,
 }
@@ -146,9 +168,19 @@ pub struct CatchBlock {
 pub struct Param {
     pub name: Vec<u8>,
     pub type_hint: Option<TypeHint>,
+    pub visibility: Option<Visibility>,
+    pub is_readonly: bool,
     pub by_ref: bool,
     pub variadic: bool,
     pub default_expr: Option<Expr>,
+    pub attributes: Vec<AttributeDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatchArm {
+    pub conds: Option<Vec<Expr>>,
+    pub body: Expr,
     pub span: Span,
 }
 
@@ -217,7 +249,16 @@ pub enum ExprKind {
         object: Box<Expr>,
         name: Vec<u8>,
     },
+    NullsafePropertyFetch {
+        object: Box<Expr>,
+        name: Vec<u8>,
+    },
     MethodCall {
+        object: Box<Expr>,
+        name: Vec<u8>,
+        args: Vec<CallArgExpr>,
+    },
+    NullsafeMethodCall {
         object: Box<Expr>,
         name: Vec<u8>,
         args: Vec<CallArgExpr>,
@@ -263,6 +304,19 @@ pub enum ExprKind {
         cond: Box<Expr>,
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
+    },
+    Coalesce {
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+    Match {
+        subject: Box<Expr>,
+        arms: Vec<MatchArm>,
+    },
+    ArrowFunction {
+        params: Vec<Param>,
+        return_type: Option<TypeHint>,
+        expr: Box<Expr>,
     },
     Assign {
         target: LValue,

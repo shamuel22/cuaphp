@@ -45,6 +45,7 @@ pub enum ClassKind {
     FinalClass,
     Interface,
     Trait,
+    Enum,
 }
 
 /// Immutable constant stored in the program's constant pool.
@@ -84,6 +85,14 @@ pub enum TypeHint {
     Object,
     Named(Vec<u8>),
     Nullable(Box<TypeHint>),
+    Union(Vec<TypeHint>),
+}
+
+/// PHP 8+ Attribute metadata (`#[AttrName(arg1, ...)]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttributeSpec {
+    pub name: Vec<u8>,
+    pub args: Vec<ConstId>,
 }
 
 /// Function/closure/method parameter specification.
@@ -95,6 +104,7 @@ pub struct ParamSpec {
     pub by_ref: bool,
     pub variadic: bool,
     pub default_const: Option<ConstId>,
+    pub attributes: Vec<AttributeSpec>,
 }
 
 /// Closure `use (...)` capture specification.
@@ -110,8 +120,10 @@ pub struct PropertySpec {
     pub name: Vec<u8>,
     pub visibility: Visibility,
     pub is_static: bool,
+    pub is_readonly: bool,
     pub type_hint: Option<TypeHint>,
     pub default_const: Option<ConstId>,
+    pub attributes: Vec<AttributeSpec>,
 }
 
 /// Class constant blueprint.
@@ -131,19 +143,31 @@ pub struct MethodSpec {
     pub is_abstract: bool,
     pub is_final: bool,
     pub func_id: FuncId,
+    pub attributes: Vec<AttributeSpec>,
 }
 
-/// Compiled class / interface / trait blueprint stored in `Program::classes`.
+/// Enum case blueprint (`case Open = 'open';`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnumCaseSpec {
+    pub name: Vec<u8>,
+    pub value: Option<ConstId>,
+}
+
+/// Compiled class / interface / trait / enum blueprint stored in `Program::classes`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassBlueprint {
     pub name: Vec<u8>,
     pub kind: ClassKind,
+    pub is_readonly: bool,
     pub parent: Option<Vec<u8>>,
     pub interfaces: Vec<Vec<u8>>,
     pub traits: Vec<Vec<u8>>,
     pub properties: Vec<PropertySpec>,
     pub constants: Vec<ClassConstSpec>,
     pub methods: Vec<MethodSpec>,
+    pub attributes: Vec<AttributeSpec>,
+    pub enum_backing: Option<TypeHint>,
+    pub enum_cases: Vec<EnumCaseSpec>,
 }
 
 /// Catch handler clause inside an `ExceptionRegion`.
@@ -561,6 +585,7 @@ pub struct FunctionChunk {
     pub strict_types: bool,
     pub is_generator: bool,
     pub this_slot: Option<Reg>,
+    pub var_slots: Vec<(Vec<u8>, Reg)>,
     pub instructions: Vec<Instruction>,
     pub line_map: Vec<u32>,
     pub register_count: u32,
@@ -818,10 +843,18 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
         if let Some(ts) = chunk.this_slot {
             check_reg(0, ts)?;
         }
+        for (_, slot) in &chunk.var_slots {
+            check_reg(0, *slot)?;
+        }
         for p in &chunk.params {
             check_reg(0, p.slot)?;
             if let Some(c) = p.default_const {
                 check_const(0, c)?;
+            }
+            for attr in &p.attributes {
+                for &ac in &attr.args {
+                    check_const(0, ac)?;
+                }
             }
         }
         for cap in &chunk.captures {

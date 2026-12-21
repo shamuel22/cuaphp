@@ -62,6 +62,10 @@ pub enum TokenKind {
     Static,
     Abstract,
     Final,
+    Readonly,
+    Enum,
+    Match,
+    Fn,
     Const,
     Clone,
     InstanceOf,
@@ -83,51 +87,54 @@ pub enum TokenKind {
     Variable(Vec<u8>),
     Ident(Vec<u8>),
     // Operators & punctuation
-    Assign,        // =
-    FatArrow,      // =>
-    Arrow,         // ->
-    DoubleColon,   // ::
-    PlusAssign,    // +=
-    MinusAssign,   // -=
-    StarAssign,    // *=
-    SlashAssign,   // /=
-    PercentAssign, // %=
-    DotAssign,     // .=
-    Plus,          // +
-    Minus,         // -
-    Star,          // *
-    Slash,         // /
-    Percent,       // %
-    Dot,           // .
-    Ellipsis,      // ...
-    PlusPlus,      // ++
-    MinusMinus,    // --
-    EqEq,          // ==
-    NotEq,         // != or <>
-    EqEqEq,        // ===
-    NotEqEq,       // !==
-    Lt,            // <
-    Lte,           // <=
-    Gt,            // >
-    Gte,           // >=
-    AndAnd,        // &&
-    OrOr,          // ||
-    Amp,           // &
-    Pipe,          // |
-    Bang,          // !
-    Question,      // ?
-    Colon,         // :
-    At,            // @
-    Backslash,     // \
-    LParen,        // (
-    RParen,        // )
-    LBrace,        // {
-    RBrace,        // }
-    LBracket,      // [
-    RBracket,      // ]
-    Comma,         // ,
-    Semicolon,     // ;
-    CloseTag,      // ?>
+    Assign,           // =
+    FatArrow,         // =>
+    Arrow,            // ->
+    NullsafeArrow,    // ?->
+    QuestionQuestion, // ??
+    HashLBracket,     // #[
+    DoubleColon,      // ::
+    PlusAssign,       // +=
+    MinusAssign,      // -=
+    StarAssign,       // *=
+    SlashAssign,      // /=
+    PercentAssign,    // %=
+    DotAssign,        // .=
+    Plus,             // +
+    Minus,            // -
+    Star,             // *
+    Slash,            // /
+    Percent,          // %
+    Dot,              // .
+    Ellipsis,         // ...
+    PlusPlus,         // ++
+    MinusMinus,       // --
+    EqEq,             // ==
+    NotEq,            // != or <>
+    EqEqEq,           // ===
+    NotEqEq,          // !==
+    Lt,               // <
+    Lte,              // <=
+    Gt,               // >
+    Gte,              // >=
+    AndAnd,           // &&
+    OrOr,             // ||
+    Amp,              // &
+    Pipe,             // |
+    Bang,             // !
+    Question,         // ?
+    Colon,            // :
+    At,               // @
+    Backslash,        // \
+    LParen,           // (
+    RParen,           // )
+    LBrace,           // {
+    RBrace,           // }
+    LBracket,         // [
+    RBracket,         // ]
+    Comma,            // ,
+    Semicolon,        // ;
+    CloseTag,         // ?>
     Eof,
 }
 
@@ -178,6 +185,10 @@ impl TokenKind {
             Self::Static => "token \"static\"".to_string(),
             Self::Abstract => "token \"abstract\"".to_string(),
             Self::Final => "token \"final\"".to_string(),
+            Self::Readonly => "token \"readonly\"".to_string(),
+            Self::Enum => "token \"enum\"".to_string(),
+            Self::Match => "token \"match\"".to_string(),
+            Self::Fn => "token \"fn\"".to_string(),
             Self::Const => "token \"const\"".to_string(),
             Self::Clone => "token \"clone\"".to_string(),
             Self::InstanceOf => "token \"instanceof\"".to_string(),
@@ -201,6 +212,9 @@ impl TokenKind {
             Self::Assign => "token \"=\"".to_string(),
             Self::FatArrow => "token \"=>\"".to_string(),
             Self::Arrow => "token \"->\"".to_string(),
+            Self::NullsafeArrow => "token \"?->\"".to_string(),
+            Self::QuestionQuestion => "token \"??\"".to_string(),
+            Self::HashLBracket => "token \"#[\"".to_string(),
             Self::DoubleColon => "token \"::\"".to_string(),
             Self::PlusAssign => "token \"+=\"".to_string(),
             Self::MinusAssign => "token \"-=\"".to_string(),
@@ -538,8 +552,20 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'?' => {
-                self.pos += 1;
-                TokenKind::Question
+                if self.starts_with(b"?->") {
+                    self.pos += 3;
+                    TokenKind::NullsafeArrow
+                } else if self.starts_with(b"??") {
+                    self.pos += 2;
+                    TokenKind::QuestionQuestion
+                } else {
+                    self.pos += 1;
+                    TokenKind::Question
+                }
+            }
+            b'#' if self.starts_with(b"#[") => {
+                self.pos += 2;
+                TokenKind::HashLBracket
             }
             b'@' => {
                 self.pos += 1;
@@ -711,6 +737,14 @@ impl<'a> Lexer<'a> {
             TokenKind::Abstract
         } else if slice.eq_ignore_ascii_case(b"final") {
             TokenKind::Final
+        } else if slice.eq_ignore_ascii_case(b"readonly") {
+            TokenKind::Readonly
+        } else if slice.eq_ignore_ascii_case(b"enum") {
+            TokenKind::Enum
+        } else if slice.eq_ignore_ascii_case(b"match") {
+            TokenKind::Match
+        } else if slice.eq_ignore_ascii_case(b"fn") {
+            TokenKind::Fn
         } else if slice.eq_ignore_ascii_case(b"const") {
             TokenKind::Const
         } else if slice.eq_ignore_ascii_case(b"clone") {

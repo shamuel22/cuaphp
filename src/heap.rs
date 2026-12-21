@@ -216,6 +216,13 @@ pub struct ExceptionObject {
     pub line: u32,
 }
 
+/// Resolved runtime attribute metadata.
+#[derive(Debug, Clone)]
+pub struct RuntimeAttribute {
+    pub name: Vec<u8>,
+    pub args: Vec<Value>,
+}
+
 /// Resolved runtime class property metadata.
 #[derive(Debug, Clone)]
 pub struct RuntimePropDef {
@@ -223,8 +230,10 @@ pub struct RuntimePropDef {
     pub owner_class: Vec<u8>,
     pub visibility: Visibility,
     pub is_static: bool,
+    pub is_readonly: bool,
     pub type_hint: Option<TypeHint>,
     pub default_value: Value,
+    pub attributes: Vec<RuntimeAttribute>,
 }
 
 /// Resolved runtime method entry.
@@ -237,13 +246,15 @@ pub struct RuntimeMethodDef {
     pub is_abstract: bool,
     pub is_final: bool,
     pub func_ref: FuncRef,
+    pub attributes: Vec<RuntimeAttribute>,
 }
 
-/// Resolved runtime class / interface / trait definition.
+/// Resolved runtime class / interface / trait / enum definition.
 #[derive(Debug, Clone)]
 pub struct ClassDef {
     pub name: Vec<u8>,
     pub kind: ClassKind,
+    pub is_readonly: bool,
     pub parent: Option<Vec<u8>>,
     pub interfaces: Vec<Vec<u8>>,
     pub properties: Vec<RuntimePropDef>,
@@ -251,6 +262,10 @@ pub struct ClassDef {
     pub constants: HashMap<Vec<u8>, (Visibility, Value)>,
     /// Lowercase method name -> resolved method entry.
     pub methods: HashMap<Vec<u8>, RuntimeMethodDef>,
+    pub attributes: Vec<RuntimeAttribute>,
+    pub enum_backing: Option<TypeHint>,
+    /// Ordered enum cases: `(case_name, optional_backing_value, singleton_object_id)`.
+    pub enum_cases: Vec<(Vec<u8>, Option<Value>, ObjectId)>,
 }
 
 /// Live PHP object instance stored on the heap.
@@ -1095,10 +1110,19 @@ pub fn exception_matches_catch(thrown_class: &[u8], catch_class: &[u8]) -> bool 
         return true;
     }
     match thrown.as_str() {
-        "typeerror" | "valueerror" | "arithmeticerror" => target == "error",
+        "typeerror" | "valueerror" | "arithmeticerror" | "unhandledmatcherror" => target == "error",
         "argumentcounterror" => matches!(target.as_str(), "typeerror" | "error"),
         "divisionbyzeroerror" => matches!(target.as_str(), "arithmeticerror" | "error"),
-        "runtimeexception" | "invalidargumentexception" => target == "exception",
+        "runtimeexception"
+        | "invalidargumentexception"
+        | "logicexception"
+        | "domainexception"
+        | "outofboundsexception"
+        | "jsonexception"
+        | "reflectionexception"
+        | "pdoexception" => {
+            target == "exception" || (thrown == "pdoexception" && target == "runtimeexception")
+        }
         _ => false,
     }
 }

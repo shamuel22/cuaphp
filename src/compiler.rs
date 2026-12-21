@@ -1,15 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::bytecode::{
-    CallArg, CallSpec, CaptureBinding, CaptureSpec, CatchClause, ClassBlueprint, ClassConstSpec,
-    ConstId, Constant, ExceptionRegion, FuncId, FunctionChunk, Instruction, MethodSpec, ParamSpec,
-    Program, PropertySpec, Reg, TypeHint, verify_program,
+    AttributeSpec, CallArg, CallSpec, CaptureBinding, CaptureSpec, CatchClause, ClassBlueprint,
+    ClassConstSpec, ConstId, Constant, EnumCaseSpec, ExceptionRegion, FuncId, FunctionChunk,
+    Instruction, MethodSpec, ParamSpec, Program, PropertySpec, Reg, TypeHint, Visibility,
+    verify_program,
 };
 use crate::host::Diagnostic;
 use crate::source::{SourceFile, Span};
 use crate::syntax::ast::{
-    self, BinaryOp, CallArgExpr, CallTarget, ClassDecl, ClosureUse, Expr, ExprKind, LValue,
-    LogicalOp, NewTarget, Param, Stmt, StmtKind, UnaryOp,
+    self, AttributeDecl, BinaryOp, CallArgExpr, CallTarget, ClassDecl, ClosureUse, Expr, ExprKind,
+    LValue, LogicalOp, NewTarget, Param, Stmt, StmtKind, UnaryOp,
 };
 
 /// Lower an AST into an immutable, verified multi-function/class register-bytecode `Program`.
@@ -58,6 +59,7 @@ fn empty_chunk(name: Vec<u8>, return_type: Option<TypeHint>, strict_types: bool)
         strict_types,
         is_generator: false,
         this_slot: None,
+        var_slots: Vec::new(),
         instructions: Vec::new(),
         line_map: Vec::new(),
         register_count: 0,
@@ -138,8 +140,27 @@ impl<'a> ProgramCompiler<'a> {
         match hint {
             TypeHint::Named(n) => TypeHint::Named(self.resolve_class_name(n)),
             TypeHint::Nullable(sub) => TypeHint::Nullable(Box::new(self.resolve_type_hint(sub))),
+            TypeHint::Union(parts) => {
+                TypeHint::Union(parts.iter().map(|p| self.resolve_type_hint(p)).collect())
+            }
             other => other.clone(),
         }
+    }
+
+    fn compile_attributes(
+        &mut self,
+        attrs: &[AttributeDecl],
+    ) -> Result<Vec<AttributeSpec>, Diagnostic> {
+        let mut out = Vec::with_capacity(attrs.len());
+        for a in attrs {
+            let name = self.resolve_class_name(&a.name);
+            let mut args = Vec::with_capacity(a.args.len());
+            for arg in &a.args {
+                args.push(self.eval_const_expr(arg)?);
+            }
+            out.push(AttributeSpec { name, args });
+        }
+        Ok(out)
     }
 
     fn eval_const_expr(&mut self, expr: &Expr) -> Result<ConstId, Diagnostic> {
@@ -204,6 +225,7 @@ impl<'a> ProgramCompiler<'a> {
                 None => None,
             };
             let resolved_hint = p.type_hint.as_ref().map(|h| fn_c.prog.resolve_type_hint(h));
+            let attributes = fn_c.prog.compile_attributes(&p.attributes)?;
             param_specs.push(ParamSpec {
                 name: p.name.clone(),
                 slot,
@@ -211,6 +233,7 @@ impl<'a> ProgramCompiler<'a> {
                 by_ref: p.by_ref,
                 variadic: p.variadic,
                 default_const,
+                attributes,
             });
         }
         for u in uses {
@@ -246,6 +269,23 @@ impl<'a> ProgramCompiler<'a> {
             .iter()
             .map(|t| self.resolve_class_name(t))
             .collect();
+        let class_attrs = self.compile_attributes(&decl.attributes)?;
+        let enum_backing = decl
+            .enum_backing
+            .as_ref()
+            .map(|h| self.resolve_type_hint(h));
+
+        let mut enum_cases = Vec::with_capacity(decl.enum_cases.len());
+        for ec in &decl.enum_cases {
+            let value = match &ec.value {
+                Some(e) => Some(self.eval_const_expr(e)?),
+                None => None,
+            };
+            enum_cases.push(EnumCaseSpec {
+                name: ec.name.clone(),
+                value,
+            });
+        }
 
         let mut properties = Vec::with_capacity(decl.properties.len());
         for p in &decl.properties {
@@ -253,12 +293,15 @@ impl<'a> ProgramCompiler<'a> {
                 Some(e) => Some(self.eval_const_expr(e)?),
                 None => None,
             };
+            let p_attrs = self.compile_attributes(&p.attributes)?;
             properties.push(PropertySpec {
                 name: p.name.clone(),
                 visibility: p.visibility,
                 is_static: p.is_static,
+                is_readonly: p.is_readonly || decl.is_readonly,
                 type_hint: p.type_hint.as_ref().map(|h| self.resolve_type_hint(h)),
                 default_const,
+                attributes: p_attrs,
             });
         }
 
@@ -277,13 +320,55 @@ impl<'a> ProgramCompiler<'a> {
             let mut full_name = fqn.clone();
             full_name.extend_from_slice(b"::");
             full_name.extend_from_slice(&m.name);
-            let body_slice = m.body.as_deref().unwrap_or(&[]);
+
+            let mut body_owned: Vec<Stmt> = Vec::new();
+            if m.name.eq_ignore_ascii_case(b"__construct") {
+                for p in &m.params {
+                    if p.visibility.is_some() || p.is_readonly {
+                        let p_attrs = self.compile_attributes(&p.attributes)?;
+                        properties.push(PropertySpec {
+                            name: p.name.clone(),
+                            visibility: p.visibility.unwrap_or(Visibility::Public),
+                            is_static: false,
+                            is_readonly: p.is_readonly || decl.is_readonly,
+                            type_hint: p.type_hint.as_ref().map(|h| self.resolve_type_hint(h)),
+                            default_const: None,
+                            attributes: p_attrs,
+                        });
+                        // Prepend `$this-><name> = $<name>;`
+                        body_owned.push(Stmt {
+                            kind: StmtKind::Expr(Expr {
+                                kind: ExprKind::Assign {
+                                    target: LValue::Property {
+                                        object: Box::new(Expr {
+                                            kind: ExprKind::Variable(b"this".to_vec()),
+                                            span: p.span,
+                                        }),
+                                        name: p.name.clone(),
+                                    },
+                                    value: Box::new(Expr {
+                                        kind: ExprKind::Variable(p.name.clone()),
+                                        span: p.span,
+                                    }),
+                                },
+                                span: p.span,
+                            }),
+                            span: p.span,
+                        });
+                    }
+                }
+            }
+            if let Some(orig_body) = &m.body {
+                body_owned.extend(orig_body.iter().cloned());
+            }
+
+            let m_attrs = self.compile_attributes(&m.attributes)?;
             let func_id = self.compile_function(
                 full_name,
                 &m.params,
                 &[],
                 m.return_type.clone(),
-                body_slice,
+                &body_owned,
                 !m.is_static,
                 m.span,
             )?;
@@ -294,6 +379,7 @@ impl<'a> ProgramCompiler<'a> {
                 is_abstract: m.is_abstract,
                 is_final: m.is_final,
                 func_id,
+                attributes: m_attrs,
             });
         }
 
@@ -301,12 +387,16 @@ impl<'a> ProgramCompiler<'a> {
         self.classes.push(ClassBlueprint {
             name: fqn,
             kind: decl.kind,
+            is_readonly: decl.is_readonly,
             parent,
             interfaces,
             traits,
             properties,
             constants,
             methods,
+            attributes: class_attrs,
+            enum_backing,
+            enum_cases,
         });
         Ok(class_idx)
     }
@@ -379,6 +469,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
             strict_types: self.prog.strict_types,
             is_generator: self.is_generator,
             this_slot: self.this_slot,
+            var_slots: self.vars.into_iter().collect(),
             instructions: self.instructions,
             line_map: self.line_map,
             register_count: self.next_reg,
@@ -833,6 +924,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 name,
                 params,
                 return_type,
+                attributes: _,
                 body,
             } => {
                 let fqn = self.prog.qualify_decl_name(name);
@@ -1063,6 +1155,50 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 self.emit(Instruction::PropGet { dst, obj, prop }, line);
                 Ok(dst)
             }
+            ExprKind::NullsafePropertyFetch { object, name } => {
+                let obj = self.compile_expr(object)?;
+                let dst = self.alloc_reg(expr.span)?;
+                let null_c = self.prog.add_const(Constant::Null);
+                let null_r = self.alloc_reg(expr.span)?;
+                self.emit(
+                    Instruction::LoadConst {
+                        dst: null_r,
+                        constant: null_c,
+                    },
+                    line,
+                );
+                let is_null = self.alloc_reg(expr.span)?;
+                self.emit(
+                    Instruction::Identical {
+                        dst: is_null,
+                        lhs: obj,
+                        rhs: null_r,
+                    },
+                    line,
+                );
+                let jmp_null = self.emit_placeholder(
+                    Instruction::JumpIfTrue {
+                        cond: is_null,
+                        target: 0,
+                    },
+                    line,
+                );
+                let prop = self.prog.add_const(Constant::Bytes(name.clone()));
+                self.emit(Instruction::PropGet { dst, obj, prop }, line);
+                let jmp_end = self.emit_placeholder(Instruction::Jump { target: 0 }, line);
+                let null_pc = self.current_pc();
+                self.patch_jump(jmp_null, null_pc);
+                self.emit(
+                    Instruction::LoadConst {
+                        dst,
+                        constant: null_c,
+                    },
+                    line,
+                );
+                let end_pc = self.current_pc();
+                self.patch_jump(jmp_end, end_pc);
+                Ok(dst)
+            }
             ExprKind::MethodCall { object, name, args } => {
                 let obj = self.compile_expr(object)?;
                 let spec_idx = self.compile_call_spec(args)?;
@@ -1077,6 +1213,59 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     },
                     line,
                 );
+                Ok(dst)
+            }
+            ExprKind::NullsafeMethodCall { object, name, args } => {
+                let obj = self.compile_expr(object)?;
+                let dst = self.alloc_reg(expr.span)?;
+                let null_c = self.prog.add_const(Constant::Null);
+                let null_r = self.alloc_reg(expr.span)?;
+                self.emit(
+                    Instruction::LoadConst {
+                        dst: null_r,
+                        constant: null_c,
+                    },
+                    line,
+                );
+                let is_null = self.alloc_reg(expr.span)?;
+                self.emit(
+                    Instruction::Identical {
+                        dst: is_null,
+                        lhs: obj,
+                        rhs: null_r,
+                    },
+                    line,
+                );
+                let jmp_null = self.emit_placeholder(
+                    Instruction::JumpIfTrue {
+                        cond: is_null,
+                        target: 0,
+                    },
+                    line,
+                );
+                let spec_idx = self.compile_call_spec(args)?;
+                let method = self.prog.add_const(Constant::Bytes(name.clone()));
+                self.emit(
+                    Instruction::CallMethod {
+                        dst,
+                        obj,
+                        method,
+                        call_spec: spec_idx,
+                    },
+                    line,
+                );
+                let jmp_end = self.emit_placeholder(Instruction::Jump { target: 0 }, line);
+                let null_pc = self.current_pc();
+                self.patch_jump(jmp_null, null_pc);
+                self.emit(
+                    Instruction::LoadConst {
+                        dst,
+                        constant: null_c,
+                    },
+                    line,
+                );
+                let end_pc = self.current_pc();
+                self.patch_jump(jmp_end, end_pc);
                 Ok(dst)
             }
             ExprKind::StaticPropertyFetch { class_name, name } => {
@@ -1342,6 +1531,190 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 );
                 let end = self.current_pc();
                 self.patch_jump(jmp_end, end);
+                Ok(dst)
+            }
+            ExprKind::Coalesce { lhs, rhs } => {
+                let dst = self.alloc_reg(expr.span)?;
+                self.emit(Instruction::PushSuppress, line);
+                let l_reg = self.compile_expr(lhs)?;
+                self.emit(Instruction::PopSuppress, line);
+                let null_c = self.prog.add_const(Constant::Null);
+                let null_r = self.alloc_reg(expr.span)?;
+                self.emit(
+                    Instruction::LoadConst {
+                        dst: null_r,
+                        constant: null_c,
+                    },
+                    line,
+                );
+                let not_null = self.alloc_reg(expr.span)?;
+                self.emit(
+                    Instruction::NotIdentical {
+                        dst: not_null,
+                        lhs: l_reg,
+                        rhs: null_r,
+                    },
+                    line,
+                );
+                self.emit(Instruction::Move { dst, src: l_reg }, line);
+                let jmp_done = self.emit_placeholder(
+                    Instruction::JumpIfTrue {
+                        cond: not_null,
+                        target: 0,
+                    },
+                    line,
+                );
+                let r_reg = self.compile_expr(rhs)?;
+                self.emit(Instruction::Move { dst, src: r_reg }, self.line(rhs.span));
+                let end = self.current_pc();
+                self.patch_jump(jmp_done, end);
+                Ok(dst)
+            }
+            ExprKind::Match { subject, arms } => {
+                let dst = self.alloc_reg(expr.span)?;
+                let subj_reg = self.compile_expr(subject)?;
+                let mut arm_jumps: Vec<(usize, Vec<usize>)> = Vec::new();
+                let mut default_idx: Option<usize> = None;
+
+                for (idx, arm) in arms.iter().enumerate() {
+                    if let Some(conds) = &arm.conds {
+                        let mut jmps = Vec::new();
+                        for cond in conds {
+                            let c_reg = self.compile_expr(cond)?;
+                            let cmp = self.alloc_reg(cond.span)?;
+                            self.emit(
+                                Instruction::Identical {
+                                    dst: cmp,
+                                    lhs: subj_reg,
+                                    rhs: c_reg,
+                                },
+                                self.line(cond.span),
+                            );
+                            jmps.push(self.emit_placeholder(
+                                Instruction::JumpIfTrue {
+                                    cond: cmp,
+                                    target: 0,
+                                },
+                                self.line(cond.span),
+                            ));
+                        }
+                        arm_jumps.push((idx, jmps));
+                    } else {
+                        default_idx = Some(idx);
+                    }
+                }
+
+                let default_jmp = self.emit_placeholder(Instruction::Jump { target: 0 }, line);
+                let mut end_jumps = Vec::new();
+                let mut arm_starts = Vec::with_capacity(arms.len());
+                for arm in arms {
+                    arm_starts.push(self.current_pc());
+                    let body_reg = self.compile_expr(&arm.body)?;
+                    self.emit(
+                        Instruction::Move { dst, src: body_reg },
+                        self.line(arm.body.span),
+                    );
+                    end_jumps.push(self.emit_placeholder(Instruction::Jump { target: 0 }, line));
+                }
+
+                if let Some(d_idx) = default_idx {
+                    self.patch_jump(default_jmp, arm_starts[d_idx]);
+                } else {
+                    let unhandled_pc = self.current_pc();
+                    self.patch_jump(default_jmp, unhandled_pc);
+                    let msg_c = self
+                        .prog
+                        .add_const(Constant::Bytes(b"Unhandled match case".to_vec()));
+                    let msg_r = self.alloc_reg(expr.span)?;
+                    self.emit(
+                        Instruction::LoadConst {
+                            dst: msg_r,
+                            constant: msg_c,
+                        },
+                        line,
+                    );
+                    let spec_idx = self.call_specs.len() as u32;
+                    self.call_specs.push(CallSpec {
+                        args: vec![CallArg {
+                            name: None,
+                            reg: msg_r,
+                            ref_slot: None,
+                        }],
+                    });
+                    let exc_name = self
+                        .prog
+                        .add_const(Constant::Bytes(b"UnhandledMatchError".to_vec()));
+                    let exc_r = self.alloc_reg(expr.span)?;
+                    self.emit(
+                        Instruction::NewObject {
+                            dst: exc_r,
+                            class_name: Some(exc_name),
+                            class_reg: None,
+                            call_spec: spec_idx,
+                        },
+                        line,
+                    );
+                    self.emit(Instruction::Throw { src: exc_r }, line);
+                }
+
+                let end_pc = self.current_pc();
+                for (idx, jmps) in arm_jumps {
+                    for j in jmps {
+                        self.patch_jump(j, arm_starts[idx]);
+                    }
+                }
+                for j in end_jumps {
+                    self.patch_jump(j, end_pc);
+                }
+                Ok(dst)
+            }
+            ExprKind::ArrowFunction {
+                params,
+                return_type,
+                expr: body_expr,
+            } => {
+                let param_set: HashSet<Vec<u8>> = params.iter().map(|p| p.name.clone()).collect();
+                let mut free_vars = Vec::new();
+                collect_free_vars(body_expr, &param_set, &mut free_vars);
+                let mut uses = Vec::new();
+                let mut bindings = Vec::new();
+                for vname in free_vars {
+                    if let Some(&src_slot) = self.vars.get(&vname) {
+                        uses.push(ClosureUse {
+                            name: vname,
+                            by_ref: false,
+                        });
+                        bindings.push(CaptureBinding {
+                            src_slot,
+                            by_ref: false,
+                        });
+                    }
+                }
+                let capture_spec = self.capture_bindings.len() as u32;
+                self.capture_bindings.push(bindings);
+
+                let ret_stmt = Stmt {
+                    kind: StmtKind::Return(Some((**body_expr).clone())),
+                    span: body_expr.span,
+                };
+                let func_id = self.prog.compile_function(
+                    b"{closure}".to_vec(),
+                    params,
+                    &uses,
+                    return_type.clone(),
+                    &[ret_stmt],
+                    false,
+                    expr.span,
+                )?;
+                let dst = self.alloc_reg(expr.span)?;
+                self.emit(
+                    Instruction::MakeClosure {
+                        dst,
+                        func_id,
+                        capture_spec,
+                    },
+                    line,
+                );
                 Ok(dst)
             }
             ExprKind::Assign { target, value } => {
@@ -1948,5 +2321,131 @@ fn binary_instr(op: BinaryOp, dst: Reg, lhs: Reg, rhs: Reg) -> Instruction {
         BinaryOp::Lte => Instruction::Lte { dst, lhs, rhs },
         BinaryOp::Gt => Instruction::Gt { dst, lhs, rhs },
         BinaryOp::Gte => Instruction::Gte { dst, lhs, rhs },
+    }
+}
+
+fn collect_free_vars(expr: &Expr, bound: &HashSet<Vec<u8>>, out: &mut Vec<Vec<u8>>) {
+    match &expr.kind {
+        ExprKind::Variable(name) => {
+            if name != b"this" && !bound.contains(name) && !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        ExprKind::Array(items) => {
+            for item in items {
+                if let Some(k) = &item.key {
+                    collect_free_vars(k, bound, out);
+                }
+                collect_free_vars(&item.value, bound, out);
+            }
+        }
+        ExprKind::Index { target, key } => {
+            collect_free_vars(target, bound, out);
+            if let Some(k) = key {
+                collect_free_vars(k, bound, out);
+            }
+        }
+        ExprKind::PropertyFetch { object, .. } | ExprKind::NullsafePropertyFetch { object, .. } => {
+            collect_free_vars(object, bound, out);
+        }
+        ExprKind::MethodCall { object, args, .. }
+        | ExprKind::NullsafeMethodCall { object, args, .. } => {
+            collect_free_vars(object, bound, out);
+            for a in args {
+                collect_free_vars(&a.value, bound, out);
+            }
+        }
+        ExprKind::StaticMethodCall { args, .. } => {
+            for a in args {
+                collect_free_vars(&a.value, bound, out);
+            }
+        }
+        ExprKind::Clone(inner)
+        | ExprKind::InstanceOf { expr: inner, .. }
+        | ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Empty(inner)
+        | ExprKind::ErrorSuppress(inner)
+        | ExprKind::Include { path: inner, .. } => collect_free_vars(inner, bound, out),
+        ExprKind::Exit(Some(e)) => collect_free_vars(e, bound, out),
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Logical { lhs, rhs, .. }
+        | ExprKind::Coalesce { lhs, rhs } => {
+            collect_free_vars(lhs, bound, out);
+            collect_free_vars(rhs, bound, out);
+        }
+        ExprKind::Ternary {
+            cond,
+            then_expr,
+            else_expr,
+        } => {
+            collect_free_vars(cond, bound, out);
+            collect_free_vars(then_expr, bound, out);
+            collect_free_vars(else_expr, bound, out);
+        }
+        ExprKind::Match { subject, arms } => {
+            collect_free_vars(subject, bound, out);
+            for arm in arms {
+                if let Some(cs) = &arm.conds {
+                    for c in cs {
+                        collect_free_vars(c, bound, out);
+                    }
+                }
+                collect_free_vars(&arm.body, bound, out);
+            }
+        }
+        ExprKind::Call { callee, args } => {
+            if let CallTarget::Expr(e) = callee {
+                collect_free_vars(e, bound, out);
+            }
+            for a in args {
+                collect_free_vars(&a.value, bound, out);
+            }
+        }
+        ExprKind::New { class_target, args } => {
+            if let NewTarget::Expr(e) = class_target {
+                collect_free_vars(e, bound, out);
+            }
+            for a in args {
+                collect_free_vars(&a.value, bound, out);
+            }
+        }
+        ExprKind::Assign { target, value } | ExprKind::CompoundAssign { target, value, .. } => {
+            collect_lvalue_vars(target, bound, out);
+            collect_free_vars(value, bound, out);
+        }
+        ExprKind::Update { target, .. } => collect_lvalue_vars(target, bound, out),
+        ExprKind::Isset(targets) => {
+            for t in targets {
+                collect_lvalue_vars(t, bound, out);
+            }
+        }
+        ExprKind::ArrowFunction { params, expr, .. } => {
+            let mut inner_bound = bound.clone();
+            for p in params {
+                inner_bound.insert(p.name.clone());
+            }
+            collect_free_vars(expr, &inner_bound, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_lvalue_vars(lv: &LValue, bound: &HashSet<Vec<u8>>, out: &mut Vec<Vec<u8>>) {
+    match lv {
+        LValue::Var(name) => {
+            if name != b"this" && !bound.contains(name) && !out.contains(name) {
+                out.push(name.clone());
+            }
+        }
+        LValue::Index { base, keys, .. } => {
+            if base != b"this" && !bound.contains(base) && !out.contains(base) {
+                out.push(base.clone());
+            }
+            for k in keys {
+                collect_free_vars(k, bound, out);
+            }
+        }
+        LValue::Property { object, .. } => collect_free_vars(object, bound, out),
+        LValue::StaticProperty { .. } => {}
     }
 }

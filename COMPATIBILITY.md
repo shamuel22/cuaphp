@@ -9,7 +9,7 @@ PHPX targets observable behavioral parity with pinned official PHP releases. We 
 | **PHP Version** | PHP `8.5.14` (CLI SAPI, 64-bit integers, NTS) |
 | **Platform** | Linux `x86_64` |
 | **Execution Path** | Independent Rust runtime (zero Zend / `libphp` in execution path) |
-| **Status** | Experimental / H4 complete (`20 of 20` Stage 4 PASS, `10 of 10` PHPT PASS — H5 in progress) |
+| **Status** | Experimental / H5 complete (`20 of 20` Stage 4 PASS, `10 of 10` official `run-tests.php` PASS — H6 in progress) |
 | **PHPX Release Version** | `0.1.0-alpha.0` (versioned independently from PHP) |
 
 ## Consolidated Test Outcome Taxonomy
@@ -32,6 +32,7 @@ The initial 20 differential cases are rapid milestone smoke checks (Stages 1–4
 | Stage 2 | H2 · Control Flow & Diagnostics | 9 cumulative (`1_01`–`2_09`) | **9 of 9 PASS** (`reports/h2-stage2-release.json`) + **6 of 6** `php-src` PHPT (`reports/h2-phpt-lang.json`) |
 | Stage 3 | H3 · Arrays, Refs, Functions, Exceptions | 16 cumulative (`1_01`–`3_16`) | **16 of 16 PASS** (`reports/h3-stage3-release.json`) + **10 of 10** `php-src` PHPT (`reports/h3-phpt-lang.json`) |
 | Stage 4 | H4 · Objects, Autoload, Generators, GC | 20 cumulative (`1_01`–`4_20`) | **20 of 20 PASS** (`reports/h4-stage4-release.json`) + PSR-4 autoload library + cycle GC verified |
+| H5 Suite | H5 · Modern PHP 8.5, Reflection, JSON, SPL, CLI | 20 Stage 4 + 10 `run-tests.php` + 4 H5 suites | **20 of 20** Stage 4 (`reports/h5-stage4-release.json`) + **10 of 10** official `run-tests.php` + Reflection/Attributes DI CLI app (`docs/H5_COMPOSER_LARAVEL_GAPS.md`) |
 
 ## Non-Goals for Initial Profiles
 

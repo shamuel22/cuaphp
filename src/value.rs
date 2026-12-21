@@ -73,6 +73,33 @@ impl Value {
         }
     }
 
+    pub fn to_float(&self, heap: &Heap) -> f64 {
+        match heap.deref_value(self) {
+            Self::Undefined | Self::Null | Self::Bool(false) => 0.0,
+            Self::Bool(true) => 1.0,
+            Self::Int(n) => *n as f64,
+            Self::Float(f) => *f,
+            Self::Bytes(b) => match parse_leading_number(b) {
+                Some(Number::Int(n)) => n as f64,
+                Some(Number::Float(f)) => f,
+                None => 0.0,
+            },
+            Self::Array(id) => {
+                if heap.array(*id).is_empty() {
+                    0.0
+                } else {
+                    1.0
+                }
+            }
+            Self::Closure(_)
+            | Self::Exception(_)
+            | Self::Object(_)
+            | Self::Generator(_)
+            | Self::WeakRef(_) => 1.0,
+            Self::Ref(_) => unreachable!(),
+        }
+    }
+
     pub fn to_echo_bytes(&self, heap: &Heap) -> Vec<u8> {
         match heap.deref_value(self) {
             Self::Undefined | Self::Null => Vec::new(),
@@ -763,6 +790,25 @@ pub fn check_or_coerce_type(
             } else {
                 check_or_coerce_type(inner, sub, strict, heap)
             }
+        }
+        TypeHint::Union(members) => {
+            // Try exact/strict match across union members first, then coercive match if !strict.
+            for m in members {
+                if let Ok(v) = check_or_coerce_type(inner, m, true, heap) {
+                    return Ok(v);
+                }
+            }
+            if !strict {
+                for m in members {
+                    if let Ok(v) = check_or_coerce_type(inner, m, false, heap) {
+                        return Ok(v);
+                    }
+                }
+            }
+            Err(format!(
+                "does not match union type, {} given",
+                val.type_name(heap)
+            ))
         }
         TypeHint::Int => match inner {
             Value::Int(n) => Ok(Value::Int(*n)),

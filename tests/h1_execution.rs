@@ -27,6 +27,7 @@ fn single_fn_program(
             strict_types: false,
             is_generator: false,
             this_slot: None,
+            var_slots: vec![],
             instructions,
             line_map,
             register_count,
