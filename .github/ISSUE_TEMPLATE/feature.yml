@@ -1,0 +1,19 @@
+name: Feature / Milestone Task
+description: Propose a bounded milestone task or capability aligned with the roadmap
+title: "[feat] "
+labels: ["type:feature"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Observable Goal
+      description: What observable PHP behavior or runtime capability will this deliver?
+    validations:
+      required: true
+  - type: textarea
+    id: tests
+    attributes:
+      label: Verification & Acceptance Criteria
+      description: Positive test, negative/error test, and variant proving general handling.
+    validations:
+      required: true

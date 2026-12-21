@@ -1,10 +1,6 @@
-<!--
-  Temporary descriptive title. Replace it when the final project name is chosen.
-  To incorporate the selected identity, add:
-  <p align="center"><img src="assets/logo.png" alt="Project mascot" width="144"></p>
--->
+<p align="center"><img src="assets/logo.png" alt="PHPX mascot" width="144"></p>
 
-<h1 align="center">PHP Runtime in Rust</h1>
+<h1 align="center">PHPX — PHP Next-Generation Runtime</h1>
 
 <h3 align="center">The PHP you know. A new way to run it.</h3>
 
@@ -18,13 +14,14 @@
 </p>
 
 <p align="center">
-  <a href="README.md">Español</a> · English
+  English · <a href="README.es.md">Español</a>
 </p>
 
 <p align="center">
   <a href="#our-vision">Vision</a> ·
   <a href="#what-we-want-to-build">Benefits</a> ·
   <a href="#compatibility">Compatibility</a> ·
+  <a href="#proposed-architecture">Architecture</a> ·
   <a href="#roadmap">Roadmap</a> ·
   <a href="#contributing">Contributing</a>
 </p>
@@ -156,26 +153,70 @@ Validation will include errors, side effects, exit codes, data integrity, transa
 
 ## Proposed architecture
 
-```text
-                 PHP source code
-                        |
-                   Lexer / Parser
-                        |
-                Compiler / Bytecode
-                        |
-              +---------v---------+
-              |  Rust Virtual     |
-              |      Machine      |
-              +---------+---------+
-                        |
-      +-----------------+-----------------+
-      |                 |                 |
-   Values & GC     Extensions        I/O Runtime
-      |                 |                 |
-      +-----------------+-----------------+
-                        |
-          CLI / HTTP / Embedding / Wasm
-```
+<table width="100%">
+  <tr>
+    <th colspan="6" align="center">
+      <h2>PHPX — PHP Next-Generation Runtime</h2>
+      <p>PHP and Composer compatibility</p>
+    </th>
+  </tr>
+  <tr>
+    <td colspan="6" align="center">↓</td>
+  </tr>
+  <tr>
+    <th colspan="6" align="center">
+      <h3>Rust Core Engine</h3>
+      <p>Parser · Bytecode VM · Optimizer · JIT · Memory Manager</p>
+    </th>
+  </tr>
+  <tr>
+    <td colspan="6" align="center">↓</td>
+  </tr>
+  <tr>
+    <td colspan="3" width="50%" valign="top" align="center">
+      <h3>Parallel Runtime</h3>
+      <p>Multithreading</p>
+    </td>
+    <td colspan="3" width="50%" valign="top" align="center">
+      <h3>Async Runtime</h3>
+      <p>Non-blocking I/O</p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="3" width="50%" valign="top" align="center">
+      <h3>Isolates</h3>
+      <p>Application isolation</p>
+    </td>
+    <td colspan="3" width="50%" valign="top" align="center">
+      <h3>Extension SDK</h3>
+      <p>Rust extensions</p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="3" width="50%" valign="top" align="center">
+      <h3>HTTP Server</h3>
+      <p>HTTP &amp; WebSockets</p>
+    </td>
+    <td colspan="3" width="50%" valign="top" align="center">
+      <h3>CLI &amp; Compiler</h3>
+      <p>Packaging and execution</p>
+    </td>
+  </tr>
+  <tr>
+    <td colspan="6" align="center">↓</td>
+  </tr>
+  <tr>
+    <td colspan="2" width="33%" align="center">
+      <strong>Servers</strong>
+    </td>
+    <td colspan="2" width="33%" align="center">
+      <strong>WebAssembly</strong>
+    </td>
+    <td colspan="2" width="33%" align="center">
+      <strong>Standalone binaries</strong>
+    </td>
+  </tr>
+</table>
 
 Development will begin on Linux x86-64 with an exact PHP 8.x reference version pinned for testing. Additional targets will be introduced when they can be verified.
 
@@ -223,7 +264,9 @@ Valuable contributions start with a reproducible incompatibility, a compatibilit
 - Document architecture changes and their consequences.
 - Validate optimizations before claiming their benefits.
 
-**The final open-source license will be published before accepting external contributions.** The project's final name and visual identity are still to be chosen.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow, compatibility rules, and quality gates.
+
+**License:** Released under the [MIT License](LICENSE).
 
 ---
 

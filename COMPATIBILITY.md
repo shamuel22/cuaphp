@@ -1,0 +1,40 @@
+# Compatibility Profiles & Reporting Policy
+
+PHPX targets observable behavioral parity with pinned official PHP releases. We do **not** publish vague percentage claims (such as "90% PHP compatible"). Instead, every profile freezes its test corpus before running and reports exact counts with visible exclusions and pending items.
+
+## Target Reference Profile (Initial)
+
+| Dimension | Pinned Target |
+|---|---|
+| **PHP Version** | PHP `8.5.14` (CLI SAPI, 64-bit integers, NTS) |
+| **Platform** | Linux `x86_64` |
+| **Execution Path** | Independent Rust runtime (zero Zend / `libphp` in execution path) |
+| **Status** | Pre-alpha / H0 (Reference baseline setup — no runtime binary yet) |
+| **PHPX Release Version** | `0.0.0-dev` (versioned independently from PHP) |
+
+## Consolidated Test Outcome Taxonomy
+
+| Outcome | Meaning |
+|---|---|
+| `PASS` | Candidate matches verified reference behavior in the declared environment. |
+| `DIFF` / `FAIL` | Observable discrepancy (stdout, stderr, exit code, or state) vs reference. Requires a minimal reproducer. |
+| `CRASH` / `TIMEOUT` / `ERROR` | Runtime crash/signal, execution timeout, or test harness/environment error (recorded distinctly). |
+| `SKIP` / `XFAIL` / `XPASS` | Skipped, expected failure, or unexpected pass — published separately and audited on every change. |
+| `Pending` / `Out-of-scope` | Unimplemented feature within profile scope vs outside the declared target profile. |
+
+## Quick Development Suite (`tools/compat/cases/`)
+
+The initial 20 differential cases are rapid milestone smoke checks (Stages 1–4) and **never** represent a percentage of full PHP compatibility. Official `php-src` PHPT suites are frozen and added starting in H2/H5.
+
+| Stage | Milestone | Cases | Current Status |
+|---|---|---|---|
+| Stage 1 | H1 · First Execution | 3 cases (`1_01`–`1_03`) | Reference pending (H0) |
+| Stage 2 | H2 · Control Flow & Diagnostics | 9 cumulative (`1_01`–`2_09`) | Reference pending (H0) |
+| Stage 3 | H3 · Arrays, Refs, Functions, Exceptions | 16 cumulative (`1_01`–`3_16`) | Reference pending (H0) |
+| Stage 4 | H4 · Objects, Autoload, Generators, GC | 20 cumulative (`1_01`–`4_20`) | Reference pending (H0) |
+
+## Non-Goals for Initial Profiles
+
+- Binary compatibility with Zend C extensions (`.so` compiled against Zend Engine headers).
+- Framework-specific workarounds inside the VM.
+- Silent fallbacks for unimplemented PHP 8.5 features (unsupported features must emit an explicit diagnostic).

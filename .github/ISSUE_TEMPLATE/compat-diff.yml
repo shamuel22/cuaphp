@@ -1,0 +1,38 @@
+name: Compatibility Divergence
+description: Report an observable behavioral difference between PHPX and pinned official PHP
+title: "[compat] "
+labels: ["type:compat-diff", "status:needs-repro"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please provide a minimal standalone PHP script demonstrating the difference between pinned official PHP and PHPX.
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal PHP Reproducer
+      description: Keep it as small as possible with no external dependencies unless required.
+      render: php
+    validations:
+      required: true
+  - type: textarea
+    id: reference
+    attributes:
+      label: Official PHP Reference Output
+      description: Include PHP version, exact command/flags, stdout, stderr, and exit code.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: PHPX Actual Output
+      description: Include PHPX commit SHA, build profile (debug/release), stdout, stderr, and exit code.
+    validations:
+      required: true
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      placeholder: "Linux x86_64, PHP 8.5.14, rustc 1.97.1"
+    validations:
+      required: true

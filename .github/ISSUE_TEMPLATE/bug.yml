@@ -1,0 +1,25 @@
+name: Bug Report
+description: Report a crash, panic, build failure, or harness defect
+title: "[bug] "
+labels: ["type:bug", "status:needs-repro"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Concise description of the defect.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Exact Reproduction Steps
+      description: Commands, inputs, and commit SHA needed to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Observed Output / Stack Trace
+    validations:
+      required: false
