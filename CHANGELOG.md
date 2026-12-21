@@ -12,3 +12,5 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Differential compatibility harness and 20 staged PHP test cases under `tools/compat/`.
 - Certified PHP `8.5.14` reference captures (`reports/ref-8.5.14-stage1-initial.json`, `reports/ref-8.5.14-stage4-initial.json`).
 - `docs/adr/ADR-001-core-architecture-and-reuse.md` recording empirical candidate engine evaluation and clean-room safe-Rust core decision.
+- H1 clean-room safe-Rust core (`#![forbid(unsafe_code)]`): `source`, byte-safe `syntax` (lexer + Pratt parser), `compiler`, verified register `bytecode`, `value`, `vm` (with step budget), `host`, and thin `phpx` CLI passing Stage 1 (`3/3 PASS` vs PHP `8.5.14`) and PHP-less execution checks.
+- GitHub Actions CI workflow (`.github/workflows/ci.yml`) enforcing `rustfmt`, `clippy -D warnings`, debug/release tests, comparator self-tests, and PHP-less binary verification.

@@ -9,8 +9,8 @@ PHPX targets observable behavioral parity with pinned official PHP releases. We 
 | **PHP Version** | PHP `8.5.14` (CLI SAPI, 64-bit integers, NTS) |
 | **Platform** | Linux `x86_64` |
 | **Execution Path** | Independent Rust runtime (zero Zend / `libphp` in execution path) |
-| **Status** | H0 complete (PHP `8.5.14` reference locked, `ADR-001` accepted — H1 runtime next) |
-| **PHPX Release Version** | `0.0.0-dev` (versioned independently from PHP) |
+| **Status** | Experimental / H1 complete (`3 of 3` Stage 1 PASS — H2 next) |
+| **PHPX Release Version** | `0.1.0-alpha.0` (versioned independently from PHP) |
 
 ## Consolidated Test Outcome Taxonomy
 
@@ -28,7 +28,7 @@ The initial 20 differential cases are rapid milestone smoke checks (Stages 1–4
 
 | Stage | Milestone | Cases | Current Status |
 |---|---|---|---|
-| Stage 1 | H1 · First Execution | 3 cases (`1_01`–`1_03`) | `3 REF` captured (`reports/ref-8.5.14-stage1-initial.json`) |
+| Stage 1 | H1 · First Execution | 3 cases (`1_01`–`1_03`) | **3 of 3 PASS** (`reports/h1-stage1-release.json`) |
 | Stage 2 | H2 · Control Flow & Diagnostics | 9 cumulative (`1_01`–`2_09`) | `9 REF` captured (`reports/ref-8.5.14-stage4-initial.json`) |
 | Stage 3 | H3 · Arrays, Refs, Functions, Exceptions | 16 cumulative (`1_01`–`3_16`) | `16 REF` captured (`reports/ref-8.5.14-stage4-initial.json`) |
 | Stage 4 | H4 · Objects, Autoload, Generators, GC | 20 cumulative (`1_01`–`4_20`) | `20 REF` captured (`reports/ref-8.5.14-stage4-initial.json`) |

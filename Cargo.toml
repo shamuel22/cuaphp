@@ -1,0 +1,25 @@
+[package]
+name = "phpx"
+version = "0.1.0-alpha.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT"
+description = "PHPX — An independent, safe-Rust PHP runtime"
+repository = "https://github.com/shamuel22/phpx"
+
+[lib]
+name = "phpx"
+path = "src/lib.rs"
+
+[[bin]]
+name = "phpx"
+path = "src/main.rs"
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+warnings = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }

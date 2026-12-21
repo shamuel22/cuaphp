@@ -1,0 +1,523 @@
+use crate::host::Diagnostic;
+use crate::source::{SourceFile, Span};
+
+/// Lexical token carrying exact byte span.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum TokenKind {
+    InlineHtml(Vec<u8>),
+    Echo,
+    Int(i64),
+    Float(f64),
+    Bytes(Vec<u8>),
+    Variable(Vec<u8>),
+    Ident(Vec<u8>),
+    Assign,    // =
+    Plus,      // +
+    Minus,     // -
+    Star,      // *
+    Dot,       // .
+    LParen,    // (
+    RParen,    // )
+    Comma,     // ,
+    Semicolon, // ;
+    CloseTag,  // ?>
+    Eof,
+}
+
+impl TokenKind {
+    pub fn display_for_error(&self) -> String {
+        match self {
+            Self::InlineHtml(_) => "inline HTML".to_string(),
+            Self::Echo => "token \"echo\"".to_string(),
+            Self::Int(n) => format!("integer \"{n}\""),
+            Self::Float(f) => format!("floating-point number \"{f}\""),
+            Self::Bytes(_) => "string literal".to_string(),
+            Self::Variable(name) => {
+                format!("variable \"${}\"", String::from_utf8_lossy(name))
+            }
+            Self::Ident(name) => format!("identifier \"{}\"", String::from_utf8_lossy(name)),
+            Self::Assign => "token \"=\"".to_string(),
+            Self::Plus => "token \"+\"".to_string(),
+            Self::Minus => "token \"-\"".to_string(),
+            Self::Star => "token \"*\"".to_string(),
+            Self::Dot => "token \".\"".to_string(),
+            Self::LParen => "token \"(\"".to_string(),
+            Self::RParen => "token \")\"".to_string(),
+            Self::Comma => "token \",\"".to_string(),
+            Self::Semicolon => "token \";\"".to_string(),
+            Self::CloseTag => "token \"?>\"".to_string(),
+            Self::Eof => "end of file".to_string(),
+        }
+    }
+}
+
+/// Lex raw PHP bytes into a token stream without requiring UTF-8 validity.
+pub fn lex(source: &SourceFile) -> Result<Vec<Token>, Diagnostic> {
+    let mut lexer = Lexer {
+        source,
+        bytes: source.bytes(),
+        pos: 0,
+        in_php: false,
+    };
+    lexer.lex_all()
+}
+
+struct Lexer<'a> {
+    source: &'a SourceFile,
+    bytes: &'a [u8],
+    pos: usize,
+    in_php: bool,
+}
+
+impl<'a> Lexer<'a> {
+    fn lex_all(&mut self) -> Result<Vec<Token>, Diagnostic> {
+        let mut tokens = Vec::new();
+        while self.pos < self.bytes.len() {
+            if !self.in_php {
+                self.lex_inline_html(&mut tokens);
+            } else {
+                self.skip_ws_and_comments()?;
+                if self.pos >= self.bytes.len() {
+                    break;
+                }
+                if self.starts_with(b"?>") {
+                    let start = self.pos;
+                    self.pos += 2;
+                    // PHP strips a single trailing newline directly following `?>`.
+                    if self.starts_with(b"\r\n") {
+                        self.pos += 2;
+                    } else if matches!(self.peek(), Some(b'\n' | b'\r')) {
+                        self.pos += 1;
+                    }
+                    tokens.push(Token {
+                        kind: TokenKind::CloseTag,
+                        span: Span::new(start, self.pos),
+                    });
+                    self.in_php = false;
+                    continue;
+                }
+                let tok = self.lex_php_token()?;
+                tokens.push(tok);
+            }
+        }
+        tokens.push(Token {
+            kind: TokenKind::Eof,
+            span: Span::new(self.bytes.len(), self.bytes.len()),
+        });
+        Ok(tokens)
+    }
+
+    fn lex_inline_html(&mut self, tokens: &mut Vec<Token>) {
+        let start = self.pos;
+        while self.pos < self.bytes.len() {
+            if let Some(tag_len) = self.match_open_tag() {
+                if self.pos > start {
+                    tokens.push(Token {
+                        kind: TokenKind::InlineHtml(self.bytes[start..self.pos].to_vec()),
+                        span: Span::new(start, self.pos),
+                    });
+                }
+                self.pos += tag_len;
+                self.in_php = true;
+                return;
+            }
+            self.pos += 1;
+        }
+        if self.pos > start {
+            tokens.push(Token {
+                kind: TokenKind::InlineHtml(self.bytes[start..self.pos].to_vec()),
+                span: Span::new(start, self.pos),
+            });
+        }
+    }
+
+    /// Match case-insensitive `<?php` followed by whitespace or EOF.
+    fn match_open_tag(&self) -> Option<usize> {
+        let rest = &self.bytes[self.pos..];
+        if rest.len() < 5 {
+            return None;
+        }
+        if rest[0] == b'<'
+            && rest[1] == b'?'
+            && rest[2].eq_ignore_ascii_case(&b'p')
+            && rest[3].eq_ignore_ascii_case(&b'h')
+            && rest[4].eq_ignore_ascii_case(&b'p')
+        {
+            match rest.get(5) {
+                None => Some(5),
+                Some(b'\r') if rest.get(6) == Some(&b'\n') => Some(7),
+                Some(b' ' | b'\t' | b'\n' | b'\r') => Some(6),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) -> Result<(), Diagnostic> {
+        loop {
+            while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+                self.pos += 1;
+            }
+            if self.starts_with(b"//") || self.starts_with(b"#") {
+                if self.starts_with(b"#[") {
+                    // Attribute syntax starts with `#[`; leave for parser/future milestones.
+                    break;
+                }
+                while self.pos < self.bytes.len() {
+                    if self.bytes[self.pos] == b'\n' {
+                        self.pos += 1;
+                        break;
+                    }
+                    if self.starts_with(b"?>") {
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                continue;
+            }
+            if self.starts_with(b"/*") {
+                let start = self.pos;
+                self.pos += 2;
+                let mut closed = false;
+                while self.pos + 1 < self.bytes.len() {
+                    if self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/' {
+                        self.pos += 2;
+                        closed = true;
+                        break;
+                    }
+                    self.pos += 1;
+                }
+                if !closed {
+                    return Err(self.parse_error("Unterminated comment", start));
+                }
+                continue;
+            }
+            break;
+        }
+        Ok(())
+    }
+
+    fn lex_php_token(&mut self) -> Result<Token, Diagnostic> {
+        let start = self.pos;
+        let b = self.bytes[self.pos];
+        match b {
+            b'=' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Assign,
+                    span: Span::new(start, self.pos),
+                })
+            }
+            b'+' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Plus,
+                    span: Span::new(start, self.pos),
+                })
+            }
+            b'-' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Minus,
+                    span: Span::new(start, self.pos),
+                })
+            }
+            b'*' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Star,
+                    span: Span::new(start, self.pos),
+                })
+            }
+            b'.' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Dot,
+                    span: Span::new(start, self.pos),
+                })
+            }
+            b'(' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::LParen,
+                    span: Span::new(start, self.pos),
+                })
+            }
+            b')' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::RParen,
+                    span: Span::new(start, self.pos),
+                })
+            }
+            b',' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Comma,
+                    span: Span::new(start, self.pos),
+                })
+            }
+            b';' => {
+                self.pos += 1;
+                Ok(Token {
+                    kind: TokenKind::Semicolon,
+                    span: Span::new(start, self.pos),
+                })
+            }
+            b'"' => self.lex_double_quoted_string(),
+            b'\'' => self.lex_single_quoted_string(),
+            b'$' => self.lex_variable(),
+            b'0'..=b'9' => self.lex_number(),
+            c if is_ident_start(c) => Ok(self.lex_ident_or_keyword()),
+            other => Err(self.parse_error(
+                format!("syntax error, unexpected character 0x{other:02x}"),
+                start,
+            )),
+        }
+    }
+
+    fn lex_variable(&mut self) -> Result<Token, Diagnostic> {
+        let start = self.pos;
+        self.pos += 1; // consume `$`
+        let name_start = self.pos;
+        match self.peek() {
+            Some(c) if is_ident_start(c) => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(c) if is_ident_continue(c)) {
+                    self.pos += 1;
+                }
+                Ok(Token {
+                    kind: TokenKind::Variable(self.bytes[name_start..self.pos].to_vec()),
+                    span: Span::new(start, self.pos),
+                })
+            }
+            _ => Err(self.parse_error("syntax error, unexpected token \"$\"", start)),
+        }
+    }
+
+    fn lex_ident_or_keyword(&mut self) -> Token {
+        let start = self.pos;
+        self.pos += 1;
+        while matches!(self.peek(), Some(c) if is_ident_continue(c)) {
+            self.pos += 1;
+        }
+        let slice = &self.bytes[start..self.pos];
+        let kind = if slice.eq_ignore_ascii_case(b"echo") {
+            TokenKind::Echo
+        } else {
+            TokenKind::Ident(slice.to_vec())
+        };
+        Token {
+            kind,
+            span: Span::new(start, self.pos),
+        }
+    }
+
+    fn lex_number(&mut self) -> Result<Token, Diagnostic> {
+        let start = self.pos;
+        while matches!(self.peek(), Some(b'0'..=b'9' | b'_')) {
+            self.pos += 1;
+        }
+        let mut is_float = false;
+        if self.peek() == Some(b'.') && matches!(self.peek_at(1), Some(b'0'..=b'9')) {
+            is_float = true;
+            self.pos += 1;
+            while matches!(self.peek(), Some(b'0'..=b'9' | b'_')) {
+                self.pos += 1;
+            }
+        }
+        let cleaned: Vec<u8> = self.bytes[start..self.pos]
+            .iter()
+            .copied()
+            .filter(|&b| b != b'_')
+            .collect();
+        let text = std::str::from_utf8(&cleaned)
+            .map_err(|_| self.parse_error("syntax error, invalid numeric literal", start))?;
+        if !is_float && let Ok(n) = text.parse::<i64>() {
+            return Ok(Token {
+                kind: TokenKind::Int(n),
+                span: Span::new(start, self.pos),
+            });
+        }
+        let f = text
+            .parse::<f64>()
+            .map_err(|_| self.parse_error("syntax error, invalid numeric literal", start))?;
+        Ok(Token {
+            kind: TokenKind::Float(f),
+            span: Span::new(start, self.pos),
+        })
+    }
+
+    fn lex_single_quoted_string(&mut self) -> Result<Token, Diagnostic> {
+        let start = self.pos;
+        self.pos += 1; // opening `'`
+        let mut out = Vec::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'\'' {
+                return Ok(Token {
+                    kind: TokenKind::Bytes(out),
+                    span: Span::new(start, self.pos),
+                });
+            }
+            if b == b'\\' && self.pos < self.bytes.len() {
+                let next = self.bytes[self.pos];
+                if next == b'\'' || next == b'\\' {
+                    out.push(next);
+                    self.pos += 1;
+                } else {
+                    out.push(b'\\');
+                }
+            } else {
+                out.push(b);
+            }
+        }
+        Err(self.parse_error(
+            "syntax error, unexpected end of file, expecting string terminator",
+            start,
+        ))
+    }
+
+    fn lex_double_quoted_string(&mut self) -> Result<Token, Diagnostic> {
+        let start = self.pos;
+        self.pos += 1; // opening `"`
+        let mut out = Vec::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return Ok(Token {
+                    kind: TokenKind::Bytes(out),
+                    span: Span::new(start, self.pos),
+                });
+            }
+            if b == b'\\' && self.pos < self.bytes.len() {
+                let esc = self.bytes[self.pos];
+                match esc {
+                    b'n' => {
+                        out.push(b'\n');
+                        self.pos += 1;
+                    }
+                    b'r' => {
+                        out.push(b'\r');
+                        self.pos += 1;
+                    }
+                    b't' => {
+                        out.push(b'\t');
+                        self.pos += 1;
+                    }
+                    b'v' => {
+                        out.push(0x0b);
+                        self.pos += 1;
+                    }
+                    b'e' => {
+                        out.push(0x1b);
+                        self.pos += 1;
+                    }
+                    b'f' => {
+                        out.push(0x0c);
+                        self.pos += 1;
+                    }
+                    b'\\' => {
+                        out.push(b'\\');
+                        self.pos += 1;
+                    }
+                    b'"' => {
+                        out.push(b'"');
+                        self.pos += 1;
+                    }
+                    b'$' => {
+                        out.push(b'$');
+                        self.pos += 1;
+                    }
+                    b'x' => {
+                        if let Some(d1) = self.peek_at(1).and_then(hex_digit) {
+                            self.pos += 2;
+                            let byte = if let Some(d2) = self.peek().and_then(hex_digit) {
+                                self.pos += 1;
+                                (d1 << 4) | d2
+                            } else {
+                                d1
+                            };
+                            out.push(byte);
+                        } else {
+                            out.push(b'\\');
+                            out.push(b'x');
+                            self.pos += 1;
+                        }
+                    }
+                    b'0'..=b'7' => {
+                        let mut val: u16 = 0;
+                        for _ in 0..3 {
+                            if let Some(c) = self.peek()
+                                && (b'0'..=b'7').contains(&c)
+                            {
+                                val = (val << 3) | u16::from(c - b'0');
+                                self.pos += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        out.push((val & 0xff) as u8);
+                    }
+                    other => {
+                        out.push(b'\\');
+                        out.push(other);
+                        self.pos += 1;
+                    }
+                }
+            } else {
+                out.push(b);
+            }
+        }
+        Err(self.parse_error(
+            "syntax error, unexpected end of file, expecting string terminator",
+            start,
+        ))
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn peek_at(&self, delta: usize) -> Option<u8> {
+        self.bytes.get(self.pos + delta).copied()
+    }
+
+    fn starts_with(&self, needle: &[u8]) -> bool {
+        self.bytes[self.pos..].starts_with(needle)
+    }
+
+    fn parse_error(&self, message: impl Into<String>, offset: usize) -> Diagnostic {
+        Diagnostic::parse_error(
+            message,
+            self.source.path().to_path_buf(),
+            self.source.line_col(offset),
+        )
+    }
+}
+
+fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
+}
+
+fn is_ident_continue(b: u8) -> bool {
+    is_ident_start(b) || b.is_ascii_digit()
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
