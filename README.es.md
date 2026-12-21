@@ -241,7 +241,7 @@ Rust permite construir con garantías de memoria más fuertes en su código segu
 Las casillas representan objetivos pendientes, organizados por dependencias. No existe una fecha de publicación comprometida.
 
 - [x] **Fundamentos.** Referencia oficial, pruebas diferenciales y arquitectura mínima.
-- [ ] **Core.** Lexer, parser, bytecode, VM, CLI y tipos esenciales.
+- [x] **Core.** Lexer, parser, bytecode, VM, CLI y tipos esenciales.
 - [ ] **Lenguaje.** Arrays, referencias, funciones, clases, excepciones y objetos modernos.
 - [ ] **Ecosistema.** Biblioteca estándar, extensiones, autoload y dependencias Composer.
 - [ ] **Aplicaciones reales.** Laravel y otros proyectos de referencia sin parches privados.

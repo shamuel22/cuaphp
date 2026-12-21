@@ -1,0 +1,83 @@
+{
+  "adapter": "partial-phpt (TEST/FILE/EXPECT only)",
+  "php_version": "8.5.14",
+  "php_sha256": "20b0ccb22d91001b18ce1616d10160ca186d2f435ad09746cfeac0555c25ba86",
+  "php_src_commit": "190cfe4561e2cb241c255bb77e81eb51312faf2b",
+  "candidate_sha256": "ac854699b75b52dee381f71e3dd2ae1582e84fdbd85fa169394bfc28c3d3bb3c",
+  "total": 10,
+  "passed": 10,
+  "ref_only": 0,
+  "issues": 0,
+  "cases": [
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/001.phpt",
+      "title": "Simple If condition test",
+      "status": "PASS",
+      "sha256": "14a5aa607a33beab0a35ab1551958b3a32ee5440db4878367b3e9186ae239128",
+      "relative": "tests/lang/001.phpt"
+    },
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/002.phpt",
+      "title": "Simple While Loop Test",
+      "status": "PASS",
+      "sha256": "94617158225f3e50e4537fb40b1a18505440aae065c9626cfa92e159bcd4b7c2",
+      "relative": "tests/lang/002.phpt"
+    },
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/003.phpt",
+      "title": "Simple Switch Test",
+      "status": "PASS",
+      "sha256": "a6489b9ed12733649d8f4854ade2ec8171e4955dbf81fb12ee7eb8466fd57555",
+      "relative": "tests/lang/003.phpt"
+    },
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/004.phpt",
+      "title": "Simple If/Else Test",
+      "status": "PASS",
+      "sha256": "7ead3cea5dfb55db0b3031598d7b3196de95d1f043dac4ce39532e53af2c69de",
+      "relative": "tests/lang/004.phpt"
+    },
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/005.phpt",
+      "title": "Simple If/ElseIf/Else Test",
+      "status": "PASS",
+      "sha256": "8a959d20f7ec434033831c962f9302ca23ebd3b424ac0595f6bd239f7bbc1e48",
+      "relative": "tests/lang/005.phpt"
+    },
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/006.phpt",
+      "title": "Nested If/ElseIf/Else Test",
+      "status": "PASS",
+      "sha256": "1e4a4580d0c4420c2f39adfdc93573be52b008ed481072e8bf48fb87c7188830",
+      "relative": "tests/lang/006.phpt"
+    },
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/009.phpt",
+      "title": "Testing function parameter passing",
+      "status": "PASS",
+      "sha256": "1703789efcc9addae42b6d74e5cf915e5ed39705c6242316ca476675ad0d16d4",
+      "relative": "tests/lang/009.phpt"
+    },
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/010.phpt",
+      "title": "Testing function parameter passing with a return value",
+      "status": "PASS",
+      "sha256": "4a717e7cfc04ce2680c0c00cc2afbc9b4637a47de25cd3275304bfd67994132f",
+      "relative": "tests/lang/010.phpt"
+    },
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/012.phpt",
+      "title": "Testing stack after early function return",
+      "status": "PASS",
+      "sha256": "debcedc91fe163e1c663d297101aacf8765a2d72acbad56a44193c711b663a5e",
+      "relative": "tests/lang/012.phpt"
+    },
+    {
+      "file": "/home/lu/phpx/.local/build/php-8.5.14/tests/lang/array_shortcut_001.phpt",
+      "title": "Square bracket array shortcut test",
+      "status": "PASS",
+      "sha256": "68be53262540d717f246b7395ed6779950c24be587ad9d9c9fe448460ec71c9a",
+      "relative": "tests/lang/array_shortcut_001.phpt"
+    }
+  ]
+}

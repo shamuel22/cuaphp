@@ -2,24 +2,50 @@
 
 use std::path::PathBuf;
 
-use phpx::bytecode::{ConstId, Constant, Instruction, Program, Reg, VerifyError, verify_program};
+use phpx::bytecode::{
+    ConstId, Constant, FunctionChunk, Instruction, Program, Reg, VerifyError, verify_program,
+};
 use phpx::cli::run_cli_with_host;
 use phpx::host::{BufferHost, DiagnosticKind};
 use phpx::vm::{ExecutionBudget, Vm};
 use phpx::{execute_source, source_from_bytes};
 
+fn single_fn_program(
+    constants: Vec<Constant>,
+    instructions: Vec<Instruction>,
+    line_map: Vec<u32>,
+    register_count: u32,
+) -> Program {
+    Program {
+        source_path: None,
+        constants,
+        functions: vec![FunctionChunk {
+            name: b"__main".to_vec(),
+            params: vec![],
+            captures: vec![],
+            return_type: None,
+            strict_types: false,
+            instructions,
+            line_map,
+            register_count,
+            call_specs: vec![],
+            capture_bindings: vec![],
+            exception_regions: vec![],
+        }],
+    }
+}
+
 #[test]
 fn vm_executes_hand_assembled_register_bytecode_without_parser() {
     // Computes 2 + 3 * 4 = 14 and echoes "14\n" directly on the VM.
-    let program = Program {
-        source_path: None,
-        constants: vec![
+    let program = single_fn_program(
+        vec![
             Constant::Int(2),
             Constant::Int(3),
             Constant::Int(4),
             Constant::Bytes(b"\n".to_vec()),
         ],
-        instructions: vec![
+        vec![
             Instruction::LoadConst {
                 dst: Reg(0),
                 constant: ConstId(0),
@@ -50,9 +76,9 @@ fn vm_executes_hand_assembled_register_bytecode_without_parser() {
             Instruction::Echo { src: Reg(5) },
             Instruction::Halt,
         ],
-        line_map: vec![1, 1, 1, 1, 1, 2, 2, 2, 2],
-        register_count: 6,
-    };
+        vec![1, 1, 1, 1, 1, 2, 2, 2, 2],
+        6,
+    );
 
     let mut host = BufferHost::default();
     let mut vm = Vm::new(ExecutionBudget::default());
@@ -67,44 +93,44 @@ fn vm_executes_hand_assembled_register_bytecode_without_parser() {
 
 #[test]
 fn bytecode_verifier_rejects_out_of_bounds_register_and_constant() {
-    let bad_reg = Program {
-        source_path: None,
-        constants: vec![Constant::Int(1)],
-        instructions: vec![
+    let bad_reg = single_fn_program(
+        vec![Constant::Int(1)],
+        vec![
             Instruction::LoadConst {
                 dst: Reg(2),
                 constant: ConstId(0),
             },
             Instruction::Halt,
         ],
-        line_map: vec![1, 1],
-        register_count: 1,
-    };
+        vec![1, 1],
+        1,
+    );
     assert_eq!(
         verify_program(&bad_reg),
         Err(VerifyError::RegisterOutOfBounds {
+            func: 0,
             pc: 0,
             reg: 2,
             register_count: 1,
         })
     );
 
-    let bad_const = Program {
-        source_path: None,
-        constants: vec![],
-        instructions: vec![
+    let bad_const = single_fn_program(
+        vec![],
+        vec![
             Instruction::LoadConst {
                 dst: Reg(0),
                 constant: ConstId(0),
             },
             Instruction::Halt,
         ],
-        line_map: vec![1, 1],
-        register_count: 1,
-    };
+        vec![1, 1],
+        1,
+    );
     assert_eq!(
         verify_program(&bad_const),
         Err(VerifyError::ConstantOutOfBounds {
+            func: 0,
             pc: 0,
             constant: 0,
             pool_len: 0,
@@ -116,8 +142,15 @@ fn bytecode_verifier_rejects_out_of_bounds_register_and_constant() {
 fn vm_enforces_step_budget() {
     let source = source_from_bytes("budget.php", b"<?php\n$a = 1 + 2 + 3;\necho $a;\n".to_vec());
     let mut host = BufferHost::default();
-    let err = execute_source(&source, &mut host, ExecutionBudget { max_steps: 2 })
-        .expect_err("must stop when budget is exceeded");
+    let err = execute_source(
+        &source,
+        &mut host,
+        ExecutionBudget {
+            max_steps: 2,
+            ..ExecutionBudget::default()
+        },
+    )
+    .expect_err("must stop when budget is exceeded");
     assert_eq!(err.kind, DiagnosticKind::LimitExceeded);
 }
 

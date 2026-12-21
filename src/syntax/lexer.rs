@@ -22,14 +22,27 @@ pub enum TokenKind {
     While,
     Do,
     For,
+    Foreach,
+    As,
     Switch,
     Case,
     Default,
     Break,
     Continue,
     Exit,
-    LogicalAndWord, // and
-    LogicalOrWord,  // or
+    Array,
+    Unset,
+    Function,
+    Use,
+    Return,
+    Try,
+    Catch,
+    Finally,
+    Throw,
+    New,
+    Declare,
+    LogicalAndWord,
+    LogicalOrWord,
     // Literals & identifiers
     Int(i64),
     Float(f64),
@@ -38,6 +51,7 @@ pub enum TokenKind {
     Ident(Vec<u8>),
     // Operators & punctuation
     Assign,        // =
+    FatArrow,      // =>
     PlusAssign,    // +=
     MinusAssign,   // -=
     StarAssign,    // *=
@@ -50,6 +64,7 @@ pub enum TokenKind {
     Slash,         // /
     Percent,       // %
     Dot,           // .
+    Ellipsis,      // ...
     PlusPlus,      // ++
     MinusMinus,    // --
     EqEq,          // ==
@@ -62,14 +77,19 @@ pub enum TokenKind {
     Gte,           // >=
     AndAnd,        // &&
     OrOr,          // ||
+    Amp,           // &
+    Pipe,          // |
     Bang,          // !
     Question,      // ?
     Colon,         // :
     At,            // @
+    Backslash,     // \
     LParen,        // (
     RParen,        // )
     LBrace,        // {
     RBrace,        // }
+    LBracket,      // [
+    RBracket,      // ]
     Comma,         // ,
     Semicolon,     // ;
     CloseTag,      // ?>
@@ -90,12 +110,25 @@ impl TokenKind {
             Self::While => "token \"while\"".to_string(),
             Self::Do => "token \"do\"".to_string(),
             Self::For => "token \"for\"".to_string(),
+            Self::Foreach => "token \"foreach\"".to_string(),
+            Self::As => "token \"as\"".to_string(),
             Self::Switch => "token \"switch\"".to_string(),
             Self::Case => "token \"case\"".to_string(),
             Self::Default => "token \"default\"".to_string(),
             Self::Break => "token \"break\"".to_string(),
             Self::Continue => "token \"continue\"".to_string(),
             Self::Exit => "token \"exit\"".to_string(),
+            Self::Array => "token \"array\"".to_string(),
+            Self::Unset => "token \"unset\"".to_string(),
+            Self::Function => "token \"function\"".to_string(),
+            Self::Use => "token \"use\"".to_string(),
+            Self::Return => "token \"return\"".to_string(),
+            Self::Try => "token \"try\"".to_string(),
+            Self::Catch => "token \"catch\"".to_string(),
+            Self::Finally => "token \"finally\"".to_string(),
+            Self::Throw => "token \"throw\"".to_string(),
+            Self::New => "token \"new\"".to_string(),
+            Self::Declare => "token \"declare\"".to_string(),
             Self::LogicalAndWord => "token \"and\"".to_string(),
             Self::LogicalOrWord => "token \"or\"".to_string(),
             Self::Int(n) => format!("integer \"{n}\""),
@@ -106,6 +139,7 @@ impl TokenKind {
             }
             Self::Ident(name) => format!("identifier \"{}\"", String::from_utf8_lossy(name)),
             Self::Assign => "token \"=\"".to_string(),
+            Self::FatArrow => "token \"=>\"".to_string(),
             Self::PlusAssign => "token \"+=\"".to_string(),
             Self::MinusAssign => "token \"-=\"".to_string(),
             Self::StarAssign => "token \"*=\"".to_string(),
@@ -118,6 +152,7 @@ impl TokenKind {
             Self::Slash => "token \"/\"".to_string(),
             Self::Percent => "token \"%\"".to_string(),
             Self::Dot => "token \".\"".to_string(),
+            Self::Ellipsis => "token \"...\"".to_string(),
             Self::PlusPlus => "token \"++\"".to_string(),
             Self::MinusMinus => "token \"--\"".to_string(),
             Self::EqEq => "token \"==\"".to_string(),
@@ -130,14 +165,19 @@ impl TokenKind {
             Self::Gte => "token \">=\"".to_string(),
             Self::AndAnd => "token \"&&\"".to_string(),
             Self::OrOr => "token \"||\"".to_string(),
+            Self::Amp => "token \"&\"".to_string(),
+            Self::Pipe => "token \"|\"".to_string(),
             Self::Bang => "token \"!\"".to_string(),
             Self::Question => "token \"?\"".to_string(),
             Self::Colon => "token \":\"".to_string(),
             Self::At => "token \"@\"".to_string(),
+            Self::Backslash => "token \"\\\"".to_string(),
             Self::LParen => "token \"(\"".to_string(),
             Self::RParen => "token \")\"".to_string(),
             Self::LBrace => "token \"{\"".to_string(),
             Self::RBrace => "token \"}\"".to_string(),
+            Self::LBracket => "token \"[\"".to_string(),
+            Self::RBracket => "token \"]\"".to_string(),
             Self::Comma => "token \",\"".to_string(),
             Self::Semicolon => "token \";\"".to_string(),
             Self::CloseTag => "token \"?>\"".to_string(),
@@ -301,6 +341,9 @@ impl<'a> Lexer<'a> {
                 } else if self.starts_with(b"==") {
                     self.pos += 2;
                     TokenKind::EqEq
+                } else if self.starts_with(b"=>") {
+                    self.pos += 2;
+                    TokenKind::FatArrow
                 } else {
                     self.pos += 1;
                     TokenKind::Assign
@@ -370,7 +413,10 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'.' => {
-                if self.starts_with(b".=") {
+                if self.starts_with(b"...") {
+                    self.pos += 3;
+                    TokenKind::Ellipsis
+                } else if self.starts_with(b".=") {
                     self.pos += 2;
                     TokenKind::DotAssign
                 } else {
@@ -399,13 +445,23 @@ impl<'a> Lexer<'a> {
                     TokenKind::Gt
                 }
             }
-            b'&' if self.starts_with(b"&&") => {
-                self.pos += 2;
-                TokenKind::AndAnd
+            b'&' => {
+                if self.starts_with(b"&&") {
+                    self.pos += 2;
+                    TokenKind::AndAnd
+                } else {
+                    self.pos += 1;
+                    TokenKind::Amp
+                }
             }
-            b'|' if self.starts_with(b"||") => {
-                self.pos += 2;
-                TokenKind::OrOr
+            b'|' => {
+                if self.starts_with(b"||") {
+                    self.pos += 2;
+                    TokenKind::OrOr
+                } else {
+                    self.pos += 1;
+                    TokenKind::Pipe
+                }
             }
             b'?' => {
                 self.pos += 1;
@@ -418,6 +474,10 @@ impl<'a> Lexer<'a> {
             b'@' => {
                 self.pos += 1;
                 TokenKind::At
+            }
+            b'\\' => {
+                self.pos += 1;
+                TokenKind::Backslash
             }
             b'(' => {
                 self.pos += 1;
@@ -434,6 +494,14 @@ impl<'a> Lexer<'a> {
             b'}' => {
                 self.pos += 1;
                 TokenKind::RBrace
+            }
+            b'[' => {
+                self.pos += 1;
+                TokenKind::LBracket
+            }
+            b']' => {
+                self.pos += 1;
+                TokenKind::RBracket
             }
             b',' => {
                 self.pos += 1;
@@ -507,6 +575,10 @@ impl<'a> Lexer<'a> {
             TokenKind::Do
         } else if slice.eq_ignore_ascii_case(b"for") {
             TokenKind::For
+        } else if slice.eq_ignore_ascii_case(b"foreach") {
+            TokenKind::Foreach
+        } else if slice.eq_ignore_ascii_case(b"as") {
+            TokenKind::As
         } else if slice.eq_ignore_ascii_case(b"switch") {
             TokenKind::Switch
         } else if slice.eq_ignore_ascii_case(b"case") {
@@ -519,6 +591,28 @@ impl<'a> Lexer<'a> {
             TokenKind::Continue
         } else if slice.eq_ignore_ascii_case(b"exit") || slice.eq_ignore_ascii_case(b"die") {
             TokenKind::Exit
+        } else if slice.eq_ignore_ascii_case(b"array") {
+            TokenKind::Array
+        } else if slice.eq_ignore_ascii_case(b"unset") {
+            TokenKind::Unset
+        } else if slice.eq_ignore_ascii_case(b"function") {
+            TokenKind::Function
+        } else if slice.eq_ignore_ascii_case(b"use") {
+            TokenKind::Use
+        } else if slice.eq_ignore_ascii_case(b"return") {
+            TokenKind::Return
+        } else if slice.eq_ignore_ascii_case(b"try") {
+            TokenKind::Try
+        } else if slice.eq_ignore_ascii_case(b"catch") {
+            TokenKind::Catch
+        } else if slice.eq_ignore_ascii_case(b"finally") {
+            TokenKind::Finally
+        } else if slice.eq_ignore_ascii_case(b"throw") {
+            TokenKind::Throw
+        } else if slice.eq_ignore_ascii_case(b"new") {
+            TokenKind::New
+        } else if slice.eq_ignore_ascii_case(b"declare") {
+            TokenKind::Declare
         } else if slice.eq_ignore_ascii_case(b"and") {
             TokenKind::LogicalAndWord
         } else if slice.eq_ignore_ascii_case(b"or") {

@@ -1,48 +1,228 @@
 use std::collections::HashMap;
 
-use crate::bytecode::{ConstId, Constant, Instruction, Program, Reg, verify_program};
+use crate::bytecode::{
+    CallArg, CallSpec, CaptureBinding, CaptureSpec, CatchClause, ConstId, Constant,
+    ExceptionRegion, FuncId, FunctionChunk, Instruction, ParamSpec, Program, Reg, TypeHint,
+    verify_program,
+};
 use crate::host::Diagnostic;
 use crate::source::{SourceFile, Span};
-use crate::syntax::ast::{self, BinaryOp, Expr, ExprKind, LogicalOp, Stmt, StmtKind, UnaryOp};
+use crate::syntax::ast::{
+    self, BinaryOp, CallArgExpr, CallTarget, ClosureUse, Expr, ExprKind, LValue, LogicalOp, Param,
+    Stmt, StmtKind, UnaryOp,
+};
 
-/// Lower an AST into an immutable, verified register-bytecode `Program`.
+/// Lower an AST into an immutable, verified multi-function register-bytecode `Program`.
 pub fn compile(source: &SourceFile, ast: &ast::Program) -> Result<Program, Diagnostic> {
-    let mut compiler = Compiler {
+    let mut state = ProgramCompiler {
         source,
         constants: Vec::new(),
+        functions: Vec::new(),
+        strict_types: ast.strict_types,
+    };
+
+    // Reserve slot 0 for script main.
+    state.functions.push(FunctionChunk {
+        name: b"__main".to_vec(),
+        params: Vec::new(),
+        captures: Vec::new(),
+        return_type: None,
+        strict_types: ast.strict_types,
         instructions: Vec::new(),
         line_map: Vec::new(),
-        vars: HashMap::new(),
-        loops: Vec::new(),
-        next_reg: 0,
+        register_count: 0,
+        call_specs: Vec::new(),
+        capture_bindings: Vec::new(),
+        exception_regions: Vec::new(),
+    });
+
+    // Compile top-level script body (hoisting named function declarations into `state.functions`).
+    let mut main_fn = FnCompiler::new(&mut state, b"__main".to_vec(), None);
+    for stmt in &ast.statements {
+        main_fn.compile_stmt(stmt)?;
+    }
+    let end_line = source.line_col(source.bytes().len()).line;
+    main_fn.emit(Instruction::Halt, end_line);
+    let main_chunk = main_fn.finish_chunk();
+    state.functions[0] = main_chunk;
+
+    let program = Program {
+        source_path: Some(source.path().to_path_buf()),
+        constants: state.constants,
+        functions: state.functions,
     };
-    compiler.compile_program(ast)?;
-    compiler.finish()
+    verify_program(&program).map_err(|err| {
+        Diagnostic::internal_error(format!("bytecode verification failed: {err}"))
+    })?;
+    Ok(program)
+}
+
+struct ProgramCompiler<'a> {
+    source: &'a SourceFile,
+    constants: Vec<Constant>,
+    functions: Vec<FunctionChunk>,
+    strict_types: bool,
+}
+
+impl<'a> ProgramCompiler<'a> {
+    fn add_const(&mut self, constant: Constant) -> ConstId {
+        let id = ConstId(self.constants.len() as u32);
+        self.constants.push(constant);
+        id
+    }
+
+    fn eval_default_const(&mut self, expr: &Expr) -> Result<ConstId, Diagnostic> {
+        let c = match &expr.kind {
+            ExprKind::Null => Constant::Null,
+            ExprKind::Bool(b) => Constant::Bool(*b),
+            ExprKind::Int(n) => Constant::Int(*n),
+            ExprKind::Float(f) => Constant::Float(*f),
+            ExprKind::Bytes(b) => Constant::Bytes(b.clone()),
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                expr: inner,
+            } => match inner.kind {
+                ExprKind::Int(n) => Constant::Int(n.wrapping_neg()),
+                ExprKind::Float(f) => Constant::Float(-f),
+                _ => {
+                    return Err(Diagnostic::compile_error(
+                        "Unsupported default parameter expression",
+                        self.source.path().to_path_buf(),
+                        self.source.line_col(expr.span.start),
+                    ));
+                }
+            },
+            _ => {
+                return Err(Diagnostic::compile_error(
+                    "Unsupported default parameter expression",
+                    self.source.path().to_path_buf(),
+                    self.source.line_col(expr.span.start),
+                ));
+            }
+        };
+        Ok(self.add_const(c))
+    }
+
+    fn compile_function(
+        &mut self,
+        name: Vec<u8>,
+        params: &[Param],
+        uses: &[ClosureUse],
+        return_type: Option<TypeHint>,
+        body: &[Stmt],
+        end_span: Span,
+    ) -> Result<FuncId, Diagnostic> {
+        let func_id = FuncId(self.functions.len() as u32);
+        // Push placeholder so nested closures inside `body` receive distinct FuncIds.
+        self.functions.push(FunctionChunk {
+            name: name.clone(),
+            params: Vec::new(),
+            captures: Vec::new(),
+            return_type: return_type.clone(),
+            strict_types: self.strict_types,
+            instructions: Vec::new(),
+            line_map: Vec::new(),
+            register_count: 0,
+            call_specs: Vec::new(),
+            capture_bindings: Vec::new(),
+            exception_regions: Vec::new(),
+        });
+
+        let mut param_specs = Vec::with_capacity(params.len());
+        let mut capture_specs = Vec::with_capacity(uses.len());
+        let mut fn_c = FnCompiler::new(self, name, return_type);
+
+        for p in params {
+            let slot = fn_c.var_reg(&p.name, p.span)?;
+            let default_const = match &p.default_expr {
+                Some(e) => Some(fn_c.prog.eval_default_const(e)?),
+                None => None,
+            };
+            param_specs.push(ParamSpec {
+                name: p.name.clone(),
+                slot,
+                type_hint: p.type_hint.clone(),
+                by_ref: p.by_ref,
+                variadic: p.variadic,
+                default_const,
+            });
+        }
+        for u in uses {
+            let slot = fn_c.var_reg(&u.name, end_span)?;
+            capture_specs.push(CaptureSpec {
+                slot,
+                by_ref: u.by_ref,
+            });
+        }
+
+        for stmt in body {
+            fn_c.compile_stmt(stmt)?;
+        }
+        let end_line = fn_c.line(end_span);
+        fn_c.emit(Instruction::Return { src: None }, end_line);
+        let mut chunk = fn_c.finish_chunk();
+        chunk.params = param_specs;
+        chunk.captures = capture_specs;
+        self.functions[func_id.0 as usize] = chunk;
+        Ok(func_id)
+    }
 }
 
 struct LoopContext {
     break_patches: Vec<usize>,
     continue_patches: Vec<usize>,
+    is_foreach: bool,
 }
 
-struct Compiler<'a> {
-    source: &'a SourceFile,
-    constants: Vec<Constant>,
+struct FnCompiler<'p, 's> {
+    prog: &'p mut ProgramCompiler<'s>,
+    name: Vec<u8>,
+    return_type: Option<TypeHint>,
     instructions: Vec<Instruction>,
     line_map: Vec<u32>,
     vars: HashMap<Vec<u8>, Reg>,
     loops: Vec<LoopContext>,
+    call_specs: Vec<CallSpec>,
+    capture_bindings: Vec<Vec<CaptureBinding>>,
+    exception_regions: Vec<ExceptionRegion>,
     next_reg: u32,
 }
 
-impl<'a> Compiler<'a> {
-    fn compile_program(&mut self, program: &ast::Program) -> Result<(), Diagnostic> {
-        for stmt in &program.statements {
-            self.compile_stmt(stmt)?;
+impl<'p, 's> FnCompiler<'p, 's> {
+    fn new(
+        prog: &'p mut ProgramCompiler<'s>,
+        name: Vec<u8>,
+        return_type: Option<TypeHint>,
+    ) -> Self {
+        Self {
+            prog,
+            name,
+            return_type,
+            instructions: Vec::new(),
+            line_map: Vec::new(),
+            vars: HashMap::new(),
+            loops: Vec::new(),
+            call_specs: Vec::new(),
+            capture_bindings: Vec::new(),
+            exception_regions: Vec::new(),
+            next_reg: 0,
         }
-        let end_line = self.source.line_col(self.source.bytes().len()).line;
-        self.emit(Instruction::Halt, end_line);
-        Ok(())
+    }
+
+    fn finish_chunk(self) -> FunctionChunk {
+        FunctionChunk {
+            name: self.name,
+            params: Vec::new(),
+            captures: Vec::new(),
+            return_type: self.return_type,
+            strict_types: self.prog.strict_types,
+            instructions: self.instructions,
+            line_map: self.line_map,
+            register_count: self.next_reg,
+            call_specs: self.call_specs,
+            capture_bindings: self.capture_bindings,
+            exception_regions: self.exception_regions,
+        }
     }
 
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), Diagnostic> {
@@ -50,7 +230,7 @@ impl<'a> Compiler<'a> {
         match &stmt.kind {
             StmtKind::Nop => Ok(()),
             StmtKind::InlineHtml(bytes) => {
-                let c = self.add_const(Constant::Bytes(bytes.clone()));
+                let c = self.prog.add_const(Constant::Bytes(bytes.clone()));
                 let r = self.alloc_reg(stmt.span)?;
                 self.emit(
                     Instruction::LoadConst {
@@ -119,6 +299,7 @@ impl<'a> Compiler<'a> {
                 self.loops.push(LoopContext {
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
+                    is_foreach: false,
                 });
                 self.compile_stmt(body)?;
                 let ctx = self.loops.pop().expect("balanced loop stack");
@@ -138,6 +319,7 @@ impl<'a> Compiler<'a> {
                 self.loops.push(LoopContext {
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
+                    is_foreach: false,
                 });
                 self.compile_stmt(body)?;
                 let ctx = self.loops.pop().expect("balanced loop stack");
@@ -186,6 +368,7 @@ impl<'a> Compiler<'a> {
                 self.loops.push(LoopContext {
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
+                    is_foreach: false,
                 });
                 self.compile_stmt(body)?;
                 let ctx = self.loops.pop().expect("balanced loop stack");
@@ -203,6 +386,75 @@ impl<'a> Compiler<'a> {
                 }
                 for pc in ctx.break_patches {
                     self.patch_jump(pc, after);
+                }
+                Ok(())
+            }
+            StmtKind::Foreach {
+                iterable,
+                iterable_var,
+                key_var,
+                val_var,
+                by_ref,
+                body,
+            } => {
+                let src = if *by_ref {
+                    let Some(vname) = iterable_var else {
+                        return Err(Diagnostic::compile_error(
+                            "foreach by-reference requires a variable",
+                            self.prog.source.path().to_path_buf(),
+                            self.prog.source.line_col(iterable.span.start),
+                        ));
+                    };
+                    self.var_reg(vname, iterable.span)?
+                } else {
+                    self.compile_expr(iterable)?
+                };
+                self.emit(
+                    Instruction::ForeachBegin {
+                        src,
+                        by_ref: *by_ref,
+                    },
+                    line,
+                );
+                let key_slot = match key_var {
+                    Some(k) => Some(self.var_reg(k, stmt.span)?),
+                    None => None,
+                };
+                let val_slot = self.var_reg(val_var, stmt.span)?;
+                let next_pc = self.current_pc();
+                let next_instr = self.emit_placeholder(
+                    Instruction::ForeachNext {
+                        key_slot,
+                        val_slot,
+                        by_ref: *by_ref,
+                        end_target: 0,
+                    },
+                    line,
+                );
+                self.loops.push(LoopContext {
+                    break_patches: Vec::new(),
+                    continue_patches: Vec::new(),
+                    is_foreach: true,
+                });
+                self.compile_stmt(body)?;
+                let ctx = self.loops.pop().expect("balanced loop stack");
+                self.emit(Instruction::Jump { target: next_pc }, line);
+                let break_cleanup = self.current_pc();
+                let has_breaks = !ctx.break_patches.is_empty();
+                if has_breaks {
+                    self.emit(Instruction::ForeachEnd, line);
+                }
+                let after = self.current_pc();
+                if let Instruction::ForeachNext { end_target, .. } =
+                    &mut self.instructions[next_instr]
+                {
+                    *end_target = after;
+                }
+                for pc in ctx.continue_patches {
+                    self.patch_jump(pc, next_pc);
+                }
+                for pc in ctx.break_patches {
+                    self.patch_jump(pc, break_cleanup);
                 }
                 Ok(())
             }
@@ -241,6 +493,7 @@ impl<'a> Compiler<'a> {
                 self.loops.push(LoopContext {
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
+                    is_foreach: false,
                 });
 
                 let mut case_starts = Vec::with_capacity(cases.len());
@@ -278,17 +531,133 @@ impl<'a> Compiler<'a> {
                             "Cannot '{}' {lvl} level(s)",
                             if is_break { "break" } else { "continue" }
                         ),
-                        self.source.path().to_path_buf(),
-                        self.source.line_col(stmt.span.start),
+                        self.prog.source.path().to_path_buf(),
+                        self.prog.source.line_col(stmt.span.start),
                     ));
                 }
                 let target_idx = self.loops.len() - lvl;
+                let foreach_pops = self.loops[(target_idx + 1)..]
+                    .iter()
+                    .filter(|inner| inner.is_foreach)
+                    .count();
+                for _ in 0..foreach_pops {
+                    self.emit(Instruction::ForeachEnd, line);
+                }
                 let pc = self.emit_placeholder(Instruction::Jump { target: 0 }, line);
                 if is_break {
                     self.loops[target_idx].break_patches.push(pc);
                 } else {
                     self.loops[target_idx].continue_patches.push(pc);
                 }
+                Ok(())
+            }
+            StmtKind::Unset(targets) => {
+                for target in targets {
+                    match target {
+                        LValue::Var(name) => {
+                            let slot = self.var_reg(name, stmt.span)?;
+                            self.emit(Instruction::UnsetVar { slot }, line);
+                        }
+                        LValue::Index { base, keys, .. } => {
+                            let base_slot = self.var_reg(base, stmt.span)?;
+                            let (key_start, key_count) = self.compile_key_chain(keys, stmt.span)?;
+                            self.emit(
+                                Instruction::ArrayPathUnset {
+                                    base_slot,
+                                    key_start,
+                                    key_count,
+                                },
+                                line,
+                            );
+                        }
+                    }
+                }
+                Ok(())
+            }
+            StmtKind::FunctionDecl {
+                name,
+                params,
+                return_type,
+                body,
+            } => {
+                self.prog.compile_function(
+                    name.clone(),
+                    params,
+                    &[],
+                    return_type.clone(),
+                    body,
+                    stmt.span,
+                )?;
+                Ok(())
+            }
+            StmtKind::Return(expr) => {
+                let src = match expr {
+                    Some(e) => Some(self.compile_expr(e)?),
+                    None => None,
+                };
+                self.emit(Instruction::Return { src }, line);
+                Ok(())
+            }
+            StmtKind::Throw(expr) => {
+                let src = self.compile_expr(expr)?;
+                self.emit(Instruction::Throw { src }, line);
+                Ok(())
+            }
+            StmtKind::Try {
+                body,
+                catches,
+                finally_body,
+            } => {
+                let try_start = self.current_pc();
+                for s in body {
+                    self.compile_stmt(s)?;
+                }
+                let try_end = self.current_pc();
+                let mut exit_jumps =
+                    vec![self.emit_placeholder(Instruction::Jump { target: 0 }, line)];
+
+                let mut catch_clauses = Vec::new();
+                for cb in catches {
+                    let target = self.current_pc();
+                    let var_slot = match &cb.var_name {
+                        Some(name) => Some(self.var_reg(name, cb.span)?),
+                        None => None,
+                    };
+                    for ty in &cb.types {
+                        catch_clauses.push(CatchClause {
+                            class_name: ty.clone(),
+                            var_slot,
+                            target,
+                        });
+                    }
+                    for s in &cb.body {
+                        self.compile_stmt(s)?;
+                    }
+                    exit_jumps.push(self.emit_placeholder(Instruction::Jump { target: 0 }, line));
+                }
+
+                let after_catches = self.current_pc();
+                for j in exit_jumps {
+                    self.patch_jump(j, after_catches);
+                }
+
+                let finally_target = if let Some(f_stmts) = finally_body {
+                    let ft = self.current_pc();
+                    for s in f_stmts {
+                        self.compile_stmt(s)?;
+                    }
+                    self.emit(Instruction::EndFinally, line);
+                    Some(ft)
+                } else {
+                    None
+                };
+
+                self.exception_regions.push(ExceptionRegion {
+                    try_start,
+                    try_end,
+                    catches: catch_clauses,
+                    finally_target,
+                });
                 Ok(())
             }
         }
@@ -298,44 +667,93 @@ impl<'a> Compiler<'a> {
         let line = self.line(expr.span);
         match &expr.kind {
             ExprKind::Null => {
-                let c = self.add_const(Constant::Null);
+                let c = self.prog.add_const(Constant::Null);
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(Instruction::LoadConst { dst, constant: c }, line);
                 Ok(dst)
             }
             ExprKind::Bool(b) => {
-                let c = self.add_const(Constant::Bool(*b));
+                let c = self.prog.add_const(Constant::Bool(*b));
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(Instruction::LoadConst { dst, constant: c }, line);
                 Ok(dst)
             }
             ExprKind::Int(n) => {
-                let c = self.add_const(Constant::Int(*n));
+                let c = self.prog.add_const(Constant::Int(*n));
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(Instruction::LoadConst { dst, constant: c }, line);
                 Ok(dst)
             }
             ExprKind::Float(f) => {
-                let c = self.add_const(Constant::Float(*f));
+                let c = self.prog.add_const(Constant::Float(*f));
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(Instruction::LoadConst { dst, constant: c }, line);
                 Ok(dst)
             }
             ExprKind::Bytes(b) => {
-                let c = self.add_const(Constant::Bytes(b.clone()));
+                let c = self.prog.add_const(Constant::Bytes(b.clone()));
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(Instruction::LoadConst { dst, constant: c }, line);
                 Ok(dst)
             }
+            ExprKind::Array(items) => {
+                let arr_reg = self.alloc_reg(expr.span)?;
+                self.emit(Instruction::NewArray { dst: arr_reg }, line);
+                for item in items {
+                    if let Some(k) = &item.key {
+                        let kreg = self.compile_expr(k)?;
+                        let vreg = self.compile_expr(&item.value)?;
+                        self.emit(
+                            Instruction::ArrayInitSet {
+                                arr: arr_reg,
+                                key: kreg,
+                                val: vreg,
+                            },
+                            self.line(item.value.span),
+                        );
+                    } else {
+                        let vreg = self.compile_expr(&item.value)?;
+                        self.emit(
+                            Instruction::ArrayPush {
+                                arr: arr_reg,
+                                val: vreg,
+                            },
+                            self.line(item.value.span),
+                        );
+                    }
+                }
+                Ok(arr_reg)
+            }
             ExprKind::Variable(name) => {
                 let slot = self.var_reg(name, expr.span)?;
-                let name_const = self.add_const(Constant::Bytes(name.clone()));
+                let name_const = self.prog.add_const(Constant::Bytes(name.clone()));
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(
                     Instruction::ReadVar {
                         dst,
                         slot,
                         name: name_const,
+                    },
+                    line,
+                );
+                Ok(dst)
+            }
+            ExprKind::Index { target, key } => {
+                let Some(k_expr) = key else {
+                    return Err(Diagnostic::parse_error(
+                        "Cannot use [] for reading",
+                        self.prog.source.path().to_path_buf(),
+                        self.prog.source.line_col(expr.span.start),
+                    ));
+                };
+                let arr_reg = self.compile_expr(target)?;
+                let key_reg = self.compile_expr(k_expr)?;
+                let dst = self.alloc_reg(expr.span)?;
+                self.emit(
+                    Instruction::ArrayGet {
+                        dst,
+                        arr: arr_reg,
+                        key: key_reg,
                     },
                     line,
                 );
@@ -352,25 +770,44 @@ impl<'a> Compiler<'a> {
                 self.emit(instr, line);
                 Ok(dst)
             }
-            ExprKind::Update { target, inc, pre } => {
-                let slot = self.var_reg(target, expr.span)?;
-                let dst = self.alloc_reg(expr.span)?;
-                let instr = if *inc {
-                    Instruction::IncVar {
-                        dst,
-                        slot,
-                        pre: *pre,
-                    }
-                } else {
-                    Instruction::DecVar {
-                        dst,
-                        slot,
-                        pre: *pre,
-                    }
-                };
-                self.emit(instr, line);
-                Ok(dst)
-            }
+            ExprKind::Update { target, inc, pre } => match target {
+                LValue::Var(name) => {
+                    let slot = self.var_reg(name, expr.span)?;
+                    let dst = self.alloc_reg(expr.span)?;
+                    let instr = if *inc {
+                        Instruction::IncVar {
+                            dst,
+                            slot,
+                            pre: *pre,
+                        }
+                    } else {
+                        Instruction::DecVar {
+                            dst,
+                            slot,
+                            pre: *pre,
+                        }
+                    };
+                    self.emit(instr, line);
+                    Ok(dst)
+                }
+                LValue::Index { base, keys, .. } => {
+                    let base_slot = self.var_reg(base, expr.span)?;
+                    let (key_start, key_count) = self.compile_key_chain(keys, expr.span)?;
+                    let dst = self.alloc_reg(expr.span)?;
+                    self.emit(
+                        Instruction::ArrayPathUpdate {
+                            dst,
+                            base_slot,
+                            key_start,
+                            key_count,
+                            inc: *inc,
+                            pre: *pre,
+                        },
+                        line,
+                    );
+                    Ok(dst)
+                }
+            },
             ExprKind::Binary { op, lhs, rhs } => {
                 let lreg = self.compile_expr(lhs)?;
                 let rreg = self.compile_expr(rhs)?;
@@ -437,50 +874,221 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Assign { target, value } => {
                 let val_reg = self.compile_expr(value)?;
-                let var_reg = self.var_reg(target, expr.span)?;
-                self.emit(
-                    Instruction::Move {
-                        dst: var_reg,
-                        src: val_reg,
-                    },
-                    line,
-                );
-                Ok(var_reg)
+                match target {
+                    LValue::Var(name) => {
+                        let slot = self.var_reg(name, expr.span)?;
+                        let dst = self.alloc_reg(expr.span)?;
+                        self.emit(
+                            Instruction::AssignVar {
+                                dst,
+                                slot,
+                                src: val_reg,
+                            },
+                            line,
+                        );
+                        Ok(dst)
+                    }
+                    LValue::Index { base, keys, append } => {
+                        let base_slot = self.var_reg(base, expr.span)?;
+                        let (key_start, key_count) = self.compile_key_chain(keys, expr.span)?;
+                        let dst = self.alloc_reg(expr.span)?;
+                        self.emit(
+                            Instruction::ArrayPathAssign {
+                                dst,
+                                base_slot,
+                                key_start,
+                                key_count,
+                                append: *append,
+                                val: val_reg,
+                            },
+                            line,
+                        );
+                        Ok(dst)
+                    }
+                }
             }
-            ExprKind::CompoundAssign { op, target, value } => {
-                let slot = self.var_reg(target, expr.span)?;
-                let name_const = self.add_const(Constant::Bytes(target.clone()));
-                let cur = self.alloc_reg(expr.span)?;
+            ExprKind::AssignRef { target, source } => {
+                let dst_slot = self.var_reg(target, expr.span)?;
+                match source {
+                    LValue::Var(src_name) => {
+                        let src_slot = self.var_reg(src_name, expr.span)?;
+                        self.emit(Instruction::BindVarRef { dst_slot, src_slot }, line);
+                    }
+                    LValue::Index { base, keys, .. } => {
+                        let base_slot = self.var_reg(base, expr.span)?;
+                        let (key_start, key_count) = self.compile_key_chain(keys, expr.span)?;
+                        self.emit(
+                            Instruction::BindArrayElemRef {
+                                dst_slot,
+                                base_slot,
+                                key_start,
+                                key_count,
+                            },
+                            line,
+                        );
+                    }
+                }
+                let out = self.alloc_reg(expr.span)?;
+                let name_const = self.prog.add_const(Constant::Bytes(target.clone()));
                 self.emit(
                     Instruction::ReadVar {
-                        dst: cur,
-                        slot,
+                        dst: out,
+                        slot: dst_slot,
                         name: name_const,
                     },
                     line,
                 );
-                let rhs = self.compile_expr(value)?;
-                self.emit(binary_instr(*op, slot, cur, rhs), line);
-                Ok(slot)
+                Ok(out)
             }
-            ExprKind::Call { name, args } => {
-                let mut evaluated = Vec::with_capacity(args.len());
-                for arg in args {
-                    evaluated.push(self.compile_expr(arg)?);
+            ExprKind::CompoundAssign { op, target, value } => match target {
+                LValue::Var(name) => {
+                    let slot = self.var_reg(name, expr.span)?;
+                    let name_const = self.prog.add_const(Constant::Bytes(name.clone()));
+                    let cur = self.alloc_reg(expr.span)?;
+                    self.emit(
+                        Instruction::ReadVar {
+                            dst: cur,
+                            slot,
+                            name: name_const,
+                        },
+                        line,
+                    );
+                    let rhs = self.compile_expr(value)?;
+                    let res = self.alloc_reg(expr.span)?;
+                    self.emit(binary_instr(*op, res, cur, rhs), line);
+                    let dst = self.alloc_reg(expr.span)?;
+                    self.emit(
+                        Instruction::AssignVar {
+                            dst,
+                            slot,
+                            src: res,
+                        },
+                        line,
+                    );
+                    Ok(dst)
                 }
-                let arg_start = Reg(self.next_reg);
-                for src in evaluated {
-                    let arg_reg = self.alloc_reg(expr.span)?;
-                    self.emit(Instruction::Move { dst: arg_reg, src }, line);
+                LValue::Index { base, keys, .. } => {
+                    let base_slot = self.var_reg(base, expr.span)?;
+                    let (key_start, key_count) = self.compile_key_chain(keys, expr.span)?;
+                    // Read current element value via chain of ArrayGet.
+                    let name_const = self.prog.add_const(Constant::Bytes(base.clone()));
+                    let mut cur = self.alloc_reg(expr.span)?;
+                    self.emit(
+                        Instruction::ReadVar {
+                            dst: cur,
+                            slot: base_slot,
+                            name: name_const,
+                        },
+                        line,
+                    );
+                    for i in 0..key_count {
+                        let next = self.alloc_reg(expr.span)?;
+                        self.emit(
+                            Instruction::ArrayGet {
+                                dst: next,
+                                arr: cur,
+                                key: Reg(key_start.0 + i),
+                            },
+                            line,
+                        );
+                        cur = next;
+                    }
+                    let rhs = self.compile_expr(value)?;
+                    let res = self.alloc_reg(expr.span)?;
+                    self.emit(binary_instr(*op, res, cur, rhs), line);
+                    let dst = self.alloc_reg(expr.span)?;
+                    self.emit(
+                        Instruction::ArrayPathAssign {
+                            dst,
+                            base_slot,
+                            key_start,
+                            key_count,
+                            append: false,
+                            val: res,
+                        },
+                        line,
+                    );
+                    Ok(dst)
                 }
+            },
+            ExprKind::Call { callee, args } => {
+                let spec_idx = self.compile_call_spec(args)?;
                 let dst = self.alloc_reg(expr.span)?;
-                let name_const = self.add_const(Constant::Bytes(name.clone()));
+                match callee {
+                    CallTarget::Named(name) => {
+                        let name_const = self.prog.add_const(Constant::Bytes(name.clone()));
+                        self.emit(
+                            Instruction::CallNamed {
+                                dst,
+                                name: name_const,
+                                call_spec: spec_idx,
+                            },
+                            line,
+                        );
+                    }
+                    CallTarget::Expr(callee_expr) => {
+                        let callee_reg = self.compile_expr(callee_expr)?;
+                        self.emit(
+                            Instruction::CallValue {
+                                dst,
+                                callee: callee_reg,
+                                call_spec: spec_idx,
+                            },
+                            line,
+                        );
+                    }
+                }
+                Ok(dst)
+            }
+            ExprKind::Closure {
+                params,
+                uses,
+                return_type,
+                body,
+            } => {
+                let mut bindings = Vec::with_capacity(uses.len());
+                for u in uses {
+                    let src_slot = self.var_reg(&u.name, expr.span)?;
+                    bindings.push(CaptureBinding {
+                        src_slot,
+                        by_ref: u.by_ref,
+                    });
+                }
+                let capture_spec = self.capture_bindings.len() as u32;
+                self.capture_bindings.push(bindings);
+
+                let func_id = self.prog.compile_function(
+                    b"{closure}".to_vec(),
+                    params,
+                    uses,
+                    return_type.clone(),
+                    body,
+                    expr.span,
+                )?;
+                let dst = self.alloc_reg(expr.span)?;
                 self.emit(
-                    Instruction::CallBuiltin {
+                    Instruction::MakeClosure {
                         dst,
-                        name: name_const,
-                        arg_start,
-                        arg_count: args.len() as u32,
+                        func_id,
+                        capture_spec,
+                    },
+                    line,
+                );
+                Ok(dst)
+            }
+            ExprKind::New { class_name, args } => {
+                let msg = if let Some(first) = args.first() {
+                    Some(self.compile_expr(&first.value)?)
+                } else {
+                    None
+                };
+                let class_const = self.prog.add_const(Constant::Bytes(class_name.clone()));
+                let dst = self.alloc_reg(expr.span)?;
+                self.emit(
+                    Instruction::NewException {
+                        dst,
+                        class_name: class_const,
+                        msg,
                     },
                     line,
                 );
@@ -504,6 +1112,43 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    fn compile_key_chain(&mut self, keys: &[Expr], span: Span) -> Result<(Reg, u32), Diagnostic> {
+        let mut evaluated = Vec::with_capacity(keys.len());
+        for k in keys {
+            evaluated.push(self.compile_expr(k)?);
+        }
+        let start = Reg(self.next_reg);
+        let line = self.line(span);
+        for src in evaluated {
+            let dst = self.alloc_reg(span)?;
+            self.emit(Instruction::Move { dst, src }, line);
+        }
+        Ok((start, keys.len() as u32))
+    }
+
+    fn compile_call_spec(&mut self, args: &[CallArgExpr]) -> Result<u32, Diagnostic> {
+        let mut compiled = Vec::with_capacity(args.len());
+        for a in args {
+            let ref_slot = match &a.value.kind {
+                ExprKind::Variable(v) => Some(self.var_reg(v, a.value.span)?),
+                _ => None,
+            };
+            let reg = self.compile_expr(&a.value)?;
+            let name = a
+                .name
+                .as_ref()
+                .map(|n| self.prog.add_const(Constant::Bytes(n.clone())));
+            compiled.push(CallArg {
+                name,
+                reg,
+                ref_slot,
+            });
+        }
+        let idx = self.call_specs.len() as u32;
+        self.call_specs.push(CallSpec { args: compiled });
+        Ok(idx)
+    }
+
     fn var_reg(&mut self, name: &[u8], span: Span) -> Result<Reg, Diagnostic> {
         if let Some(&reg) = self.vars.get(name) {
             return Ok(reg);
@@ -518,17 +1163,11 @@ impl<'a> Compiler<'a> {
         self.next_reg = self.next_reg.checked_add(1).ok_or_else(|| {
             Diagnostic::compile_error(
                 "register limit exceeded",
-                self.source.path().to_path_buf(),
-                self.source.line_col(span.start),
+                self.prog.source.path().to_path_buf(),
+                self.prog.source.line_col(span.start),
             )
         })?;
         Ok(Reg(idx))
-    }
-
-    fn add_const(&mut self, constant: Constant) -> ConstId {
-        let id = ConstId(self.constants.len() as u32);
-        self.constants.push(constant);
-        id
     }
 
     fn current_pc(&self) -> u32 {
@@ -556,21 +1195,7 @@ impl<'a> Compiler<'a> {
     }
 
     fn line(&self, span: Span) -> u32 {
-        self.source.line_col(span.start).line
-    }
-
-    fn finish(self) -> Result<Program, Diagnostic> {
-        let program = Program {
-            source_path: Some(self.source.path().to_path_buf()),
-            constants: self.constants,
-            instructions: self.instructions,
-            line_map: self.line_map,
-            register_count: self.next_reg,
-        };
-        verify_program(&program).map_err(|err| {
-            Diagnostic::internal_error(format!("bytecode verification failed: {err}"))
-        })?;
-        Ok(program)
+        self.prog.source.line_col(span.start).line
     }
 }
 

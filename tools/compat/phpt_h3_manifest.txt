@@ -1,0 +1,12 @@
+# Frozen H3 official php-src PHPT subset (php-8.5.14 commit 190cfe4561e2cb241c255bb77e81eb51312faf2b)
+# Strictly TEST / FILE / EXPECT language cases validated against pinned PHP 8.5.14 CLI.
+tests/lang/001.phpt
+tests/lang/002.phpt
+tests/lang/003.phpt
+tests/lang/004.phpt
+tests/lang/005.phpt
+tests/lang/006.phpt
+tests/lang/009.phpt
+tests/lang/010.phpt
+tests/lang/012.phpt
+tests/lang/array_shortcut_001.phpt

@@ -1,8 +1,10 @@
+use crate::bytecode::TypeHint;
 use crate::source::Span;
 
 /// Top-level parsed PHP script.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
+    pub strict_types: bool,
     pub statements: Vec<Stmt>,
 }
 
@@ -15,50 +17,112 @@ pub struct Stmt {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StmtKind {
-    /// Raw bytes outside `<?php ... ?>` tags.
     InlineHtml(Vec<u8>),
-    /// `echo expr1, expr2, ...;`
     Echo(Vec<Expr>),
-    /// Expression statement (`$a = 2 + 3 * 4;`).
     Expr(Expr),
-    /// `{ stmts... }`
     Block(Vec<Stmt>),
-    /// `if (cond) then_branch [elseif ...] [else else_branch]`
     If {
         cond: Expr,
         then_branch: Box<Stmt>,
         else_branch: Option<Box<Stmt>>,
     },
-    /// `while (cond) body`
-    While { cond: Expr, body: Box<Stmt> },
-    /// `do body while (cond);`
-    DoWhile { body: Box<Stmt>, cond: Expr },
-    /// `for (init; cond; step) body`
+    While {
+        cond: Expr,
+        body: Box<Stmt>,
+    },
+    DoWhile {
+        body: Box<Stmt>,
+        cond: Expr,
+    },
     For {
         init: Vec<Expr>,
         cond: Vec<Expr>,
         step: Vec<Expr>,
         body: Box<Stmt>,
     },
-    /// `switch (expr) { case ...: ... default: ... }`
+    Foreach {
+        iterable: Expr,
+        iterable_var: Option<Vec<u8>>,
+        key_var: Option<Vec<u8>>,
+        val_var: Vec<u8>,
+        by_ref: bool,
+        body: Box<Stmt>,
+    },
     Switch {
         subject: Expr,
         cases: Vec<SwitchCase>,
     },
-    /// `break [levels];`
     Break(Option<u32>),
-    /// `continue [levels];`
     Continue(Option<u32>),
-    /// Empty statement (`;`).
+    Unset(Vec<LValue>),
+    FunctionDecl {
+        name: Vec<u8>,
+        params: Vec<Param>,
+        return_type: Option<TypeHint>,
+        body: Vec<Stmt>,
+    },
+    Return(Option<Expr>),
+    Throw(Expr),
+    Try {
+        body: Vec<Stmt>,
+        catches: Vec<CatchBlock>,
+        finally_body: Option<Vec<Stmt>>,
+    },
     Nop,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwitchCase {
-    /// `None` represents `default:`.
     pub cond: Option<Expr>,
     pub body: Vec<Stmt>,
     pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatchBlock {
+    pub types: Vec<Vec<u8>>,
+    pub var_name: Option<Vec<u8>>,
+    pub body: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Param {
+    pub name: Vec<u8>,
+    pub type_hint: Option<TypeHint>,
+    pub by_ref: bool,
+    pub variadic: bool,
+    pub default_expr: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClosureUse {
+    pub name: Vec<u8>,
+    pub by_ref: bool,
+}
+
+/// Writable target for assignments, updates (`++`/`--`), by-ref bindings (`=&`), and `unset()`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LValue {
+    Var(Vec<u8>),
+    Index {
+        base: Vec<u8>,
+        keys: Vec<Expr>,
+        append: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrayItem {
+    pub key: Option<Expr>,
+    pub value: Expr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CallArgExpr {
+    pub name: Option<Vec<u8>>,
+    pub value: Expr,
 }
 
 /// Expression AST node with source span.
@@ -75,14 +139,18 @@ pub enum ExprKind {
     Int(i64),
     Float(f64),
     Bytes(Vec<u8>),
+    Array(Vec<ArrayItem>),
     Variable(Vec<u8>),
+    Index {
+        target: Box<Expr>,
+        key: Option<Box<Expr>>,
+    },
     Unary {
         op: UnaryOp,
         expr: Box<Expr>,
     },
-    /// Prefix/postfix `++` or `--` on a variable.
     Update {
-        target: Vec<u8>,
+        target: LValue,
         inc: bool,
         pre: bool,
     },
@@ -91,33 +159,51 @@ pub enum ExprKind {
         lhs: Box<Expr>,
         rhs: Box<Expr>,
     },
-    /// Short-circuit logical `&&` or `||`.
     Logical {
         op: LogicalOp,
         lhs: Box<Expr>,
         rhs: Box<Expr>,
     },
-    /// Ternary `cond ? then_expr : else_expr`.
     Ternary {
         cond: Box<Expr>,
         then_expr: Box<Expr>,
         else_expr: Box<Expr>,
     },
     Assign {
-        target: Vec<u8>,
+        target: LValue,
         value: Box<Expr>,
+    },
+    AssignRef {
+        target: Vec<u8>,
+        source: LValue,
     },
     CompoundAssign {
         op: BinaryOp,
-        target: Vec<u8>,
+        target: LValue,
         value: Box<Expr>,
     },
     Call {
-        name: Vec<u8>,
-        args: Vec<Expr>,
+        callee: CallTarget,
+        args: Vec<CallArgExpr>,
+    },
+    Closure {
+        params: Vec<Param>,
+        uses: Vec<ClosureUse>,
+        return_type: Option<TypeHint>,
+        body: Vec<Stmt>,
+    },
+    New {
+        class_name: Vec<u8>,
+        args: Vec<CallArgExpr>,
     },
     Exit(Option<Box<Expr>>),
     ErrorSuppress(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CallTarget {
+    Named(Vec<u8>),
+    Expr(Box<Expr>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -241,7 +241,7 @@ Safe Rust provides stronger memory-safety guarantees for code within its safe su
 The following are pending milestones, ordered by dependencies. There is no promised release date.
 
 - [x] **Foundations.** Official reference, differential testing and minimal architecture.
-- [ ] **Core.** Lexer, parser, bytecode, VM, CLI and basic types.
+- [x] **Core.** Lexer, parser, bytecode, VM, CLI and basic types.
 - [ ] **Language.** Arrays, references, functions, classes, exceptions and modern objects.
 - [ ] **Ecosystem.** Standard library, extensions, autoload and Composer dependencies.
 - [ ] **Real applications.** Laravel and other reference projects without private patches.

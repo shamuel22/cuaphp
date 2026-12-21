@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use phpx::bytecode::{Instruction, Program, VerifyError, verify_program};
+use phpx::bytecode::{FunctionChunk, Instruction, Program, VerifyError, verify_program};
 use phpx::host::{BufferHost, DiagnosticKind};
 use phpx::vm::ExecutionBudget;
 use phpx::{execute_source, source_from_bytes};
@@ -110,13 +110,24 @@ fn verifier_rejects_out_of_bounds_jump_target() {
     let bad = Program {
         source_path: None,
         constants: vec![],
-        instructions: vec![Instruction::Jump { target: 99 }, Instruction::Halt],
-        line_map: vec![1, 1],
-        register_count: 0,
+        functions: vec![FunctionChunk {
+            name: b"__main".to_vec(),
+            params: vec![],
+            captures: vec![],
+            return_type: None,
+            strict_types: false,
+            instructions: vec![Instruction::Jump { target: 99 }, Instruction::Halt],
+            line_map: vec![1, 1],
+            register_count: 0,
+            call_specs: vec![],
+            capture_bindings: vec![],
+            exception_regions: vec![],
+        }],
     };
     assert_eq!(
         verify_program(&bad),
         Err(VerifyError::JumpTargetOutOfBounds {
+            func: 0,
             pc: 0,
             target: 99,
             len: 2,
