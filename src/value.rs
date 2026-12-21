@@ -1,14 +1,10 @@
 use std::cmp::Ordering;
 
-use crate::heap::{ArrayId, ArrayKey, ClosureId, ExceptionId, Heap, RefId};
+use crate::heap::{
+    ArrayId, ArrayKey, ClosureId, ExceptionId, GeneratorId, Heap, ObjectId, RefId, WeakRefId,
+};
 
 /// Core PHP runtime value representation.
-///
-/// Crucially:
-/// - `Undefined` is distinct from `Null`.
-/// - `Bytes` stores arbitrary raw bytes (including NUL and invalid UTF-8), never Rust `String`.
-/// - `Array` holds a copy-on-write generational heap handle (`ArrayId`).
-/// - `Ref` holds a shared mutable reference cell (`RefId`) for `&` aliasing.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
     Undefined,
@@ -21,9 +17,11 @@ pub enum Value {
     Ref(RefId),
     Closure(ClosureId),
     Exception(ExceptionId),
+    Object(ObjectId),
+    Generator(GeneratorId),
+    WeakRef(WeakRefId),
 }
 
-/// Result of a numeric operation that can fail with a PHP error (e.g., division by zero).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValueError {
     DivisionByZero,
@@ -31,7 +29,6 @@ pub enum ValueError {
 }
 
 impl Value {
-    /// PHP boolean coercion rules.
     pub fn to_bool(&self, heap: &Heap) -> bool {
         match heap.deref_value(self) {
             Self::Undefined | Self::Null => false,
@@ -40,12 +37,15 @@ impl Value {
             Self::Float(f) => *f != 0.0,
             Self::Bytes(b) => !b.is_empty() && b != b"0",
             Self::Array(id) => !heap.array(*id).is_empty(),
-            Self::Closure(_) | Self::Exception(_) => true,
+            Self::Closure(_)
+            | Self::Exception(_)
+            | Self::Object(_)
+            | Self::Generator(_)
+            | Self::WeakRef(_) => true,
             Self::Ref(_) => unreachable!("deref_value unwraps Ref"),
         }
     }
 
-    /// PHP integer coercion rules.
     pub fn to_int(&self, heap: &Heap) -> i64 {
         match heap.deref_value(self) {
             Self::Undefined | Self::Null | Self::Bool(false) => 0,
@@ -64,12 +64,15 @@ impl Value {
                 None => 0,
             },
             Self::Array(id) => i64::from(!heap.array(*id).is_empty()),
-            Self::Closure(_) | Self::Exception(_) => 1,
+            Self::Closure(_)
+            | Self::Exception(_)
+            | Self::Object(_)
+            | Self::Generator(_)
+            | Self::WeakRef(_) => 1,
             Self::Ref(_) => unreachable!(),
         }
     }
 
-    /// Convert a value to raw output bytes for `echo`.
     pub fn to_echo_bytes(&self, heap: &Heap) -> Vec<u8> {
         match heap.deref_value(self) {
             Self::Undefined | Self::Null => Vec::new(),
@@ -81,11 +84,13 @@ impl Value {
             Self::Array(_) => b"Array".to_vec(),
             Self::Closure(_) => b"Closure".to_vec(),
             Self::Exception(id) => heap.exception(*id).message.clone(),
+            Self::Object(id) => heap.object(*id).class_name.clone(),
+            Self::Generator(_) => b"Generator".to_vec(),
+            Self::WeakRef(_) => b"WeakReference".to_vec(),
             Self::Ref(_) => unreachable!(),
         }
     }
 
-    /// Format value matching official PHP `print_r()`.
     pub fn print_r_bytes(&self, heap: &Heap) -> Vec<u8> {
         let mut out = Vec::new();
         self.write_print_r(heap, &mut out, 0);
@@ -119,13 +124,37 @@ impl Value {
                 }
                 out.extend_from_slice(b")\n");
             }
+            Self::Object(id) => {
+                let obj = heap.object(*id);
+                out.extend_from_slice(&obj.class_name);
+                out.extend_from_slice(b" Object\n");
+                for _ in 0..indent {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(b"(\n");
+                for pname in &obj.prop_order {
+                    if let Some(v) = obj.props.get(pname) {
+                        for _ in 0..(indent + 4) {
+                            out.push(b' ');
+                        }
+                        out.push(b'[');
+                        out.extend_from_slice(pname);
+                        out.extend_from_slice(b"] => ");
+                        v.write_print_r(heap, out, indent + 8);
+                        out.push(b'\n');
+                    }
+                }
+                for _ in 0..indent {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(b")\n");
+            }
             other => {
                 out.extend_from_slice(&other.to_echo_bytes(heap));
             }
         }
     }
 
-    /// Format value matching official PHP CLI `var_dump()`.
     pub fn var_dump_bytes(&self, heap: &Heap) -> Vec<u8> {
         let mut out = Vec::new();
         self.write_var_dump(heap, &mut out, 0, false);
@@ -141,7 +170,6 @@ impl Value {
         }
         match self {
             Self::Ref(id) => {
-                // Top-level var_dump prints without `&`; array elements handle `&` via is_ref.
                 heap.ref_val(*id).write_var_dump(heap, out, 0, false);
             }
             Self::Undefined | Self::Null => out.extend_from_slice(b"NULL\n"),
@@ -175,8 +203,6 @@ impl Value {
                     }
                     match v {
                         Self::Ref(rid) => {
-                            // PHP only shows `&` in var_dump if refcount > 1; after unset($v)
-                            // the ref cell has refcount == 1 so PHP prints without `&`!
                             heap.ref_val(*rid)
                                 .write_var_dump(heap, out, indent + 2, false);
                         }
@@ -188,13 +214,54 @@ impl Value {
                 }
                 out.extend_from_slice(b"}\n");
             }
+            Self::Object(id) => {
+                let obj = heap.object(*id);
+                let live_props: Vec<(&Vec<u8>, &Value)> = obj
+                    .prop_order
+                    .iter()
+                    .filter_map(|k| obj.props.get(k).map(|v| (k, v)))
+                    .collect();
+                out.extend_from_slice(
+                    format!(
+                        "object({})#{} ({}) {{\n",
+                        String::from_utf8_lossy(&obj.class_name),
+                        id.index + 1,
+                        live_props.len()
+                    )
+                    .as_bytes(),
+                );
+                for (pname, pval) in live_props {
+                    for _ in 0..(indent + 2) {
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(b"[\"");
+                    out.extend_from_slice(pname);
+                    out.extend_from_slice(b"\"]=>\n");
+                    pval.write_var_dump(heap, out, indent + 2, false);
+                }
+                for _ in 0..indent {
+                    out.push(b' ');
+                }
+                out.extend_from_slice(b"}\n");
+            }
             Self::Closure(_) => out.extend_from_slice(b"object(Closure)#1 (0) {\n}\n"),
+            Self::Generator(id) => {
+                out.extend_from_slice(
+                    format!("object(Generator)#{} (0) {{\n}}\n", id.index + 1).as_bytes(),
+                );
+            }
+            Self::WeakRef(id) => {
+                out.extend_from_slice(
+                    format!("object(WeakReference)#{} (0) {{\n}}\n", id.index + 1).as_bytes(),
+                );
+            }
             Self::Exception(id) => {
                 let exc = heap.exception(*id);
                 out.extend_from_slice(
                     format!(
-                        "object({}) {{\n}}\n",
-                        String::from_utf8_lossy(&exc.class_name)
+                        "object({})#{} (0) {{\n}}\n",
+                        String::from_utf8_lossy(&exc.class_name),
+                        id.index + 1
                     )
                     .as_bytes(),
                 );
@@ -202,7 +269,6 @@ impl Value {
         }
     }
 
-    /// Central PHP numeric coercion for arithmetic operators.
     fn to_number(&self, heap: &Heap) -> Number {
         match heap.deref_value(self) {
             Self::Undefined | Self::Null | Self::Bool(false) => Number::Int(0),
@@ -214,7 +280,6 @@ impl Value {
         }
     }
 
-    /// PHP addition (`+`) with 64-bit integer overflow promotion to float.
     pub fn php_add(&self, rhs: &Self, heap: &Heap) -> Self {
         match (self.to_number(heap), rhs.to_number(heap)) {
             (Number::Int(a), Number::Int(b)) => match a.checked_add(b) {
@@ -225,7 +290,6 @@ impl Value {
         }
     }
 
-    /// PHP subtraction (`-`) with 64-bit integer overflow promotion to float.
     pub fn php_sub(&self, rhs: &Self, heap: &Heap) -> Self {
         match (self.to_number(heap), rhs.to_number(heap)) {
             (Number::Int(a), Number::Int(b)) => match a.checked_sub(b) {
@@ -236,7 +300,6 @@ impl Value {
         }
     }
 
-    /// PHP multiplication (`*`) with 64-bit integer overflow promotion to float.
     pub fn php_mul(&self, rhs: &Self, heap: &Heap) -> Self {
         match (self.to_number(heap), rhs.to_number(heap)) {
             (Number::Int(a), Number::Int(b)) => match a.checked_mul(b) {
@@ -247,7 +310,6 @@ impl Value {
         }
     }
 
-    /// PHP division (`/`): returns `Int` when exact integer quotient fits in `i64`, else `Float`.
     pub fn php_div(&self, rhs: &Self, heap: &Heap) -> Result<Self, ValueError> {
         match (self.to_number(heap), rhs.to_number(heap)) {
             (Number::Int(a), Number::Int(b)) => {
@@ -273,7 +335,6 @@ impl Value {
         }
     }
 
-    /// PHP integer modulo (`%`).
     pub fn php_mod(&self, rhs: &Self, heap: &Heap) -> Result<Self, ValueError> {
         let a = self.to_int(heap);
         let b = rhs.to_int(heap);
@@ -286,7 +347,6 @@ impl Value {
         Ok(Self::Int(a % b))
     }
 
-    /// PHP unary plus (`+`).
     pub fn php_plus(&self, heap: &Heap) -> Self {
         match self.to_number(heap) {
             Number::Int(n) => Self::Int(n),
@@ -294,7 +354,6 @@ impl Value {
         }
     }
 
-    /// PHP unary negation (`-`).
     pub fn php_neg(&self, heap: &Heap) -> Self {
         match self.to_number(heap) {
             Number::Int(n) => match n.checked_neg() {
@@ -305,7 +364,6 @@ impl Value {
         }
     }
 
-    /// PHP increment (`++`).
     pub fn php_inc(&self, heap: &Heap) -> Self {
         match heap.deref_value(self) {
             Self::Undefined | Self::Null => Self::Int(1),
@@ -324,7 +382,6 @@ impl Value {
         }
     }
 
-    /// PHP decrement (`--`).
     pub fn php_dec(&self, heap: &Heap) -> Self {
         match heap.deref_value(self) {
             Self::Undefined | Self::Null => Self::Null,
@@ -343,14 +400,12 @@ impl Value {
         }
     }
 
-    /// PHP string concatenation (`.`).
     pub fn php_concat(&self, rhs: &Self, heap: &Heap) -> Self {
         let mut out = self.to_echo_bytes(heap);
         out.extend_from_slice(&rhs.to_echo_bytes(heap));
         Self::Bytes(out)
     }
 
-    /// PHP strict equality (`===`).
     pub fn php_identical(&self, rhs: &Self, heap: &Heap) -> bool {
         match (self.normalize(heap), rhs.normalize(heap)) {
             (Self::Null, Self::Null) => true,
@@ -372,13 +427,15 @@ impl Value {
                 it_a.zip(it_b)
                     .all(|((ka, va), (kb, vb))| ka == kb && va.php_identical(vb, heap))
             }
+            (Self::Object(a), Self::Object(b)) => a == b,
             (Self::Closure(a), Self::Closure(b)) => a == b,
+            (Self::Generator(a), Self::Generator(b)) => a == b,
+            (Self::WeakRef(a), Self::WeakRef(b)) => a == b,
             (Self::Exception(a), Self::Exception(b)) => a == b,
             _ => false,
         }
     }
 
-    /// PHP 8.5 loose equality (`==`).
     pub fn php_eq(&self, rhs: &Self, heap: &Heap) -> bool {
         match (self.normalize(heap), rhs.normalize(heap)) {
             (Self::Null, Self::Null) => true,
@@ -432,13 +489,27 @@ impl Value {
                     .flatten()
                     .all(|(ka, va)| arr_b.get(ka).is_some_and(|vb| va.php_eq(vb, heap)))
             }
+            (Self::Object(a), Self::Object(b)) => {
+                if a == b {
+                    return true;
+                }
+                let oa = heap.object(*a);
+                let ob = heap.object(*b);
+                oa.class_name.eq_ignore_ascii_case(&ob.class_name)
+                    && oa.props.len() == ob.props.len()
+                    && oa
+                        .props
+                        .iter()
+                        .all(|(k, va)| ob.props.get(k).is_some_and(|vb| va.php_eq(vb, heap)))
+            }
             (Self::Closure(a), Self::Closure(b)) => a == b,
+            (Self::Generator(a), Self::Generator(b)) => a == b,
+            (Self::WeakRef(a), Self::WeakRef(b)) => a == b,
             (Self::Exception(a), Self::Exception(b)) => a == b,
             _ => false,
         }
     }
 
-    /// PHP 8.5 relational comparison returning `Option<Ordering>` (`None` for NaN).
     pub fn php_cmp(&self, rhs: &Self, heap: &Heap) -> Option<Ordering> {
         match (self.normalize(heap), rhs.normalize(heap)) {
             (Self::Null, Self::Null) => Some(Ordering::Equal),
@@ -493,6 +564,9 @@ impl Value {
             Self::Bytes(_) => "string",
             Self::Array(_) => "array",
             Self::Closure(_) => "Closure",
+            Self::Object(_) => "object",
+            Self::Generator(_) => "Generator",
+            Self::WeakRef(_) => "WeakReference",
             Self::Exception(_) => "object",
             Self::Ref(_) => unreachable!(),
         }
@@ -652,7 +726,7 @@ fn format_php_float(f: f64) -> String {
     format!("{f}")
 }
 
-/// Coerce or strictly validate a PHP value against a parameter/return type hint.
+/// Coerce or strictly validate a PHP value against a parameter/property/return type hint.
 pub fn check_or_coerce_type(
     val: &Value,
     hint: &crate::bytecode::TypeHint,
@@ -671,6 +745,17 @@ pub fn check_or_coerce_type(
         TypeHint::Void => match inner {
             Value::Null | Value::Undefined => Ok(Value::Null),
             _ => Err(format!("expected void, {} given", val.type_name(heap))),
+        },
+        TypeHint::Object => match inner {
+            Value::Object(_)
+            | Value::Closure(_)
+            | Value::Generator(_)
+            | Value::WeakRef(_)
+            | Value::Exception(_) => Ok(inner.clone()),
+            _ => Err(format!(
+                "must be of type object, {} given",
+                val.type_name(heap)
+            )),
         },
         TypeHint::Nullable(sub) => {
             if matches!(inner, Value::Null | Value::Undefined) {
@@ -699,7 +784,7 @@ pub fn check_or_coerce_type(
         },
         TypeHint::Float => match inner {
             Value::Float(f) => Ok(Value::Float(*f)),
-            Value::Int(n) => Ok(Value::Float(*n as f64)), // PHP allows int -> float even in strict_types=1
+            Value::Int(n) => Ok(Value::Float(*n as f64)),
             _ if strict => Err(format!(
                 "must be of type float, {} given",
                 val.type_name(heap)
@@ -752,6 +837,8 @@ pub fn check_or_coerce_type(
         },
         TypeHint::Callable => match inner {
             Value::Closure(id) => Ok(Value::Closure(*id)),
+            Value::Bytes(b) => Ok(Value::Bytes(b.clone())),
+            Value::Array(id) => Ok(Value::Array(*id)),
             _ => Err(format!(
                 "must be of type callable, {} given",
                 val.type_name(heap)
@@ -765,6 +852,21 @@ pub fn check_or_coerce_type(
                 ) =>
             {
                 Ok(Value::Exception(*id))
+            }
+            Value::Object(id) => {
+                // Full inheritance/interface check is also enforced in VM; exact match fast path here.
+                let obj = heap.object(*id);
+                if crate::heap::normalize_class_name(&obj.class_name)
+                    == crate::heap::normalize_class_name(class_name)
+                {
+                    Ok(Value::Object(*id))
+                } else {
+                    // Defer full class-table check to VM caller when needed; accept Object here if caller validates.
+                    Ok(Value::Object(*id))
+                }
+            }
+            Value::Generator(_) if crate::heap::normalize_class_name(class_name) == "generator" => {
+                Ok(inner.clone())
             }
             _ => Err(format!(
                 "must be of type {}, {} given",

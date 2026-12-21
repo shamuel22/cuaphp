@@ -18,6 +18,35 @@ pub struct ConstId(pub u32);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FuncId(pub u32);
 
+/// Loaded compilation unit index inside a `Vm` (`UnitId(0)` is entry script).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct UnitId(pub usize);
+
+/// Globally unique reference to a compiled function/method/closure across loaded units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct FuncRef {
+    pub unit: UnitId,
+    pub func: FuncId,
+}
+
+/// Member visibility modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Visibility {
+    Public,
+    Protected,
+    Private,
+}
+
+/// Kind of class-like declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassKind {
+    Class,
+    AbstractClass,
+    FinalClass,
+    Interface,
+    Trait,
+}
+
 /// Immutable constant stored in the program's constant pool.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Constant {
@@ -40,7 +69,7 @@ impl Constant {
     }
 }
 
-/// Static PHP type hint for parameter or return type enforcement.
+/// Static PHP type hint for parameter, property, or return type enforcement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TypeHint {
     Int,
@@ -52,11 +81,12 @@ pub enum TypeHint {
     Void,
     Mixed,
     Callable,
+    Object,
     Named(Vec<u8>),
     Nullable(Box<TypeHint>),
 }
 
-/// Function/closure parameter specification.
+/// Function/closure/method parameter specification.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParamSpec {
     pub name: Vec<u8>,
@@ -72,6 +102,48 @@ pub struct ParamSpec {
 pub struct CaptureSpec {
     pub slot: Reg,
     pub by_ref: bool,
+}
+
+/// Class property blueprint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropertySpec {
+    pub name: Vec<u8>,
+    pub visibility: Visibility,
+    pub is_static: bool,
+    pub type_hint: Option<TypeHint>,
+    pub default_const: Option<ConstId>,
+}
+
+/// Class constant blueprint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassConstSpec {
+    pub name: Vec<u8>,
+    pub visibility: Visibility,
+    pub value: ConstId,
+}
+
+/// Class method blueprint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MethodSpec {
+    pub name: Vec<u8>,
+    pub visibility: Visibility,
+    pub is_static: bool,
+    pub is_abstract: bool,
+    pub is_final: bool,
+    pub func_id: FuncId,
+}
+
+/// Compiled class / interface / trait blueprint stored in `Program::classes`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassBlueprint {
+    pub name: Vec<u8>,
+    pub kind: ClassKind,
+    pub parent: Option<Vec<u8>>,
+    pub interfaces: Vec<Vec<u8>>,
+    pub traits: Vec<Vec<u8>>,
+    pub properties: Vec<PropertySpec>,
+    pub constants: Vec<ClassConstSpec>,
+    pub methods: Vec<MethodSpec>,
 }
 
 /// Catch handler clause inside an `ExceptionRegion`.
@@ -112,6 +184,15 @@ pub struct CaptureBinding {
     pub by_ref: bool,
 }
 
+/// File inclusion mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncludeKind {
+    Include,
+    IncludeOnce,
+    Require,
+    RequireOnce,
+}
+
 /// Register-based bytecode instructions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Instruction {
@@ -142,35 +223,51 @@ pub enum Instruction {
         slot: Reg,
         name: ConstId,
     },
+    /// `isset($slot)` -> bool.
+    IssetVar {
+        dst: Reg,
+        slot: Reg,
+    },
+    /// `isset(base[k0]...)` -> bool.
+    IssetArrayPath {
+        dst: Reg,
+        base_slot: Reg,
+        key_start: Reg,
+        key_count: u32,
+    },
+    /// `empty($slot)` -> bool (never emits undefined warning).
+    EmptyVar {
+        dst: Reg,
+        slot: Reg,
+    },
     /// `unset($slot)`: detach slot binding (without mutating shared `Ref` targets).
     UnsetVar {
         slot: Reg,
     },
+    /// Read global constant by name (`DIRECTORY_SEPARATOR`, `PHP_EOL`, user `define()`).
+    ReadConst {
+        dst: Reg,
+        name: ConstId,
+    },
 
     // --- Arrays & Paths ---
-    /// Allocate an empty PHP array into `dst`.
     NewArray {
         dst: Reg,
     },
-    /// Append `val` to array in `arr` (`$arr[] = $val`).
     ArrayPush {
         arr: Reg,
         val: Reg,
     },
-    /// Set `arr[key] = val` (initializing literal array).
     ArrayInitSet {
         arr: Reg,
         key: Reg,
         val: Reg,
     },
-    /// Read `dst = arr[key]` (dereferenced value).
     ArrayGet {
         dst: Reg,
         arr: Reg,
         key: Reg,
     },
-    /// Assign `arr_slot[key_0][key_1]...[key_{n-1}] = val` (separating CoW chain; `key_count`
-    /// contiguous registers starting at `key_start`; `append = true` pushes onto innermost).
     ArrayPathAssign {
         dst: Reg,
         base_slot: Reg,
@@ -179,7 +276,6 @@ pub enum Instruction {
         append: bool,
         val: Reg,
     },
-    /// Increment/decrement `arr_slot[key_0]...[key_{n-1}]` (`++` / `--`).
     ArrayPathUpdate {
         dst: Reg,
         base_slot: Reg,
@@ -188,15 +284,12 @@ pub enum Instruction {
         inc: bool,
         pre: bool,
     },
-    /// Bind `dst_slot =& base_slot[key_0]...[key_{n-1}]` (materializing a shared `RefId` in the
-    /// array slot while separating CoW chain).
     BindArrayElemRef {
         dst_slot: Reg,
         base_slot: Reg,
         key_start: Reg,
         key_count: u32,
     },
-    /// Unset `base_slot[key_0]...[key_{n-1}]`.
     ArrayPathUnset {
         base_slot: Reg,
         key_start: Reg,
@@ -204,20 +297,16 @@ pub enum Instruction {
     },
 
     // --- Foreach ---
-    /// Begin `foreach` over `src` (if `by_ref`, separates `src` slot in place; else retains CoW copy).
     ForeachBegin {
         src: Reg,
         by_ref: bool,
     },
-    /// Advance active `foreach`: if exhausted, pop iterator and jump to `end_target`;
-    /// otherwise assign key (if `key_slot`) and value/ref to `val_slot`.
     ForeachNext {
         key_slot: Option<Reg>,
         val_slot: Reg,
         by_ref: bool,
         end_target: u32,
     },
-    /// Pop active `foreach` iterator (used on `break` / `return` / unwind).
     ForeachEnd,
 
     // --- Arithmetic, Comparison, Logic ---
@@ -331,38 +420,121 @@ pub enum Instruction {
         target: u32,
     },
 
-    // --- Functions, Closures, Exceptions ---
-    /// Construct closure instance for `func_id` using capture spec index `capture_spec`.
+    // --- Functions, Closures, Objects, Classes ---
     MakeClosure {
         dst: Reg,
         func_id: FuncId,
         capture_spec: u32,
     },
-    /// Call named function (user function or builtin) using call spec index `call_spec`.
     CallNamed {
         dst: Reg,
         name: ConstId,
         call_spec: u32,
     },
-    /// Call dynamic callable value in `callee` (e.g., closure `$f(...)`) using `call_spec`.
     CallValue {
         dst: Reg,
         callee: Reg,
         call_spec: u32,
     },
-    /// Construct a built-in exception/error object `new ClassName($msg)`.
-    NewException {
+    /// Register class/interface/trait blueprint at runtime (`Program::classes[class_idx]`).
+    DeclareClass {
+        class_idx: u32,
+    },
+    /// Instantiate class by static name (`class_name`) or dynamic register (`class_reg`).
+    NewObject {
+        dst: Reg,
+        class_name: Option<ConstId>,
+        class_reg: Option<Reg>,
+        call_spec: u32,
+    },
+    /// Shallow-clone object handle in `src` (invoking `__clone()` if defined).
+    CloneObj {
+        dst: Reg,
+        src: Reg,
+    },
+    /// Read object property `$obj->prop`.
+    PropGet {
+        dst: Reg,
+        obj: Reg,
+        prop: ConstId,
+    },
+    /// Write object property `$obj->prop = val`.
+    PropSet {
+        dst: Reg,
+        obj: Reg,
+        prop: ConstId,
+        val: Reg,
+    },
+    /// Update object property `$obj->prop++` / `--`.
+    PropUpdate {
+        dst: Reg,
+        obj: Reg,
+        prop: ConstId,
+        inc: bool,
+        pre: bool,
+    },
+    /// `unset($obj->prop)`.
+    PropUnset {
+        obj: Reg,
+        prop: ConstId,
+    },
+    /// Call instance method `$obj->method(args)`.
+    CallMethod {
+        dst: Reg,
+        obj: Reg,
+        method: ConstId,
+        call_spec: u32,
+    },
+    /// Call static method `Class::method(args)` (handles `self`, `parent`, `static`).
+    CallStaticMethod {
         dst: Reg,
         class_name: ConstId,
-        msg: Option<Reg>,
+        method: ConstId,
+        call_spec: u32,
     },
-    /// Throw exception object in `src`.
+    /// Read static property `Class::$prop`.
+    StaticPropGet {
+        dst: Reg,
+        class_name: ConstId,
+        prop: ConstId,
+    },
+    /// Write static property `Class::$prop = val`.
+    StaticPropSet {
+        dst: Reg,
+        class_name: ConstId,
+        prop: ConstId,
+        val: Reg,
+    },
+    /// Read class constant `Class::CONST` (or `Class::class`).
+    ClassConstGet {
+        dst: Reg,
+        class_name: ConstId,
+        name: ConstId,
+    },
+    /// `$obj instanceof ClassName`.
+    InstanceOf {
+        dst: Reg,
+        obj: Reg,
+        class_name: ConstId,
+    },
+
+    // --- Generators, Files, Exceptions ---
+    /// Suspend active generator frame yielding optional `(key, val)`; resumes with sent value in `dst`.
+    Yield {
+        dst: Reg,
+        key: Option<Reg>,
+        val: Option<Reg>,
+    },
+    /// Dynamically compile & execute a PHP file via `include`/`require`/`_once`.
+    IncludeFile {
+        dst: Reg,
+        path: Reg,
+        kind: IncludeKind,
+    },
     Throw {
         src: Reg,
     },
-    /// Finish a `finally` block, resuming any deferred return/throw/jump.
     EndFinally,
-    /// Return value in `src` (or `Null` if `None`) from current function frame.
     Return {
         src: Option<Reg>,
     },
@@ -379,7 +551,7 @@ pub enum Instruction {
     Halt,
 }
 
-/// Compiled unit for a single function, closure, or top-level script.
+/// Compiled unit for a single function, method, closure, or top-level script.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionChunk {
     pub name: Vec<u8>,
@@ -387,6 +559,8 @@ pub struct FunctionChunk {
     pub captures: Vec<CaptureSpec>,
     pub return_type: Option<TypeHint>,
     pub strict_types: bool,
+    pub is_generator: bool,
+    pub this_slot: Option<Reg>,
     pub instructions: Vec<Instruction>,
     pub line_map: Vec<u32>,
     pub register_count: u32,
@@ -395,13 +569,15 @@ pub struct FunctionChunk {
     pub exception_regions: Vec<ExceptionRegion>,
 }
 
-/// Immutable, verified bytecode program.
+/// Immutable, verified bytecode program for one PHP source file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub source_path: Option<PathBuf>,
     pub constants: Vec<Constant>,
     /// `functions[0]` is always the top-level script body.
     pub functions: Vec<FunctionChunk>,
+    /// Class, interface, and trait blueprints declared in this file.
+    pub classes: Vec<ClassBlueprint>,
 }
 
 /// Bytecode verification failure.
@@ -442,6 +618,12 @@ pub enum VerifyError {
         target_func: u32,
         func_count: usize,
     },
+    ClassIdxOutOfBounds {
+        func: u32,
+        pc: usize,
+        class_idx: u32,
+        class_count: usize,
+    },
     CallSpecOutOfBounds {
         func: u32,
         pc: usize,
@@ -471,56 +653,55 @@ impl fmt::Display for VerifyError {
                 func,
                 instructions,
                 lines,
-            } => {
-                write!(
-                    f,
-                    "fn#{func}: line map length {lines} does not match instruction count {instructions}"
-                )
-            }
+            } => write!(
+                f,
+                "fn#{func}: line map length {lines} does not match instruction count {instructions}"
+            ),
             Self::RegisterOutOfBounds {
                 func,
                 pc,
                 reg,
                 register_count,
-            } => {
-                write!(
-                    f,
-                    "fn#{func} pc {pc}: register r{reg} out of bounds (register_count={register_count})"
-                )
-            }
+            } => write!(
+                f,
+                "fn#{func} pc {pc}: register r{reg} out of bounds (register_count={register_count})"
+            ),
             Self::ConstantOutOfBounds {
                 func,
                 pc,
                 constant,
                 pool_len,
-            } => {
-                write!(
-                    f,
-                    "fn#{func} pc {pc}: constant c{constant} out of bounds (pool_len={pool_len})"
-                )
-            }
+            } => write!(
+                f,
+                "fn#{func} pc {pc}: constant c{constant} out of bounds (pool_len={pool_len})"
+            ),
             Self::JumpTargetOutOfBounds {
                 func,
                 pc,
                 target,
                 len,
-            } => {
-                write!(
-                    f,
-                    "fn#{func} pc {pc}: jump target {target} out of bounds (instructions={len})"
-                )
-            }
+            } => write!(
+                f,
+                "fn#{func} pc {pc}: jump target {target} out of bounds (instructions={len})"
+            ),
             Self::FuncIdOutOfBounds {
                 func,
                 pc,
                 target_func,
                 func_count,
-            } => {
-                write!(
-                    f,
-                    "fn#{func} pc {pc}: func_id {target_func} out of bounds (functions={func_count})"
-                )
-            }
+            } => write!(
+                f,
+                "fn#{func} pc {pc}: func_id {target_func} out of bounds (functions={func_count})"
+            ),
+            Self::ClassIdxOutOfBounds {
+                func,
+                pc,
+                class_idx,
+                class_count,
+            } => write!(
+                f,
+                "fn#{func} pc {pc}: class_idx {class_idx} out of bounds (classes={class_count})"
+            ),
             Self::CallSpecOutOfBounds {
                 func,
                 pc,
@@ -537,12 +718,10 @@ impl fmt::Display for VerifyError {
                 pc,
                 spec,
                 len,
-            } => {
-                write!(
-                    f,
-                    "fn#{func} pc {pc}: capture_spec {spec} out of bounds (len={len})"
-                )
-            }
+            } => write!(
+                f,
+                "fn#{func} pc {pc}: capture_spec {spec} out of bounds (len={len})"
+            ),
             Self::InvalidExceptionRegion { func, region } => {
                 write!(f, "fn#{func}: invalid exception region #{region}")
             }
@@ -615,6 +794,30 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
             }
         };
 
+        let check_call_spec = |pc: usize, call_spec: u32| -> Result<(), VerifyError> {
+            let Some(spec) = chunk.call_specs.get(call_spec as usize) else {
+                return Err(VerifyError::CallSpecOutOfBounds {
+                    func: f,
+                    pc,
+                    spec: call_spec,
+                    len: chunk.call_specs.len(),
+                });
+            };
+            for arg in &spec.args {
+                check_reg(pc, arg.reg)?;
+                if let Some(rs) = arg.ref_slot {
+                    check_reg(pc, rs)?;
+                }
+                if let Some(n) = arg.name {
+                    check_const(pc, n)?;
+                }
+            }
+            Ok(())
+        };
+
+        if let Some(ts) = chunk.this_slot {
+            check_reg(0, ts)?;
+        }
         for p in &chunk.params {
             check_reg(0, p.slot)?;
             if let Some(c) = p.default_const {
@@ -656,7 +859,11 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
 
         for (pc, &instr) in chunk.instructions.iter().enumerate() {
             match instr {
-                Instruction::LoadConst { dst, constant } => {
+                Instruction::LoadConst { dst, constant }
+                | Instruction::ReadConst {
+                    dst,
+                    name: constant,
+                } => {
                     check_reg(pc, dst)?;
                     check_const(pc, constant)?;
                 }
@@ -664,6 +871,22 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                     check_reg(pc, dst)?;
                     check_reg(pc, slot)?;
                     check_const(pc, name)?;
+                }
+                Instruction::IssetVar { dst, slot } | Instruction::EmptyVar { dst, slot } => {
+                    check_reg(pc, dst)?;
+                    check_reg(pc, slot)?;
+                }
+                Instruction::IssetArrayPath {
+                    dst,
+                    base_slot,
+                    key_start,
+                    key_count,
+                } => {
+                    check_reg(pc, dst)?;
+                    check_reg(pc, base_slot)?;
+                    for k in 0..key_count {
+                        check_reg(pc, Reg(key_start.0.saturating_add(k)))?;
+                    }
                 }
                 Instruction::AssignVar { dst, slot, src } => {
                     check_reg(pc, dst)?;
@@ -741,9 +964,7 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                         check_reg(pc, Reg(key_start.0.saturating_add(k)))?;
                     }
                 }
-                Instruction::ForeachBegin { src, .. } => {
-                    check_reg(pc, src)?;
-                }
+                Instruction::ForeachBegin { src, .. } => check_reg(pc, src)?,
                 Instruction::ForeachNext {
                     key_slot,
                     val_slot,
@@ -760,7 +981,9 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                 | Instruction::Plus { dst, src }
                 | Instruction::Neg { dst, src }
                 | Instruction::Not { dst, src }
-                | Instruction::ToBool { dst, src } => {
+                | Instruction::ToBool { dst, src }
+                | Instruction::CloneObj { dst, src }
+                | Instruction::IncludeFile { dst, path: src, .. } => {
                     check_reg(pc, dst)?;
                     check_reg(pc, src)?;
                 }
@@ -825,23 +1048,7 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                 } => {
                     check_reg(pc, dst)?;
                     check_const(pc, name)?;
-                    let Some(spec) = chunk.call_specs.get(call_spec as usize) else {
-                        return Err(VerifyError::CallSpecOutOfBounds {
-                            func: f,
-                            pc,
-                            spec: call_spec,
-                            len: chunk.call_specs.len(),
-                        });
-                    };
-                    for arg in &spec.args {
-                        check_reg(pc, arg.reg)?;
-                        if let Some(rs) = arg.ref_slot {
-                            check_reg(pc, rs)?;
-                        }
-                        if let Some(n) = arg.name {
-                            check_const(pc, n)?;
-                        }
-                    }
+                    check_call_spec(pc, call_spec)?;
                 }
                 Instruction::CallValue {
                     dst,
@@ -850,45 +1057,118 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                 } => {
                     check_reg(pc, dst)?;
                     check_reg(pc, callee)?;
-                    let Some(spec) = chunk.call_specs.get(call_spec as usize) else {
-                        return Err(VerifyError::CallSpecOutOfBounds {
+                    check_call_spec(pc, call_spec)?;
+                }
+                Instruction::DeclareClass { class_idx } => {
+                    if (class_idx as usize) >= program.classes.len() {
+                        return Err(VerifyError::ClassIdxOutOfBounds {
                             func: f,
                             pc,
-                            spec: call_spec,
-                            len: chunk.call_specs.len(),
+                            class_idx,
+                            class_count: program.classes.len(),
                         });
-                    };
-                    for arg in &spec.args {
-                        check_reg(pc, arg.reg)?;
-                        if let Some(rs) = arg.ref_slot {
-                            check_reg(pc, rs)?;
-                        }
-                        if let Some(n) = arg.name {
-                            check_const(pc, n)?;
-                        }
                     }
                 }
-                Instruction::NewException {
+                Instruction::NewObject {
                     dst,
                     class_name,
-                    msg,
+                    class_reg,
+                    call_spec,
+                } => {
+                    check_reg(pc, dst)?;
+                    if let Some(c) = class_name {
+                        check_const(pc, c)?;
+                    }
+                    if let Some(r) = class_reg {
+                        check_reg(pc, r)?;
+                    }
+                    check_call_spec(pc, call_spec)?;
+                }
+                Instruction::PropGet { dst, obj, prop }
+                | Instruction::PropUpdate { dst, obj, prop, .. }
+                | Instruction::InstanceOf {
+                    dst,
+                    obj,
+                    class_name: prop,
+                } => {
+                    check_reg(pc, dst)?;
+                    check_reg(pc, obj)?;
+                    check_const(pc, prop)?;
+                }
+                Instruction::PropSet {
+                    dst,
+                    obj,
+                    prop,
+                    val,
+                } => {
+                    check_reg(pc, dst)?;
+                    check_reg(pc, obj)?;
+                    check_const(pc, prop)?;
+                    check_reg(pc, val)?;
+                }
+                Instruction::PropUnset { obj, prop } => {
+                    check_reg(pc, obj)?;
+                    check_const(pc, prop)?;
+                }
+                Instruction::CallMethod {
+                    dst,
+                    obj,
+                    method,
+                    call_spec,
+                } => {
+                    check_reg(pc, dst)?;
+                    check_reg(pc, obj)?;
+                    check_const(pc, method)?;
+                    check_call_spec(pc, call_spec)?;
+                }
+                Instruction::CallStaticMethod {
+                    dst,
+                    class_name,
+                    method,
+                    call_spec,
                 } => {
                     check_reg(pc, dst)?;
                     check_const(pc, class_name)?;
-                    if let Some(m) = msg {
-                        check_reg(pc, m)?;
+                    check_const(pc, method)?;
+                    check_call_spec(pc, call_spec)?;
+                }
+                Instruction::StaticPropGet {
+                    dst,
+                    class_name,
+                    prop,
+                }
+                | Instruction::ClassConstGet {
+                    dst,
+                    class_name,
+                    name: prop,
+                } => {
+                    check_reg(pc, dst)?;
+                    check_const(pc, class_name)?;
+                    check_const(pc, prop)?;
+                }
+                Instruction::StaticPropSet {
+                    dst,
+                    class_name,
+                    prop,
+                    val,
+                } => {
+                    check_reg(pc, dst)?;
+                    check_const(pc, class_name)?;
+                    check_const(pc, prop)?;
+                    check_reg(pc, val)?;
+                }
+                Instruction::Yield { dst, key, val } => {
+                    check_reg(pc, dst)?;
+                    if let Some(k) = key {
+                        check_reg(pc, k)?;
+                    }
+                    if let Some(v) = val {
+                        check_reg(pc, v)?;
                     }
                 }
-                Instruction::Throw { src } | Instruction::Echo { src } => {
-                    check_reg(pc, src)?;
-                }
-                Instruction::Return { src } => {
+                Instruction::Throw { src } | Instruction::Echo { src } => check_reg(pc, src)?,
+                Instruction::Return { src } | Instruction::Exit { status: src } => {
                     if let Some(r) = src {
-                        check_reg(pc, r)?;
-                    }
-                }
-                Instruction::Exit { status } => {
-                    if let Some(r) = status {
                         check_reg(pc, r)?;
                     }
                 }

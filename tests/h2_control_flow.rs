@@ -116,6 +116,8 @@ fn verifier_rejects_out_of_bounds_jump_target() {
             captures: vec![],
             return_type: None,
             strict_types: false,
+            is_generator: false,
+            this_slot: None,
             instructions: vec![Instruction::Jump { target: 99 }, Instruction::Halt],
             line_map: vec![1, 1],
             register_count: 0,
@@ -123,6 +125,7 @@ fn verifier_rejects_out_of_bounds_jump_target() {
             capture_bindings: vec![],
             exception_regions: vec![],
         }],
+        classes: vec![],
     };
     assert_eq!(
         verify_program(&bad),

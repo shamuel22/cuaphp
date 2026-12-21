@@ -25,6 +25,8 @@ fn single_fn_program(
             captures: vec![],
             return_type: None,
             strict_types: false,
+            is_generator: false,
+            this_slot: None,
             instructions,
             line_map,
             register_count,
@@ -32,6 +34,7 @@ fn single_fn_program(
             capture_bindings: vec![],
             exception_regions: vec![],
         }],
+        classes: vec![],
     }
 }
 

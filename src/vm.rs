@@ -1,14 +1,19 @@
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use crate::bytecode::{
-    CallSpec, Constant, FuncId, FunctionChunk, Instruction, Program, Reg, verify_program,
+    CallSpec, ClassKind, Constant, FuncId, FuncRef, FunctionChunk, IncludeKind, Instruction,
+    Program, Reg, UnitId, Visibility, verify_program,
 };
 use crate::heap::{
-    ArrayId, ArrayKey, ClosureObject, ExceptionId, ExceptionObject, Heap, PhpArray, RefId,
-    exception_matches_catch,
+    ArrayId, ArrayKey, ClassDef, ClosureObject, ExceptionId, ExceptionObject, FinalizeEvent,
+    GeneratorId, GeneratorObject, GeneratorStatus, Heap, ObjectId, ObjectInstance, PhpArray, RefId,
+    RuntimeMethodDef, RuntimePropDef, exception_matches_catch, normalize_class_name,
 };
 use crate::host::{Diagnostic, Host};
+use crate::source::SourceFile;
 use crate::value::{Value, ValueError, check_or_coerce_type};
 
 /// Independent execution resource budget for a single VM run.
@@ -35,39 +40,75 @@ pub struct ExecOutcome {
 }
 
 #[derive(Debug)]
-struct ForeachState {
-    array_id: ArrayId,
-    pos: usize,
+enum ForeachTarget {
+    Array { array_id: ArrayId, pos: usize },
+    Generator { gen_id: GeneratorId, started: bool },
 }
 
 #[derive(Debug)]
 enum PendingAction {
     Return(Value),
     Throw(ExceptionId),
+    GeneratorClose,
 }
 
 #[derive(Debug)]
 struct CallFrame {
-    func_id: FuncId,
+    func_ref: FuncRef,
     regs: Vec<Value>,
     pc: usize,
     return_dst: Option<Reg>,
-    foreach_stack: Vec<ForeachState>,
+    /// Class scope of the currently executing method (for visibility, `self`, `parent`, `static`).
+    called_class: Option<Vec<u8>>,
+    declaring_class: Option<Vec<u8>>,
+    /// When running a generator step, points to the active `GeneratorId`.
+    active_generator: Option<GeneratorId>,
+    /// When returning from a constructor, return the newly created object handle.
+    ctor_return_obj: Option<ObjectId>,
+    /// When returning from an `include`/`require`, default return value is `int(1)`.
+    is_include: bool,
+    foreach_stack: Vec<ForeachTarget>,
     finally_stack: Vec<PendingAction>,
 }
 
 /// Register-based virtual machine with generational heap, CoW arrays, reference cells,
-/// multi-frame function/closure calls, and `try`/`catch`/`finally` exception unwinding.
+/// OOP classes/inheritance/interfaces/traits, deterministic `__destruct()`, cycle GC,
+/// namespaces, `include`/`require`, `spl_autoload_register`, and suspendable generators.
 pub struct Vm {
     budget: ExecutionBudget,
     heap: Heap,
+    units: Vec<Program>,
+    fn_table: HashMap<Vec<u8>, FuncRef>,
+    classes: HashMap<String, ClassDef>,
+    autoloaders: Vec<Value>,
+    constants: HashMap<Vec<u8>, Value>,
+    included_files: HashSet<PathBuf>,
+    steps: u64,
+    suppress_depth: u32,
 }
 
 impl Vm {
     pub fn new(budget: ExecutionBudget) -> Self {
+        let mut constants = HashMap::new();
+        constants.insert(
+            b"DIRECTORY_SEPARATOR".to_vec(),
+            Value::Bytes(vec![std::path::MAIN_SEPARATOR as u8]),
+        );
+        constants.insert(b"PHP_EOL".to_vec(), Value::Bytes(b"\n".to_vec()));
+        constants.insert(b"PHP_VERSION".to_vec(), Value::Bytes(b"8.5.14".to_vec()));
+        constants.insert(b"PHP_INT_SIZE".to_vec(), Value::Int(8));
+        constants.insert(b"PHP_SAPI".to_vec(), Value::Bytes(b"cli".to_vec()));
         Self {
             budget,
             heap: Heap::new(),
+            units: Vec::new(),
+            fn_table: HashMap::new(),
+            classes: HashMap::new(),
+            autoloaders: Vec::new(),
+            constants,
+            included_files: HashSet::new(),
+            steps: 0,
+            suppress_depth: 0,
         }
     }
 
@@ -75,116 +116,256 @@ impl Vm {
         &self.heap
     }
 
+    fn load_unit(&mut self, program: Program) -> Result<UnitId, Diagnostic> {
+        verify_program(&program).map_err(|err| {
+            Diagnostic::internal_error(format!("bytecode verification failed: {err}"))
+        })?;
+        let unit = UnitId(self.units.len());
+        if let Some(p) = &program.source_path {
+            self.included_files.insert(p.clone());
+        }
+        // Register named non-method functions from this compilation unit.
+        for (idx, chunk) in program.functions.iter().enumerate().skip(1) {
+            if chunk.name != b"{closure}" && !chunk.name.windows(2).any(|w| w == b"::") {
+                let lower: Vec<u8> = chunk.name.iter().map(u8::to_ascii_lowercase).collect();
+                self.fn_table.insert(
+                    lower,
+                    FuncRef {
+                        unit,
+                        func: FuncId(idx as u32),
+                    },
+                );
+            }
+        }
+        self.units.push(program);
+        Ok(unit)
+    }
+
+    fn chunk(&self, fref: FuncRef) -> &FunctionChunk {
+        &self.units[fref.unit.0].functions[fref.func.0 as usize]
+    }
+
     pub fn execute(
         &mut self,
         program: &Program,
         host: &mut dyn Host,
     ) -> Result<ExecOutcome, Diagnostic> {
-        verify_program(program).map_err(|err| {
-            Diagnostic::internal_error(format!("bytecode verification failed: {err}"))
-        })?;
-
-        let mut fn_table: HashMap<Vec<u8>, FuncId> = HashMap::new();
-        for (idx, chunk) in program.functions.iter().enumerate().skip(1) {
-            if chunk.name != b"{closure}" {
-                let lower: Vec<u8> = chunk.name.iter().map(u8::to_ascii_lowercase).collect();
-                fn_table.insert(lower, FuncId(idx as u32));
-            }
-        }
-
-        let main_regs = vec![Value::Undefined; program.functions[0].register_count as usize];
+        let entry_unit = self.load_unit(program.clone())?;
+        let entry_ref = FuncRef {
+            unit: entry_unit,
+            func: FuncId(0),
+        };
+        let main_regs = vec![Value::Undefined; self.chunk(entry_ref).register_count as usize];
         let mut frames = vec![CallFrame {
-            func_id: FuncId(0),
+            func_ref: entry_ref,
             regs: main_regs,
             pc: 0,
             return_dst: None,
+            called_class: None,
+            declaring_class: None,
+            active_generator: None,
+            ctor_return_obj: None,
+            is_include: false,
             foreach_stack: Vec::new(),
             finally_stack: Vec::new(),
         }];
 
-        let mut steps: u64 = 0;
-        let mut suppress_depth: u32 = 0;
+        let result = self.run_until_depth(&mut frames, 0, host);
 
-        let result = loop {
-            let Some(top) = frames.last() else {
-                break Ok(ExecOutcome {
+        while let Some(frame) = frames.pop() {
+            self.release_frame(frame);
+            let _ = self.process_finalizers(&mut frames, host);
+        }
+        // Release autoloaders and static properties at script teardown.
+        let loaders = std::mem::take(&mut self.autoloaders);
+        for cb in loaders {
+            self.heap.release_value(&cb);
+        }
+        let class_statics: Vec<Value> = self
+            .classes
+            .values_mut()
+            .flat_map(|c| c.static_props.drain().map(|(_, v)| v))
+            .collect();
+        for v in class_statics {
+            self.heap.release_value(&v);
+        }
+        let _ = self.process_finalizers(&mut frames, host);
+        // Final cycle sweep on shutdown.
+        let _ = self.run_cycle_gc(&mut frames, host);
+        result
+    }
+
+    /// Execute VM loop until call stack shrinks to `stop_depth` (or exit/halt/error).
+    fn run_until_depth(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        stop_depth: usize,
+        host: &mut dyn Host,
+    ) -> Result<ExecOutcome, Diagnostic> {
+        loop {
+            if self.heap.has_pending_finalizers() {
+                self.process_finalizers(frames, host)?;
+            }
+            if frames.len() <= stop_depth {
+                return Ok(ExecOutcome {
                     exit_code: 0,
-                    steps_executed: steps,
+                    steps_executed: self.steps,
                 });
-            };
-            let func_id = top.func_id;
-            let chunk = &program.functions[func_id.0 as usize];
-            if top.pc >= chunk.instructions.len() {
+            }
+
+            let func_ref = frames.last().unwrap().func_ref;
+            let instr_len = self.chunk(func_ref).instructions.len();
+            if frames.last().unwrap().pc >= instr_len {
                 let finished = frames.pop().expect("non-empty frames");
+                let ret_dst = finished.return_dst;
+                let default_ret = if finished.is_include {
+                    Value::Int(1)
+                } else {
+                    Value::Null
+                };
+                if let Some(gid) = finished.active_generator {
+                    self.heap.generator_mut(gid).status = GeneratorStatus::Closed;
+                }
                 self.release_frame(finished);
+                if let Some(dst) = ret_dst
+                    && !frames.is_empty()
+                {
+                    self.write_temp(frames, dst, default_ret);
+                }
                 continue;
             }
 
-            if steps >= self.budget.max_steps {
-                break Err(Diagnostic::limit_exceeded(format!(
+            if self.steps >= self.budget.max_steps {
+                return Err(Diagnostic::limit_exceeded(format!(
                     "execution step limit ({}) exceeded",
                     self.budget.max_steps
                 )));
             }
-            steps += 1;
+            self.steps += 1;
 
             let instr_pc = frames.last().unwrap().pc;
             frames.last_mut().unwrap().pc += 1;
-            let instr = chunk.instructions[instr_pc];
-            let line = chunk.line_map.get(instr_pc).copied();
+            let instr = self.chunk(func_ref).instructions[instr_pc];
+            let line = self.chunk(func_ref).line_map.get(instr_pc).copied();
+            let unit_id = func_ref.unit;
 
             match instr {
                 Instruction::LoadConst { dst, constant } => {
-                    let val = program.constants[constant.0 as usize].to_value();
-                    self.write_temp(&mut frames, dst, val);
+                    let val = self.units[unit_id.0].constants[constant.0 as usize].to_value();
+                    self.write_temp(frames, dst, val);
+                }
+                Instruction::ReadConst { dst, name } => {
+                    let cname = self.const_bytes(unit_id, name).to_vec();
+                    let val = if let Some(v) = self.constants.get(&cname).cloned() {
+                        self.heap.retain_value(&v);
+                        v
+                    } else {
+                        let exc = self.alloc_exc(
+                            b"Error",
+                            format!("Undefined constant \"{}\"", String::from_utf8_lossy(&cname)),
+                            unit_id,
+                            line,
+                        );
+                        self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                        continue;
+                    };
+                    self.write_temp(frames, dst, val);
                 }
                 Instruction::Move { dst, src } => {
-                    let val = self.read_deref(&frames, src);
-                    self.write_temp(&mut frames, dst, val);
+                    let val = self.read_deref(frames, src);
+                    self.write_temp(frames, dst, val);
                 }
                 Instruction::AssignVar { dst, slot, src } => {
-                    let val = self.read_deref(&frames, src);
-                    self.assign_var_slot(&mut frames, slot, val.clone());
+                    let val = self.read_deref(frames, src);
+                    self.assign_var_slot(frames, slot, val.clone());
                     self.heap.retain_value(&val);
-                    self.write_temp(&mut frames, dst, val);
+                    self.write_temp(frames, dst, val);
                 }
                 Instruction::BindVarRef { dst_slot, src_slot } => {
-                    let ref_id = self.ensure_var_ref(&mut frames, src_slot);
+                    let ref_id = self.ensure_var_ref(frames, src_slot);
                     self.heap.retain_ref(ref_id);
-                    self.rebind_slot(&mut frames, dst_slot, Value::Ref(ref_id));
+                    self.rebind_slot(frames, dst_slot, Value::Ref(ref_id));
                 }
                 Instruction::ReadVar { dst, slot, name } => {
-                    let frame = frames.last().unwrap();
-                    let raw = &frame.regs[slot.0 as usize];
-                    let is_undef = matches!(self.heap.deref_value(raw), Value::Undefined);
+                    let is_undef = matches!(
+                        self.heap
+                            .deref_value(&frames.last().unwrap().regs[slot.0 as usize]),
+                        Value::Undefined
+                    );
                     if is_undef {
-                        if suppress_depth == 0 {
-                            let var_name = match &program.constants[name.0 as usize] {
-                                Constant::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-                                _ => String::new(),
-                            };
+                        if self.suppress_depth == 0 {
+                            let var_name = String::from_utf8_lossy(self.const_bytes(unit_id, name))
+                                .into_owned();
                             let warn = Diagnostic::warning(
                                 format!("Undefined variable ${var_name}"),
-                                program.source_path.clone(),
+                                self.units[unit_id.0].source_path.clone(),
                                 line,
                             );
                             let _ = host.write_stderr(&warn.format_cli());
                         }
-                        self.write_temp(&mut frames, dst, Value::Null);
+                        self.write_temp(frames, dst, Value::Null);
                     } else {
-                        let val = self.heap.clone_deref(raw);
-                        self.write_temp(&mut frames, dst, val);
+                        let val = self.read_deref(frames, slot);
+                        self.write_temp(frames, dst, val);
                     }
                 }
+                Instruction::IssetVar { dst, slot } => {
+                    let set = !matches!(
+                        self.heap
+                            .deref_value(&frames.last().unwrap().regs[slot.0 as usize]),
+                        Value::Undefined | Value::Null
+                    );
+                    self.write_temp(frames, dst, Value::Bool(set));
+                }
+                Instruction::IssetArrayPath {
+                    dst,
+                    base_slot,
+                    key_start,
+                    key_count,
+                } => {
+                    let keys = self.collect_keys(frames, key_start, key_count);
+                    let mut cur = self.read_deref(frames, base_slot);
+                    let mut found = true;
+                    for k in keys {
+                        match cur {
+                            Value::Array(id) => {
+                                let next = self.heap.array(id).get(&k).cloned();
+                                self.heap.release_array(id);
+                                match next {
+                                    Some(v) => cur = self.heap.clone_deref(&v),
+                                    None => {
+                                        cur = Value::Null;
+                                        found = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            other => {
+                                self.heap.release_value(&other);
+                                cur = Value::Null;
+                                found = false;
+                                break;
+                            }
+                        }
+                    }
+                    let is_set = found && !matches!(cur, Value::Undefined | Value::Null);
+                    self.heap.release_value(&cur);
+                    self.write_temp(frames, dst, Value::Bool(is_set));
+                }
+                Instruction::EmptyVar { dst, slot } => {
+                    let is_empty =
+                        !frames.last().unwrap().regs[slot.0 as usize].to_bool(&self.heap);
+                    self.write_temp(frames, dst, Value::Bool(is_empty));
+                }
                 Instruction::UnsetVar { slot } => {
-                    self.rebind_slot(&mut frames, slot, Value::Undefined);
+                    self.rebind_slot(frames, slot, Value::Undefined);
                 }
                 Instruction::NewArray { dst } => {
                     let id = self.heap.alloc_array(PhpArray::new());
-                    self.write_temp(&mut frames, dst, Value::Array(id));
+                    self.write_temp(frames, dst, Value::Array(id));
                 }
                 Instruction::ArrayPush { arr, val } => {
-                    let v = self.read_deref(&frames, val);
+                    let v = self.read_deref(frames, val);
                     let arr_id = match self
                         .heap
                         .deref_value(&frames.last().unwrap().regs[arr.0 as usize])
@@ -195,10 +376,10 @@ impl Vm {
                     self.heap.array_mut(arr_id).push(v);
                 }
                 Instruction::ArrayInitSet { arr, key, val } => {
-                    let key_val = self.read_deref(&frames, key);
+                    let key_val = self.read_deref(frames, key);
                     let k = ArrayKey::from_value(&key_val);
                     self.heap.release_value(&key_val);
-                    let v = self.read_deref(&frames, val);
+                    let v = self.read_deref(frames, val);
                     let arr_id = match self
                         .heap
                         .deref_value(&frames.last().unwrap().regs[arr.0 as usize])
@@ -211,8 +392,8 @@ impl Vm {
                     }
                 }
                 Instruction::ArrayGet { dst, arr, key } => {
-                    let arr_val = self.read_deref(&frames, arr);
-                    let key_val = self.read_deref(&frames, key);
+                    let arr_val = self.read_deref(frames, arr);
+                    let key_val = self.read_deref(frames, key);
                     let res = match &arr_val {
                         Value::Array(id) => {
                             let k = ArrayKey::from_value(&key_val);
@@ -221,11 +402,23 @@ impl Vm {
                                 None => Value::Null,
                             }
                         }
+                        Value::Bytes(b) => {
+                            let idx = key_val.to_int(&self.heap);
+                            let resolved = if idx < 0 {
+                                (b.len() as i64 + idx) as usize
+                            } else {
+                                idx as usize
+                            };
+                            b.get(resolved).map_or_else(
+                                || Value::Bytes(Vec::new()),
+                                |&ch| Value::Bytes(vec![ch]),
+                            )
+                        }
                         _ => Value::Null,
                     };
                     self.heap.release_value(&arr_val);
                     self.heap.release_value(&key_val);
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::ArrayPathAssign {
                     dst,
@@ -235,11 +428,11 @@ impl Vm {
                     append,
                     val,
                 } => {
-                    let keys = self.collect_keys(&frames, key_start, key_count);
-                    let new_val = self.read_deref(&frames, val);
+                    let keys = self.collect_keys(frames, key_start, key_count);
+                    let new_val = self.read_deref(frames, val);
                     self.heap.retain_value(&new_val);
-                    self.array_path_assign(&mut frames, base_slot, &keys, append, new_val.clone());
-                    self.write_temp(&mut frames, dst, new_val);
+                    self.array_path_assign(frames, base_slot, &keys, append, new_val.clone());
+                    self.write_temp(frames, dst, new_val);
                 }
                 Instruction::ArrayPathUpdate {
                     dst,
@@ -249,9 +442,9 @@ impl Vm {
                     inc,
                     pre,
                 } => {
-                    let keys = self.collect_keys(&frames, key_start, key_count);
-                    let out = self.array_path_update(&mut frames, base_slot, &keys, inc, pre);
-                    self.write_temp(&mut frames, dst, out);
+                    let keys = self.collect_keys(frames, key_start, key_count);
+                    let out = self.array_path_update(frames, base_slot, &keys, inc, pre);
+                    self.write_temp(frames, dst, out);
                 }
                 Instruction::BindArrayElemRef {
                     dst_slot,
@@ -259,39 +452,49 @@ impl Vm {
                     key_start,
                     key_count,
                 } => {
-                    let keys = self.collect_keys(&frames, key_start, key_count);
-                    let ref_id = self.ensure_array_elem_ref(&mut frames, base_slot, &keys);
+                    let keys = self.collect_keys(frames, key_start, key_count);
+                    let ref_id = self.ensure_array_elem_ref(frames, base_slot, &keys);
                     self.heap.retain_ref(ref_id);
-                    self.rebind_slot(&mut frames, dst_slot, Value::Ref(ref_id));
+                    self.rebind_slot(frames, dst_slot, Value::Ref(ref_id));
                 }
                 Instruction::ArrayPathUnset {
                     base_slot,
                     key_start,
                     key_count,
                 } => {
-                    let keys = self.collect_keys(&frames, key_start, key_count);
-                    self.array_path_unset(&mut frames, base_slot, &keys);
+                    let keys = self.collect_keys(frames, key_start, key_count);
+                    self.array_path_unset(frames, base_slot, &keys);
                 }
                 Instruction::ForeachBegin { src, by_ref } => {
-                    let array_id = if by_ref {
-                        let id = self.separate_var_array_clean(&mut frames, src);
+                    let target = if by_ref {
+                        let id = self.separate_var_array_clean(frames, src);
                         self.heap.retain_array(id);
-                        id
+                        ForeachTarget::Array {
+                            array_id: id,
+                            pos: 0,
+                        }
                     } else {
-                        let val = self.read_deref(&frames, src);
+                        let val = self.read_deref(frames, src);
                         match val {
-                            Value::Array(id) => id, // already retained by read_deref
+                            Value::Array(id) => ForeachTarget::Array {
+                                array_id: id,
+                                pos: 0,
+                            },
+                            Value::Generator(gid) => ForeachTarget::Generator {
+                                gen_id: gid,
+                                started: false,
+                            },
                             other => {
                                 self.heap.release_value(&other);
-                                self.heap.alloc_array(PhpArray::new())
+                                let empty = self.heap.alloc_array(PhpArray::new());
+                                ForeachTarget::Array {
+                                    array_id: empty,
+                                    pos: 0,
+                                }
                             }
                         }
                     };
-                    frames
-                        .last_mut()
-                        .unwrap()
-                        .foreach_stack
-                        .push(ForeachState { array_id, pos: 0 });
+                    frames.last_mut().unwrap().foreach_stack.push(target);
                 }
                 Instruction::ForeachNext {
                     key_slot,
@@ -299,6 +502,48 @@ impl Vm {
                     by_ref,
                     end_target,
                 } => {
+                    let is_gen = matches!(
+                        frames.last().unwrap().foreach_stack.last(),
+                        Some(ForeachTarget::Generator { .. })
+                    );
+                    if is_gen {
+                        let (gid, already_started) =
+                            match frames.last_mut().unwrap().foreach_stack.last_mut().unwrap() {
+                                ForeachTarget::Generator { gen_id, started } => {
+                                    let was = *started;
+                                    *started = true;
+                                    (*gen_id, was)
+                                }
+                                _ => unreachable!(),
+                            };
+                        if !already_started {
+                            if self.heap.generator(gid).status == GeneratorStatus::Created {
+                                self.resume_generator(frames, gid, Value::Null, host)?;
+                            }
+                        } else if self.heap.generator(gid).status == GeneratorStatus::Suspended {
+                            self.resume_generator(frames, gid, Value::Null, host)?;
+                        }
+                        if self.heap.generator(gid).status != GeneratorStatus::Suspended {
+                            let popped = frames.last_mut().unwrap().foreach_stack.pop().unwrap();
+                            if let ForeachTarget::Generator { gen_id, .. } = popped {
+                                self.heap.release_generator(gen_id);
+                            }
+                            frames.last_mut().unwrap().pc = end_target as usize;
+                        } else {
+                            let k = self.heap.generator(gid).current_key.clone();
+                            let v = self.heap.generator(gid).current_val.clone();
+                            self.heap.retain_value(&k);
+                            self.heap.retain_value(&v);
+                            if let Some(ks) = key_slot {
+                                self.assign_var_slot(frames, ks, k);
+                            } else {
+                                self.heap.release_value(&k);
+                            }
+                            self.assign_var_slot(frames, val_slot, v);
+                        }
+                        continue;
+                    }
+
                     let next_item = {
                         let state = frames
                             .last_mut()
@@ -306,17 +551,20 @@ impl Vm {
                             .foreach_stack
                             .last_mut()
                             .expect("active foreach");
-                        let arr = self.heap.array(state.array_id);
+                        let ForeachTarget::Array { array_id, pos } = state else {
+                            unreachable!()
+                        };
+                        let arr = self.heap.array(*array_id);
                         let entries = arr.raw_entries();
-                        while state.pos < entries.len() && entries[state.pos].is_none() {
-                            state.pos += 1;
+                        while *pos < entries.len() && entries[*pos].is_none() {
+                            *pos += 1;
                         }
-                        if state.pos >= entries.len() {
+                        if *pos >= entries.len() {
                             None
                         } else {
-                            let idx = state.pos;
-                            state.pos += 1;
-                            Some((state.array_id, idx))
+                            let idx = *pos;
+                            *pos += 1;
+                            Some((*array_id, idx))
                         }
                     };
 
@@ -328,7 +576,9 @@ impl Vm {
                                 .foreach_stack
                                 .pop()
                                 .expect("active foreach");
-                            self.heap.release_array(popped.array_id);
+                            if let ForeachTarget::Array { array_id, .. } = popped {
+                                self.heap.release_array(array_id);
+                            }
                             frames.last_mut().unwrap().pc = end_target as usize;
                         }
                         Some((array_id, idx)) => {
@@ -340,12 +590,12 @@ impl Vm {
                                 .0
                                 .to_value();
                             if let Some(ks) = key_slot {
-                                self.assign_var_slot(&mut frames, ks, key_val);
+                                self.assign_var_slot(frames, ks, key_val);
                             }
                             if by_ref {
                                 let ref_id = self.ensure_array_pos_ref(array_id, idx);
                                 self.heap.retain_ref(ref_id);
-                                self.rebind_slot(&mut frames, val_slot, Value::Ref(ref_id));
+                                self.rebind_slot(frames, val_slot, Value::Ref(ref_id));
                             } else {
                                 let slot_val = self
                                     .heap
@@ -355,56 +605,55 @@ impl Vm {
                                     .1
                                     .clone();
                                 let val = self.heap.clone_deref(&slot_val);
-                                self.assign_var_slot(&mut frames, val_slot, val);
+                                self.assign_var_slot(frames, val_slot, val);
                             }
                         }
                     }
                 }
                 Instruction::ForeachEnd => {
                     if let Some(popped) = frames.last_mut().unwrap().foreach_stack.pop() {
-                        self.heap.release_array(popped.array_id);
+                        match popped {
+                            ForeachTarget::Array { array_id, .. } => {
+                                self.heap.release_array(array_id);
+                            }
+                            ForeachTarget::Generator { gen_id, .. } => {
+                                self.heap.release_generator(gen_id);
+                            }
+                        }
                     }
                 }
                 Instruction::Add { dst, lhs, rhs } => {
                     let f = frames.last().unwrap();
                     let res = f.regs[lhs.0 as usize].php_add(&f.regs[rhs.0 as usize], &self.heap);
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::Sub { dst, lhs, rhs } => {
                     let f = frames.last().unwrap();
                     let res = f.regs[lhs.0 as usize].php_sub(&f.regs[rhs.0 as usize], &self.heap);
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::Mul { dst, lhs, rhs } => {
                     let f = frames.last().unwrap();
                     let res = f.regs[lhs.0 as usize].php_mul(&f.regs[rhs.0 as usize], &self.heap);
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::Div { dst, lhs, rhs } => {
                     let f = frames.last().unwrap();
                     match f.regs[lhs.0 as usize].php_div(&f.regs[rhs.0 as usize], &self.heap) {
-                        Ok(res) => self.write_temp(&mut frames, dst, res),
+                        Ok(res) => self.write_temp(frames, dst, res),
                         Err(err) => {
-                            let exc = self.alloc_value_error(err, program, line);
-                            if let Err(diag) =
-                                self.throw_exception(&mut frames, program, exc, instr_pc)
-                            {
-                                break Err(diag);
-                            }
+                            let exc = self.alloc_value_error(err, unit_id, line);
+                            self.throw_exception(frames, exc, instr_pc, stop_depth)?;
                         }
                     }
                 }
                 Instruction::Mod { dst, lhs, rhs } => {
                     let f = frames.last().unwrap();
                     match f.regs[lhs.0 as usize].php_mod(&f.regs[rhs.0 as usize], &self.heap) {
-                        Ok(res) => self.write_temp(&mut frames, dst, res),
+                        Ok(res) => self.write_temp(frames, dst, res),
                         Err(err) => {
-                            let exc = self.alloc_value_error(err, program, line);
-                            if let Err(diag) =
-                                self.throw_exception(&mut frames, program, exc, instr_pc)
-                            {
-                                break Err(diag);
-                            }
+                            let exc = self.alloc_value_error(err, unit_id, line);
+                            self.throw_exception(frames, exc, instr_pc, stop_depth)?;
                         }
                     }
                 }
@@ -412,55 +661,55 @@ impl Vm {
                     let f = frames.last().unwrap();
                     let res =
                         f.regs[lhs.0 as usize].php_concat(&f.regs[rhs.0 as usize], &self.heap);
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::Plus { dst, src } => {
                     let res = frames.last().unwrap().regs[src.0 as usize].php_plus(&self.heap);
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::Neg { dst, src } => {
                     let res = frames.last().unwrap().regs[src.0 as usize].php_neg(&self.heap);
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::Not { dst, src } => {
                     let res = Value::Bool(
                         !frames.last().unwrap().regs[src.0 as usize].to_bool(&self.heap),
                     );
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::ToBool { dst, src } => {
                     let res = Value::Bool(
                         frames.last().unwrap().regs[src.0 as usize].to_bool(&self.heap),
                     );
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::Eq { dst, lhs, rhs } => {
                     let f = frames.last().unwrap();
                     let res = Value::Bool(
                         f.regs[lhs.0 as usize].php_eq(&f.regs[rhs.0 as usize], &self.heap),
                     );
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::Neq { dst, lhs, rhs } => {
                     let f = frames.last().unwrap();
                     let res = Value::Bool(
                         !f.regs[lhs.0 as usize].php_eq(&f.regs[rhs.0 as usize], &self.heap),
                     );
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::Identical { dst, lhs, rhs } => {
                     let f = frames.last().unwrap();
                     let res = Value::Bool(
                         f.regs[lhs.0 as usize].php_identical(&f.regs[rhs.0 as usize], &self.heap),
                     );
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::NotIdentical { dst, lhs, rhs } => {
                     let f = frames.last().unwrap();
                     let res = Value::Bool(
                         !f.regs[lhs.0 as usize].php_identical(&f.regs[rhs.0 as usize], &self.heap),
                     );
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::Lt { dst, lhs, rhs } => {
                     let f = frames.last().unwrap();
@@ -468,7 +717,7 @@ impl Vm {
                         f.regs[lhs.0 as usize].php_cmp(&f.regs[rhs.0 as usize], &self.heap)
                             == Some(Ordering::Less),
                     );
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::Lte { dst, lhs, rhs } => {
                     let f = frames.last().unwrap();
@@ -476,7 +725,7 @@ impl Vm {
                         f.regs[lhs.0 as usize].php_cmp(&f.regs[rhs.0 as usize], &self.heap),
                         Some(Ordering::Less | Ordering::Equal)
                     ));
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::Gt { dst, lhs, rhs } => {
                     let f = frames.last().unwrap();
@@ -484,7 +733,7 @@ impl Vm {
                         f.regs[lhs.0 as usize].php_cmp(&f.regs[rhs.0 as usize], &self.heap)
                             == Some(Ordering::Greater),
                     );
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::Gte { dst, lhs, rhs } => {
                     let f = frames.last().unwrap();
@@ -492,17 +741,17 @@ impl Vm {
                         f.regs[lhs.0 as usize].php_cmp(&f.regs[rhs.0 as usize], &self.heap),
                         Some(Ordering::Greater | Ordering::Equal)
                     ));
-                    self.write_temp(&mut frames, dst, res);
+                    self.write_temp(frames, dst, res);
                 }
                 Instruction::IncVar { dst, slot, pre } => {
-                    let old = self.read_deref(&frames, slot);
+                    let old = self.read_deref(frames, slot);
                     let old_norm = if matches!(old, Value::Undefined) {
                         Value::Null
                     } else {
                         old
                     };
                     let next = old_norm.php_inc(&self.heap);
-                    self.assign_var_slot(&mut frames, slot, next.clone());
+                    self.assign_var_slot(frames, slot, next.clone());
                     let out = if pre {
                         self.heap.retain_value(&next);
                         self.heap.release_value(&old_norm);
@@ -510,17 +759,17 @@ impl Vm {
                     } else {
                         old_norm
                     };
-                    self.write_temp(&mut frames, dst, out);
+                    self.write_temp(frames, dst, out);
                 }
                 Instruction::DecVar { dst, slot, pre } => {
-                    let old = self.read_deref(&frames, slot);
+                    let old = self.read_deref(frames, slot);
                     let old_norm = if matches!(old, Value::Undefined) {
                         Value::Null
                     } else {
                         old
                     };
                     let next = old_norm.php_dec(&self.heap);
-                    self.assign_var_slot(&mut frames, slot, next.clone());
+                    self.assign_var_slot(frames, slot, next.clone());
                     let out = if pre {
                         self.heap.retain_value(&next);
                         self.heap.release_value(&old_norm);
@@ -528,7 +777,7 @@ impl Vm {
                     } else {
                         old_norm
                     };
-                    self.write_temp(&mut frames, dst, out);
+                    self.write_temp(frames, dst, out);
                 }
                 Instruction::Jump { target } => {
                     frames.last_mut().unwrap().pc = target as usize;
@@ -543,60 +792,795 @@ impl Vm {
                         frames.last_mut().unwrap().pc = target as usize;
                     }
                 }
+                Instruction::DeclareClass { class_idx } => {
+                    self.register_class(frames, unit_id, class_idx, host, line)?;
+                }
+                Instruction::NewObject {
+                    dst,
+                    class_name,
+                    class_reg,
+                    call_spec,
+                } => {
+                    let raw_name = if let Some(cn) = class_name {
+                        self.const_bytes(unit_id, cn).to_vec()
+                    } else if let Some(cr) = class_reg {
+                        let v = self.read_deref(frames, cr);
+                        let b = v.to_echo_bytes(&self.heap);
+                        self.heap.release_value(&v);
+                        b.strip_prefix(b"\\").unwrap_or(&b).to_vec()
+                    } else {
+                        Vec::new()
+                    };
+                    let resolved = self.resolve_runtime_class_keyword(frames, &raw_name);
+                    let spec = self.chunk(func_ref).call_specs[call_spec as usize].clone();
+                    let strict = self.chunk(func_ref).strict_types;
+
+                    // Built-in exception classes (`Exception`, `RuntimeException`, `TypeError`, etc.)
+                    if is_builtin_exception_class(&resolved) {
+                        let msg = if let Some(first) = spec.args.first() {
+                            let mv = self.read_deref(frames, first.reg);
+                            let bytes = mv.to_echo_bytes(&self.heap);
+                            self.heap.release_value(&mv);
+                            bytes
+                        } else {
+                            Vec::new()
+                        };
+                        let eid = self.heap.alloc_exception(ExceptionObject {
+                            class_name: resolved,
+                            message: msg,
+                            file: self.units[unit_id.0].source_path.clone(),
+                            line: line.unwrap_or(0),
+                        });
+                        self.write_temp(frames, dst, Value::Exception(eid));
+                        continue;
+                    }
+
+                    if !self.ensure_class_loaded(frames, &resolved, host)? {
+                        let exc = self.alloc_exc(
+                            b"Error",
+                            format!("Class \"{}\" not found", String::from_utf8_lossy(&resolved)),
+                            unit_id,
+                            line,
+                        );
+                        self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                        continue;
+                    }
+
+                    let key = normalize_class_name(&resolved);
+                    let cdef = self.classes.get(&key).expect("class loaded").clone();
+                    if matches!(
+                        cdef.kind,
+                        ClassKind::AbstractClass | ClassKind::Interface | ClassKind::Trait
+                    ) {
+                        let exc = self.alloc_exc(
+                            b"Error",
+                            format!(
+                                "Cannot instantiate abstract/interface/trait \"{}\"",
+                                String::from_utf8_lossy(&cdef.name)
+                            ),
+                            unit_id,
+                            line,
+                        );
+                        self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                        continue;
+                    }
+
+                    let mut prop_order = Vec::new();
+                    let mut props = HashMap::new();
+                    for p in &cdef.properties {
+                        if !p.is_static {
+                            prop_order.push(p.name.clone());
+                            let val = p.default_value.clone();
+                            self.heap.retain_value(&val);
+                            props.insert(p.name.clone(), val);
+                        }
+                    }
+                    let oid = self.heap.alloc_object(ObjectInstance {
+                        class_name: cdef.name.clone(),
+                        prop_order,
+                        props,
+                        destroyed: false,
+                    });
+
+                    if let Some(ctor) = cdef.methods.get(b"__construct".as_slice()).cloned() {
+                        if !self.can_access(frames, &ctor.owner_class, ctor.visibility) {
+                            self.heap.release_object(oid);
+                            let exc = self.alloc_exc(
+                                b"Error",
+                                format!(
+                                    "Call to private/protected {}::__construct()",
+                                    String::from_utf8_lossy(&ctor.owner_class)
+                                ),
+                                unit_id,
+                                line,
+                            );
+                            self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                            continue;
+                        }
+                        match self.push_user_call(
+                            frames,
+                            ctor.func_ref,
+                            None,
+                            Some(oid),
+                            Some(cdef.name.clone()),
+                            Some(ctor.owner_class.clone()),
+                            Some(oid),
+                            &spec,
+                            unit_id,
+                            dst,
+                            strict,
+                            line,
+                        ) {
+                            Ok(()) => {}
+                            Err(exc) => {
+                                self.heap.release_object(oid);
+                                self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                            }
+                        }
+                    } else {
+                        self.write_temp(frames, dst, Value::Object(oid));
+                    }
+                }
+                Instruction::CloneObj { dst, src } => {
+                    let val = self.read_deref(frames, src);
+                    match val {
+                        Value::Object(oid) => {
+                            let orig = self.heap.object(oid).clone();
+                            let mut new_props = HashMap::with_capacity(orig.props.len());
+                            for (k, v) in &orig.props {
+                                let cloned_v = self.heap.clone_deref(v);
+                                new_props.insert(k.clone(), cloned_v);
+                            }
+                            let new_oid = self.heap.alloc_object(ObjectInstance {
+                                class_name: orig.class_name.clone(),
+                                prop_order: orig.prop_order,
+                                props: new_props,
+                                destroyed: false,
+                            });
+                            self.heap.release_object(oid);
+
+                            let key = normalize_class_name(&orig.class_name);
+                            let clone_m = self
+                                .classes
+                                .get(&key)
+                                .and_then(|c| c.methods.get(b"__clone".as_slice()).cloned());
+                            if let Some(m) = clone_m {
+                                let empty_spec = CallSpec { args: Vec::new() };
+                                if let Err(exc) = self.push_user_call(
+                                    frames,
+                                    m.func_ref,
+                                    None,
+                                    Some(new_oid),
+                                    Some(orig.class_name),
+                                    Some(m.owner_class),
+                                    Some(new_oid),
+                                    &empty_spec,
+                                    unit_id,
+                                    dst,
+                                    false,
+                                    line,
+                                ) {
+                                    self.heap.release_object(new_oid);
+                                    self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                                }
+                            } else {
+                                self.write_temp(frames, dst, Value::Object(new_oid));
+                            }
+                        }
+                        other => {
+                            self.heap.release_value(&other);
+                            let exc = self.alloc_exc(
+                                b"Error",
+                                "__clone method called on non-object".to_string(),
+                                unit_id,
+                                line,
+                            );
+                            self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                        }
+                    }
+                }
+                Instruction::PropGet { dst, obj, prop } => {
+                    let obj_val = self.read_deref(frames, obj);
+                    let prop_name = self.const_bytes(unit_id, prop).to_vec();
+                    match obj_val {
+                        Value::Object(oid) => {
+                            let cname = self.heap.object(oid).class_name.clone();
+                            let ckey = normalize_class_name(&cname);
+                            if let Some(pdef) = self.find_prop_def(&ckey, &prop_name)
+                                && !self.can_access(frames, &pdef.owner_class, pdef.visibility)
+                            {
+                                self.heap.release_object(oid);
+                                let exc = self.alloc_exc(
+                                    b"Error",
+                                    format!(
+                                        "Cannot access private/protected property {}::${}",
+                                        String::from_utf8_lossy(&pdef.owner_class),
+                                        String::from_utf8_lossy(&prop_name)
+                                    ),
+                                    unit_id,
+                                    line,
+                                );
+                                self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                                continue;
+                            }
+                            let found = self.heap.object(oid).props.get(&prop_name).cloned();
+                            match found {
+                                Some(Value::Undefined) => {
+                                    self.heap.release_object(oid);
+                                    let exc = self.alloc_exc(
+                                        b"Error",
+                                        format!(
+                                            "Typed property {}::${} must not be accessed before initialization",
+                                            String::from_utf8_lossy(&cname),
+                                            String::from_utf8_lossy(&prop_name)
+                                        ),
+                                        unit_id,
+                                        line,
+                                    );
+                                    self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                                }
+                                Some(v) => {
+                                    let res = self.heap.clone_deref(&v);
+                                    self.heap.release_object(oid);
+                                    self.write_temp(frames, dst, res);
+                                }
+                                None => {
+                                    // Check magic `__get($name)`.
+                                    let magic = self
+                                        .classes
+                                        .get(&ckey)
+                                        .and_then(|c| c.methods.get(b"__get".as_slice()).cloned());
+                                    if let Some(m) = magic {
+                                        let res = self.invoke_magic_with_values(
+                                            frames,
+                                            m,
+                                            oid,
+                                            cname,
+                                            vec![Value::Bytes(prop_name)],
+                                            host,
+                                        )?;
+                                        self.heap.release_object(oid);
+                                        self.write_temp(frames, dst, res);
+                                    } else {
+                                        self.heap.release_object(oid);
+                                        self.write_temp(frames, dst, Value::Null);
+                                    }
+                                }
+                            }
+                        }
+                        other => {
+                            self.heap.release_value(&other);
+                            self.write_temp(frames, dst, Value::Null);
+                        }
+                    }
+                }
+                Instruction::PropSet {
+                    dst,
+                    obj,
+                    prop,
+                    val,
+                } => {
+                    let obj_val = self.read_deref(frames, obj);
+                    let prop_name = self.const_bytes(unit_id, prop).to_vec();
+                    let new_val = self.read_deref(frames, val);
+                    match obj_val {
+                        Value::Object(oid) => {
+                            let cname = self.heap.object(oid).class_name.clone();
+                            let ckey = normalize_class_name(&cname);
+                            let pdef = self.find_prop_def(&ckey, &prop_name);
+                            if let Some(pd) = &pdef {
+                                if !self.can_access(frames, &pd.owner_class, pd.visibility) {
+                                    self.heap.release_value(&new_val);
+                                    self.heap.release_object(oid);
+                                    let exc = self.alloc_exc(
+                                        b"Error",
+                                        format!(
+                                            "Cannot access private/protected property {}::${}",
+                                            String::from_utf8_lossy(&pd.owner_class),
+                                            String::from_utf8_lossy(&prop_name)
+                                        ),
+                                        unit_id,
+                                        line,
+                                    );
+                                    self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                                    continue;
+                                }
+                                if let Some(hint) = &pd.type_hint {
+                                    let strict = self.chunk(func_ref).strict_types;
+                                    match check_or_coerce_type(&new_val, hint, strict, &self.heap) {
+                                        Ok(coerced) => {
+                                            self.heap.retain_value(&coerced);
+                                            self.heap.release_value(&new_val);
+                                            self.heap.retain_value(&coerced);
+                                            let old = self
+                                                .heap
+                                                .object_mut(oid)
+                                                .props
+                                                .insert(prop_name, coerced.clone());
+                                            if let Some(ov) = old {
+                                                self.heap.release_value(&ov);
+                                            }
+                                            self.heap.release_object(oid);
+                                            self.write_temp(frames, dst, coerced);
+                                            continue;
+                                        }
+                                        Err(msg) => {
+                                            self.heap.release_value(&new_val);
+                                            self.heap.release_object(oid);
+                                            let exc = self.alloc_exc(
+                                                b"TypeError",
+                                                format!(
+                                                    "Cannot assign to property {}::${}: {msg}",
+                                                    String::from_utf8_lossy(&cname),
+                                                    String::from_utf8_lossy(&prop_name)
+                                                ),
+                                                unit_id,
+                                                line,
+                                            );
+                                            self.throw_exception(
+                                                frames, exc, instr_pc, stop_depth,
+                                            )?;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            } else if !self.heap.object(oid).props.contains_key(&prop_name)
+                                && let Some(m) = self
+                                    .classes
+                                    .get(&ckey)
+                                    .and_then(|c| c.methods.get(b"__set".as_slice()).cloned())
+                            {
+                                self.heap.retain_value(&new_val);
+                                let _ = self.invoke_magic_with_values(
+                                    frames,
+                                    m,
+                                    oid,
+                                    cname,
+                                    vec![Value::Bytes(prop_name), new_val.clone()],
+                                    host,
+                                )?;
+                                self.heap.release_object(oid);
+                                self.write_temp(frames, dst, new_val);
+                                continue;
+                            }
+
+                            let inst = self.heap.object_mut(oid);
+                            if !inst.props.contains_key(&prop_name) {
+                                inst.prop_order.push(prop_name.clone());
+                            }
+                            self.heap.retain_value(&new_val);
+                            let old = self
+                                .heap
+                                .object_mut(oid)
+                                .props
+                                .insert(prop_name, new_val.clone());
+                            if let Some(ov) = old {
+                                self.heap.release_value(&ov);
+                            }
+                            self.heap.release_object(oid);
+                            self.write_temp(frames, dst, new_val);
+                        }
+                        other => {
+                            self.heap.release_value(&other);
+                            self.heap.release_value(&new_val);
+                            self.write_temp(frames, dst, Value::Null);
+                        }
+                    }
+                }
+                Instruction::PropUpdate {
+                    dst,
+                    obj,
+                    prop,
+                    inc,
+                    pre,
+                } => {
+                    let obj_val = self.read_deref(frames, obj);
+                    let prop_name = self.const_bytes(unit_id, prop).to_vec();
+                    if let Value::Object(oid) = obj_val {
+                        let cur = self.heap.object(oid).props.get(&prop_name).cloned();
+                        let old = cur
+                            .as_ref()
+                            .map_or(Value::Null, |v| self.heap.clone_deref(v));
+                        let next = if inc {
+                            old.php_inc(&self.heap)
+                        } else {
+                            old.php_dec(&self.heap)
+                        };
+                        let out = if pre {
+                            self.heap.retain_value(&next);
+                            self.heap.release_value(&old);
+                            next.clone()
+                        } else {
+                            old
+                        };
+                        if let Some(ov) = self.heap.object_mut(oid).props.insert(prop_name, next) {
+                            self.heap.release_value(&ov);
+                        }
+                        self.heap.release_object(oid);
+                        self.write_temp(frames, dst, out);
+                    } else {
+                        self.heap.release_value(&obj_val);
+                        self.write_temp(frames, dst, Value::Null);
+                    }
+                }
+                Instruction::PropUnset { obj, prop } => {
+                    let obj_val = self.read_deref(frames, obj);
+                    let prop_name = self.const_bytes(unit_id, prop).to_vec();
+                    if let Value::Object(oid) = obj_val {
+                        if let Some(old) = self.heap.object_mut(oid).props.remove(&prop_name) {
+                            self.heap.release_value(&old);
+                        }
+                        self.heap.release_object(oid);
+                    } else {
+                        self.heap.release_value(&obj_val);
+                    }
+                }
+                Instruction::CallMethod {
+                    dst,
+                    obj,
+                    method,
+                    call_spec,
+                } => {
+                    let obj_val = self.read_deref(frames, obj);
+                    let mname = self.const_bytes(unit_id, method).to_vec();
+                    let mlower: Vec<u8> = mname.iter().map(u8::to_ascii_lowercase).collect();
+                    let spec = self.chunk(func_ref).call_specs[call_spec as usize].clone();
+                    let strict = self.chunk(func_ref).strict_types;
+
+                    match obj_val {
+                        Value::Generator(gid) => {
+                            let res =
+                                self.call_generator_method(frames, gid, &mlower, &spec, host)?;
+                            self.heap.release_generator(gid);
+                            self.write_temp(frames, dst, res);
+                        }
+                        Value::WeakRef(wid) => {
+                            let res = if mlower == b"get" {
+                                match self.heap.weak_ref_get(wid) {
+                                    Some(oid) => {
+                                        self.heap.retain_object(oid);
+                                        Value::Object(oid)
+                                    }
+                                    None => Value::Null,
+                                }
+                            } else {
+                                Value::Null
+                            };
+                            self.heap.release_weak_ref(wid);
+                            self.write_temp(frames, dst, res);
+                        }
+                        Value::Exception(eid) => {
+                            let res = if mlower == b"getmessage" {
+                                Value::Bytes(self.heap.exception(eid).message.clone())
+                            } else if mlower == b"getline" {
+                                Value::Int(i64::from(self.heap.exception(eid).line))
+                            } else {
+                                Value::Null
+                            };
+                            self.heap.release_exception(eid);
+                            self.write_temp(frames, dst, res);
+                        }
+                        Value::Object(oid) => {
+                            let cname = self.heap.object(oid).class_name.clone();
+                            let ckey = normalize_class_name(&cname);
+                            let method_def = self
+                                .classes
+                                .get(&ckey)
+                                .and_then(|c| c.methods.get(&mlower).cloned());
+                            if let Some(m) = method_def {
+                                if !self.can_access(frames, &m.owner_class, m.visibility) {
+                                    self.heap.release_object(oid);
+                                    let exc = self.alloc_exc(
+                                        b"Error",
+                                        format!(
+                                            "Call to private/protected method {}::{}()",
+                                            String::from_utf8_lossy(&m.owner_class),
+                                            String::from_utf8_lossy(&mname)
+                                        ),
+                                        unit_id,
+                                        line,
+                                    );
+                                    self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                                    continue;
+                                }
+                                let res = self.push_user_call(
+                                    frames,
+                                    m.func_ref,
+                                    None,
+                                    Some(oid),
+                                    Some(cname),
+                                    Some(m.owner_class),
+                                    None,
+                                    &spec,
+                                    unit_id,
+                                    dst,
+                                    strict,
+                                    line,
+                                );
+                                self.heap.release_object(oid);
+                                if let Err(exc) = res {
+                                    self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                                }
+                            } else if let Some(call_m) = self
+                                .classes
+                                .get(&ckey)
+                                .and_then(|c| c.methods.get(b"__call".as_slice()).cloned())
+                            {
+                                let mut arg_arr = PhpArray::new();
+                                for a in &spec.args {
+                                    arg_arr.push(self.read_deref(frames, a.reg));
+                                }
+                                let arr_id = self.heap.alloc_array(arg_arr);
+                                let res = self.invoke_magic_with_values(
+                                    frames,
+                                    call_m,
+                                    oid,
+                                    cname,
+                                    vec![Value::Bytes(mname), Value::Array(arr_id)],
+                                    host,
+                                )?;
+                                self.heap.release_object(oid);
+                                self.write_temp(frames, dst, res);
+                            } else {
+                                self.heap.release_object(oid);
+                                let exc = self.alloc_exc(
+                                    b"Error",
+                                    format!(
+                                        "Call to undefined method {}::{}()",
+                                        String::from_utf8_lossy(&cname),
+                                        String::from_utf8_lossy(&mname)
+                                    ),
+                                    unit_id,
+                                    line,
+                                );
+                                self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                            }
+                        }
+                        other => {
+                            self.heap.release_value(&other);
+                            let exc = self.alloc_exc(
+                                b"Error",
+                                format!(
+                                    "Call to a member function {}() on non-object",
+                                    String::from_utf8_lossy(&mname)
+                                ),
+                                unit_id,
+                                line,
+                            );
+                            self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                        }
+                    }
+                }
+                Instruction::CallStaticMethod {
+                    dst,
+                    class_name,
+                    method,
+                    call_spec,
+                } => {
+                    let raw = self.const_bytes(unit_id, class_name).to_vec();
+                    let mname = self.const_bytes(unit_id, method).to_vec();
+                    let mlower: Vec<u8> = mname.iter().map(u8::to_ascii_lowercase).collect();
+                    let spec = self.chunk(func_ref).call_specs[call_spec as usize].clone();
+                    let strict = self.chunk(func_ref).strict_types;
+
+                    // Built-in `WeakReference::create($obj)`
+                    if raw.eq_ignore_ascii_case(b"WeakReference") && mlower == b"create" {
+                        if let Some(first) = spec.args.first() {
+                            let v = self.read_deref(frames, first.reg);
+                            if let Value::Object(oid) = v {
+                                let wid = self.heap.alloc_weak_ref(oid);
+                                self.heap.release_object(oid);
+                                self.write_temp(frames, dst, Value::WeakRef(wid));
+                                continue;
+                            }
+                            self.heap.release_value(&v);
+                        }
+                        let exc = self.alloc_exc(
+                            b"TypeError",
+                            "WeakReference::create(): Argument #1 must be of type object"
+                                .to_string(),
+                            unit_id,
+                            line,
+                        );
+                        self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                        continue;
+                    }
+
+                    let lookup_class = self.resolve_runtime_class_keyword(frames, &raw);
+                    let lsb_class = if raw.eq_ignore_ascii_case(b"self")
+                        || raw.eq_ignore_ascii_case(b"parent")
+                        || raw.eq_ignore_ascii_case(b"static")
+                    {
+                        frames
+                            .last()
+                            .and_then(|f| f.called_class.clone())
+                            .unwrap_or_else(|| lookup_class.clone())
+                    } else {
+                        lookup_class.clone()
+                    };
+
+                    if !self.ensure_class_loaded(frames, &lookup_class, host)? {
+                        let exc = self.alloc_exc(
+                            b"Error",
+                            format!(
+                                "Class \"{}\" not found",
+                                String::from_utf8_lossy(&lookup_class)
+                            ),
+                            unit_id,
+                            line,
+                        );
+                        self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                        continue;
+                    }
+                    let ckey = normalize_class_name(&lookup_class);
+                    let m_opt = self
+                        .classes
+                        .get(&ckey)
+                        .and_then(|c| c.methods.get(&mlower).cloned());
+                    if let Some(m) = m_opt {
+                        // Preserve `$this` if calling `parent::method()` inside an instance method.
+                        let pass_this = if !m.is_static {
+                            self.current_this_object(frames)
+                        } else {
+                            None
+                        };
+                        if let Err(exc) = self.push_user_call(
+                            frames,
+                            m.func_ref,
+                            None,
+                            pass_this,
+                            Some(lsb_class),
+                            Some(m.owner_class),
+                            None,
+                            &spec,
+                            unit_id,
+                            dst,
+                            strict,
+                            line,
+                        ) {
+                            self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                        }
+                    } else {
+                        let exc = self.alloc_exc(
+                            b"Error",
+                            format!(
+                                "Call to undefined method {}::{}()",
+                                String::from_utf8_lossy(&lookup_class),
+                                String::from_utf8_lossy(&mname)
+                            ),
+                            unit_id,
+                            line,
+                        );
+                        self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                    }
+                }
+                Instruction::StaticPropGet {
+                    dst,
+                    class_name,
+                    prop,
+                } => {
+                    let raw = self.const_bytes(unit_id, class_name).to_vec();
+                    let pname = self.const_bytes(unit_id, prop).to_vec();
+                    let resolved = self.resolve_runtime_class_keyword(frames, &raw);
+                    let _ = self.ensure_class_loaded(frames, &resolved, host)?;
+                    let ckey = normalize_class_name(&resolved);
+                    let val = self
+                        .classes
+                        .get(&ckey)
+                        .and_then(|c| c.static_props.get(&pname))
+                        .map_or(Value::Null, |v| self.heap.clone_deref(v));
+                    self.write_temp(frames, dst, val);
+                }
+                Instruction::StaticPropSet {
+                    dst,
+                    class_name,
+                    prop,
+                    val,
+                } => {
+                    let raw = self.const_bytes(unit_id, class_name).to_vec();
+                    let pname = self.const_bytes(unit_id, prop).to_vec();
+                    let new_val = self.read_deref(frames, val);
+                    let resolved = self.resolve_runtime_class_keyword(frames, &raw);
+                    let _ = self.ensure_class_loaded(frames, &resolved, host)?;
+                    let ckey = normalize_class_name(&resolved);
+                    self.heap.retain_value(&new_val);
+                    if let Some(cdef) = self.classes.get_mut(&ckey)
+                        && let Some(old) = cdef.static_props.insert(pname, new_val.clone())
+                    {
+                        self.heap.release_value(&old);
+                    }
+                    self.write_temp(frames, dst, new_val);
+                }
+                Instruction::ClassConstGet {
+                    dst,
+                    class_name,
+                    name,
+                } => {
+                    let raw = self.const_bytes(unit_id, class_name).to_vec();
+                    let kname = self.const_bytes(unit_id, name).to_vec();
+                    let resolved = self.resolve_runtime_class_keyword(frames, &raw);
+                    if kname.eq_ignore_ascii_case(b"class") {
+                        self.write_temp(frames, dst, Value::Bytes(resolved));
+                        continue;
+                    }
+                    let _ = self.ensure_class_loaded(frames, &resolved, host)?;
+                    let ckey = normalize_class_name(&resolved);
+                    let val = self
+                        .classes
+                        .get(&ckey)
+                        .and_then(|c| c.constants.get(&kname))
+                        .map_or(Value::Null, |(_, v)| self.heap.clone_deref(v));
+                    self.write_temp(frames, dst, val);
+                }
+                Instruction::InstanceOf {
+                    dst,
+                    obj,
+                    class_name,
+                } => {
+                    let val = self.read_deref(frames, obj);
+                    let target = self.const_bytes(unit_id, class_name).to_vec();
+                    let resolved = self.resolve_runtime_class_keyword(frames, &target);
+                    let matches = match &val {
+                        Value::Object(oid) => {
+                            let actual = self.heap.object(*oid).class_name.clone();
+                            self.class_is_instance_of(&actual, &resolved)
+                        }
+                        Value::Exception(eid) => exception_matches_catch(
+                            &self.heap.exception(*eid).class_name,
+                            &resolved,
+                        ),
+                        _ => false,
+                    };
+                    self.heap.release_value(&val);
+                    self.write_temp(frames, dst, Value::Bool(matches));
+                }
                 Instruction::MakeClosure {
                     dst,
                     func_id: target_fn,
                     capture_spec,
                 } => {
-                    let bindings = chunk.capture_bindings[capture_spec as usize].clone();
+                    let bindings =
+                        self.chunk(func_ref).capture_bindings[capture_spec as usize].clone();
                     let mut captures = Vec::with_capacity(bindings.len());
                     for b in bindings {
                         if b.by_ref {
-                            let rid = self.ensure_var_ref(&mut frames, b.src_slot);
+                            let rid = self.ensure_var_ref(frames, b.src_slot);
                             self.heap.retain_ref(rid);
                             captures.push(Value::Ref(rid));
                         } else {
-                            let val = self.read_deref(&frames, b.src_slot);
+                            let val = self.read_deref(frames, b.src_slot);
                             captures.push(val);
                         }
                     }
                     let cid = self.heap.alloc_closure(ClosureObject {
-                        func_id: target_fn,
+                        func_ref: FuncRef {
+                            unit: unit_id,
+                            func: target_fn,
+                        },
                         captures,
                     });
-                    self.write_temp(&mut frames, dst, Value::Closure(cid));
+                    self.write_temp(frames, dst, Value::Closure(cid));
                 }
                 Instruction::CallNamed {
                     dst,
                     name,
                     call_spec,
                 } => {
-                    let fn_name = match &program.constants[name.0 as usize] {
-                        Constant::Bytes(b) => b.as_slice(),
-                        _ => b"",
-                    };
+                    let fn_name = self.const_bytes(unit_id, name).to_vec();
                     let lower: Vec<u8> = fn_name.iter().map(u8::to_ascii_lowercase).collect();
-                    let spec = &chunk.call_specs[call_spec as usize];
-                    if let Some(&target_fn) = fn_table.get(&lower) {
+                    let spec = self.chunk(func_ref).call_specs[call_spec as usize].clone();
+                    let strict = self.chunk(func_ref).strict_types;
+                    if let Some(&target_ref) = self.fn_table.get(&lower) {
                         if let Err(exc) = self.push_user_call(
-                            &mut frames,
-                            program,
-                            target_fn,
-                            None,
-                            spec,
-                            dst,
-                            chunk.strict_types,
-                            line,
-                        ) && let Err(diag) =
-                            self.throw_exception(&mut frames, program, exc, instr_pc)
-                        {
-                            break Err(diag);
+                            frames, target_ref, None, None, None, None, None, &spec, unit_id, dst,
+                            strict, line,
+                        ) {
+                            self.throw_exception(frames, exc, instr_pc, stop_depth)?;
                         }
                     } else {
-                        match self.invoke_builtin(fn_name, spec, &frames, host, program, line) {
-                            Ok(val) => self.write_temp(&mut frames, dst, val),
-                            Err(diag) => break Err(diag),
-                        }
+                        let val =
+                            self.invoke_builtin(&fn_name, &spec, frames, host, unit_id, line)?;
+                        self.write_temp(frames, dst, val);
                     }
                 }
                 Instruction::CallValue {
@@ -604,104 +1588,186 @@ impl Vm {
                     callee,
                     call_spec,
                 } => {
-                    let callee_val = self.read_deref(&frames, callee);
-                    let spec = &chunk.call_specs[call_spec as usize];
+                    let callee_val = self.read_deref(frames, callee);
+                    let spec = self.chunk(func_ref).call_specs[call_spec as usize].clone();
+                    let strict = self.chunk(func_ref).strict_types;
                     match callee_val {
                         Value::Closure(cid) => {
-                            let target_fn = self.heap.closure(cid).func_id;
+                            let target_ref = self.heap.closure(cid).func_ref;
                             let res = self.push_user_call(
-                                &mut frames,
-                                program,
-                                target_fn,
+                                frames,
+                                target_ref,
                                 Some(cid),
-                                spec,
+                                None,
+                                None,
+                                None,
+                                None,
+                                &spec,
+                                unit_id,
                                 dst,
-                                chunk.strict_types,
+                                strict,
                                 line,
                             );
                             self.heap.release_closure(cid);
-                            if let Err(exc) = res
-                                && let Err(diag) =
-                                    self.throw_exception(&mut frames, program, exc, instr_pc)
-                            {
-                                break Err(diag);
+                            if let Err(exc) = res {
+                                self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                            }
+                        }
+                        Value::Bytes(fn_name) => {
+                            let clean = fn_name.strip_prefix(b"\\").unwrap_or(&fn_name).to_vec();
+                            let lower: Vec<u8> = clean.iter().map(u8::to_ascii_lowercase).collect();
+                            if let Some(&target_ref) = self.fn_table.get(&lower) {
+                                if let Err(exc) = self.push_user_call(
+                                    frames, target_ref, None, None, None, None, None, &spec,
+                                    unit_id, dst, strict, line,
+                                ) {
+                                    self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                                }
+                            } else {
+                                let res = self
+                                    .invoke_builtin(&clean, &spec, frames, host, unit_id, line)?;
+                                self.write_temp(frames, dst, res);
                             }
                         }
                         other => {
                             self.heap.release_value(&other);
-                            let exc = self.heap.alloc_exception(ExceptionObject {
-                                class_name: b"TypeError".to_vec(),
-                                message: b"Value is not callable".to_vec(),
-                                file: program.source_path.clone(),
-                                line: line.unwrap_or(0),
-                            });
-                            if let Err(diag) =
-                                self.throw_exception(&mut frames, program, exc, instr_pc)
-                            {
-                                break Err(diag);
-                            }
+                            let exc = self.alloc_exc(
+                                b"TypeError",
+                                "Value is not callable".to_string(),
+                                unit_id,
+                                line,
+                            );
+                            self.throw_exception(frames, exc, instr_pc, stop_depth)?;
                         }
                     }
                 }
-                Instruction::NewException {
-                    dst,
-                    class_name,
-                    msg,
-                } => {
-                    let cname = match &program.constants[class_name.0 as usize] {
-                        Constant::Bytes(b) => b.clone(),
-                        _ => b"Exception".to_vec(),
+                Instruction::Yield { dst, key, val } => {
+                    let y_val = match val {
+                        Some(r) => self.read_deref(frames, r),
+                        None => Value::Null,
                     };
-                    let message = match msg {
-                        Some(mreg) => {
-                            let mv = self.read_deref(&frames, mreg);
-                            let bytes = mv.to_echo_bytes(&self.heap);
-                            self.heap.release_value(&mv);
-                            bytes
+                    let y_key = key.map(|r| self.read_deref(frames, r));
+                    // Pop the active generator frame and save its exact state back to Heap!
+                    let mut frame = frames.pop().expect("active generator frame");
+                    let gid = frame.active_generator.expect("yield inside generator");
+                    let gen_obj = self.heap.generator_mut(gid);
+                    let final_key = match y_key {
+                        Some(k) => {
+                            if let Value::Int(n) = k
+                                && n >= gen_obj.next_int_key
+                            {
+                                gen_obj.next_int_key = n.saturating_add(1);
+                            }
+                            k
                         }
-                        None => Vec::new(),
+                        None => {
+                            let k = Value::Int(gen_obj.next_int_key);
+                            gen_obj.next_int_key = gen_obj.next_int_key.saturating_add(1);
+                            k
+                        }
                     };
-                    let eid = self.heap.alloc_exception(ExceptionObject {
-                        class_name: cname,
-                        message,
-                        file: program.source_path.clone(),
-                        line: line.unwrap_or(0),
+                    let old_k = std::mem::replace(&mut gen_obj.current_key, final_key);
+                    let old_v = std::mem::replace(&mut gen_obj.current_val, y_val);
+                    gen_obj.pc = frame.pc;
+                    gen_obj.regs = std::mem::take(&mut frame.regs);
+                    gen_obj.yield_dst = Some(dst);
+                    gen_obj.status = GeneratorStatus::Suspended;
+                    self.heap.release_value(&old_k);
+                    self.heap.release_value(&old_v);
+                    // Generator step returns cleanly to `resume_generator` caller!
+                }
+                Instruction::IncludeFile { dst, path, kind } => {
+                    let pval = self.read_deref(frames, path);
+                    let raw_path =
+                        String::from_utf8_lossy(&pval.to_echo_bytes(&self.heap)).into_owned();
+                    self.heap.release_value(&pval);
+
+                    let resolved = self.resolve_include_path(unit_id, &raw_path);
+                    let canonical =
+                        fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+
+                    if matches!(kind, IncludeKind::IncludeOnce | IncludeKind::RequireOnce)
+                        && self.included_files.contains(&canonical)
+                    {
+                        self.write_temp(frames, dst, Value::Bool(true));
+                        continue;
+                    }
+
+                    let bytes = match fs::read(&canonical) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            if matches!(kind, IncludeKind::Require | IncludeKind::RequireOnce) {
+                                return Err(Diagnostic::runtime_error(
+                                    format!(
+                                        "Uncaught Error: Failed opening required '{}' ({err})",
+                                        raw_path
+                                    ),
+                                    self.units[unit_id.0].source_path.clone(),
+                                    line,
+                                ));
+                            }
+                            if self.suppress_depth == 0 {
+                                let warn = Diagnostic::warning(
+                                    format!("Failed opening '{}' for inclusion ({err})", raw_path),
+                                    self.units[unit_id.0].source_path.clone(),
+                                    line,
+                                );
+                                let _ = host.write_stderr(&warn.format_cli());
+                            }
+                            self.write_temp(frames, dst, Value::Bool(false));
+                            continue;
+                        }
+                    };
+
+                    let source = SourceFile::new(canonical, bytes);
+                    let prog = crate::compile(&source)?;
+                    let new_unit = self.load_unit(prog)?;
+                    let new_ref = FuncRef {
+                        unit: new_unit,
+                        func: FuncId(0),
+                    };
+                    let new_regs =
+                        vec![Value::Undefined; self.chunk(new_ref).register_count as usize];
+                    frames.push(CallFrame {
+                        func_ref: new_ref,
+                        regs: new_regs,
+                        pc: 0,
+                        return_dst: Some(dst),
+                        called_class: None,
+                        declaring_class: None,
+                        active_generator: None,
+                        ctor_return_obj: None,
+                        is_include: true,
+                        foreach_stack: Vec::new(),
+                        finally_stack: Vec::new(),
                     });
-                    self.write_temp(&mut frames, dst, Value::Exception(eid));
                 }
                 Instruction::Throw { src } => {
-                    let val = self.read_deref(&frames, src);
+                    let val = self.read_deref(frames, src);
                     match val {
                         Value::Exception(eid) => {
-                            if let Err(diag) =
-                                self.throw_exception(&mut frames, program, eid, instr_pc)
-                            {
-                                break Err(diag);
-                            }
+                            self.throw_exception(frames, eid, instr_pc, stop_depth)?;
                         }
                         other => {
                             self.heap.release_value(&other);
-                            let exc = self.heap.alloc_exception(ExceptionObject {
-                                class_name: b"Error".to_vec(),
-                                message: b"Can only throw objects implementing Throwable".to_vec(),
-                                file: program.source_path.clone(),
-                                line: line.unwrap_or(0),
-                            });
-                            if let Err(diag) =
-                                self.throw_exception(&mut frames, program, exc, instr_pc)
-                            {
-                                break Err(diag);
-                            }
+                            let exc = self.alloc_exc(
+                                b"Error",
+                                "Can only throw objects implementing Throwable".to_string(),
+                                unit_id,
+                                line,
+                            );
+                            self.throw_exception(frames, exc, instr_pc, stop_depth)?;
                         }
                     }
                 }
                 Instruction::Return { src } => {
                     let raw_ret = match src {
-                        Some(r) => self.read_deref(&frames, r),
+                        Some(r) => self.read_deref(frames, r),
                         None => Value::Null,
                     };
-                    let checked = if let Some(hint) = &chunk.return_type {
-                        match check_or_coerce_type(&raw_ret, hint, chunk.strict_types, &self.heap) {
+                    let checked = if let Some(hint) = self.chunk(func_ref).return_type.clone() {
+                        let strict = self.chunk(func_ref).strict_types;
+                        match check_or_coerce_type(&raw_ret, &hint, strict, &self.heap) {
                             Ok(coerced) => {
                                 self.heap.retain_value(&coerced);
                                 self.heap.release_value(&raw_ret);
@@ -709,21 +1775,15 @@ impl Vm {
                             }
                             Err(msg) => {
                                 self.heap.release_value(&raw_ret);
-                                let exc = self.heap.alloc_exception(ExceptionObject {
-                                    class_name: b"TypeError".to_vec(),
-                                    message: format!(
-                                        "{}(): Return value {msg}",
-                                        String::from_utf8_lossy(&chunk.name)
-                                    )
-                                    .into_bytes(),
-                                    file: program.source_path.clone(),
-                                    line: line.unwrap_or(0),
-                                });
-                                if let Err(diag) =
-                                    self.throw_exception(&mut frames, program, exc, instr_pc)
-                                {
-                                    break Err(diag);
-                                }
+                                let fn_name = String::from_utf8_lossy(&self.chunk(func_ref).name)
+                                    .into_owned();
+                                let exc = self.alloc_exc(
+                                    b"TypeError",
+                                    format!("{fn_name}(): Return value {msg}"),
+                                    unit_id,
+                                    line,
+                                );
+                                self.throw_exception(frames, exc, instr_pc, stop_depth)?;
                                 continue;
                             }
                         }
@@ -731,23 +1791,12 @@ impl Vm {
                         raw_ret
                     };
 
-                    if let Some(ft) = find_enclosing_finally(chunk, instr_pc) {
+                    if let Some(ft) = find_enclosing_finally(self.chunk(func_ref), instr_pc) {
                         let f = frames.last_mut().unwrap();
                         f.finally_stack.push(PendingAction::Return(checked));
                         f.pc = ft as usize;
                     } else {
-                        let finished = frames.pop().expect("active frame");
-                        let ret_dst = finished.return_dst;
-                        self.release_frame(finished);
-                        if let Some(dst_reg) = ret_dst {
-                            self.write_temp(&mut frames, dst_reg, checked);
-                        } else {
-                            self.heap.release_value(&checked);
-                            break Ok(ExecOutcome {
-                                exit_code: 0,
-                                steps_executed: steps,
-                            });
-                        }
+                        self.complete_frame_return(frames, checked);
                     }
                 }
                 Instruction::EndFinally => {
@@ -755,30 +1804,29 @@ impl Vm {
                     if let Some(action) = pending {
                         match action {
                             PendingAction::Return(val) => {
-                                if let Some(ft) = find_enclosing_finally(chunk, instr_pc) {
+                                if let Some(ft) =
+                                    find_enclosing_finally(self.chunk(func_ref), instr_pc)
+                                {
                                     let f = frames.last_mut().unwrap();
                                     f.finally_stack.push(PendingAction::Return(val));
                                     f.pc = ft as usize;
                                 } else {
-                                    let finished = frames.pop().expect("active frame");
-                                    let ret_dst = finished.return_dst;
-                                    self.release_frame(finished);
-                                    if let Some(dst_reg) = ret_dst {
-                                        self.write_temp(&mut frames, dst_reg, val);
-                                    } else {
-                                        self.heap.release_value(&val);
-                                        break Ok(ExecOutcome {
-                                            exit_code: 0,
-                                            steps_executed: steps,
-                                        });
-                                    }
+                                    self.complete_frame_return(frames, val);
                                 }
                             }
                             PendingAction::Throw(eid) => {
-                                if let Err(diag) =
-                                    self.throw_exception(&mut frames, program, eid, instr_pc)
+                                self.throw_exception(frames, eid, instr_pc, stop_depth)?;
+                            }
+                            PendingAction::GeneratorClose => {
+                                if let Some(ft) =
+                                    find_enclosing_finally(self.chunk(func_ref), instr_pc)
                                 {
-                                    break Err(diag);
+                                    let f = frames.last_mut().unwrap();
+                                    f.finally_stack.push(PendingAction::GeneratorClose);
+                                    f.pc = ft as usize;
+                                } else {
+                                    let finished = frames.pop().expect("gen close frame");
+                                    self.release_frame(finished);
                                 }
                             }
                         }
@@ -790,9 +1838,9 @@ impl Vm {
                     if !bytes.is_empty()
                         && let Err(err) = host.write_stdout(&bytes)
                     {
-                        break Err(Diagnostic::runtime_error(
+                        return Err(Diagnostic::runtime_error(
                             format!("stdout write error: {err}"),
-                            program.source_path.clone(),
+                            self.units[unit_id.0].source_path.clone(),
                             line,
                         ));
                     }
@@ -815,42 +1863,859 @@ impl Vm {
                             }
                         },
                     };
-                    break Ok(ExecOutcome {
+                    return Ok(ExecOutcome {
                         exit_code: code,
-                        steps_executed: steps,
+                        steps_executed: self.steps,
                     });
                 }
                 Instruction::PushSuppress => {
-                    suppress_depth = suppress_depth.saturating_add(1);
+                    self.suppress_depth = self.suppress_depth.saturating_add(1);
                 }
                 Instruction::PopSuppress => {
-                    suppress_depth = suppress_depth.saturating_sub(1);
+                    self.suppress_depth = self.suppress_depth.saturating_sub(1);
                 }
                 Instruction::Halt => {
-                    break Ok(ExecOutcome {
-                        exit_code: 0,
-                        steps_executed: steps,
-                    });
+                    if frames.last().unwrap().is_include {
+                        self.complete_frame_return(frames, Value::Int(1));
+                    } else {
+                        return Ok(ExecOutcome {
+                            exit_code: 0,
+                            steps_executed: self.steps,
+                        });
+                    }
                 }
             }
+        }
+    }
+
+    fn complete_frame_return(&mut self, frames: &mut Vec<CallFrame>, val: Value) {
+        let finished = frames.pop().expect("active frame");
+        let ret_dst = finished.return_dst;
+        let ctor_obj = finished.ctor_return_obj;
+        let active_gen = finished.active_generator;
+        self.release_frame(finished);
+
+        if let Some(gid) = active_gen {
+            let gen_obj = self.heap.generator_mut(gid);
+            let old = std::mem::replace(&mut gen_obj.return_val, val);
+            gen_obj.status = GeneratorStatus::Closed;
+            self.heap.release_value(&old);
+            return;
+        }
+
+        let final_val = if let Some(oid) = ctor_obj {
+            self.heap.release_value(&val);
+            Value::Object(oid)
+        } else {
+            val
         };
 
-        while let Some(frame) = frames.pop() {
-            self.release_frame(frame);
+        if let Some(dst_reg) = ret_dst
+            && !frames.is_empty()
+        {
+            self.write_temp(frames, dst_reg, final_val);
+        } else {
+            self.heap.release_value(&final_val);
         }
-        result
+    }
+
+    // --- Deterministic Finalizers (`__destruct` & Generator `finally`) ---
+
+    fn process_finalizers(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
+    ) -> Result<(), Diagnostic> {
+        while self.heap.has_pending_finalizers() {
+            let events = self.heap.drain_finalizers();
+            for ev in events {
+                match ev {
+                    FinalizeEvent::DestroyObject(oid) => {
+                        if !self.heap.is_object_live(oid) {
+                            continue;
+                        }
+                        let cname = self.heap.object(oid).class_name.clone();
+                        let ckey = normalize_class_name(&cname);
+                        let dtor = self
+                            .classes
+                            .get(&ckey)
+                            .and_then(|c| c.methods.get(b"__destruct".as_slice()).cloned());
+                        if let Some(m) = dtor {
+                            // Retain temporarily so `$this` stays valid during `__destruct()`.
+                            self.heap.retain_object(oid);
+                            let base_depth = frames.len();
+                            let chunk = self.chunk(m.func_ref);
+                            let mut regs = vec![Value::Undefined; chunk.register_count as usize];
+                            if let Some(ts) = chunk.this_slot {
+                                regs[ts.0 as usize] = Value::Object(oid);
+                            }
+                            frames.push(CallFrame {
+                                func_ref: m.func_ref,
+                                regs,
+                                pc: 0,
+                                return_dst: None,
+                                called_class: Some(cname),
+                                declaring_class: Some(m.owner_class),
+                                active_generator: None,
+                                ctor_return_obj: None,
+                                is_include: false,
+                                foreach_stack: Vec::new(),
+                                finally_stack: Vec::new(),
+                            });
+                            let _ = self.run_until_depth(frames, base_depth, host)?;
+                        }
+                        // Only free if destructor did NOT resurrect the object to refcount > 0!
+                        if self.heap.object_refcount(oid) == 0 {
+                            self.heap.free_object_storage(oid);
+                        }
+                    }
+                    FinalizeEvent::CloseGenerator(gid) => {
+                        if !self.heap.is_generator_live(gid) {
+                            continue;
+                        }
+                        let (fref, yield_pc, regs) = {
+                            let g = self.heap.generator_mut(gid);
+                            g.status = GeneratorStatus::Closed;
+                            (
+                                g.func_ref,
+                                g.pc.saturating_sub(1),
+                                std::mem::take(&mut g.regs),
+                            )
+                        };
+                        if let Some(ft) = find_enclosing_finally(self.chunk(fref), yield_pc) {
+                            let base_depth = frames.len();
+                            frames.push(CallFrame {
+                                func_ref: fref,
+                                regs,
+                                pc: ft as usize,
+                                return_dst: None,
+                                called_class: None,
+                                declaring_class: None,
+                                active_generator: None,
+                                ctor_return_obj: None,
+                                is_include: false,
+                                foreach_stack: Vec::new(),
+                                finally_stack: vec![PendingAction::GeneratorClose],
+                            });
+                            let _ = self.run_until_depth(frames, base_depth, host)?;
+                        } else {
+                            for r in regs {
+                                self.heap.release_value(&r);
+                            }
+                        }
+                        self.heap.free_generator_storage(gid);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // --- Cycle-Detecting GC ---
+
+    fn collect_roots(&self, frames: &[CallFrame]) -> Vec<Value> {
+        let mut roots = Vec::new();
+        for f in frames {
+            roots.extend(f.regs.iter().cloned());
+            for fs in &f.foreach_stack {
+                match fs {
+                    ForeachTarget::Array { array_id, .. } => roots.push(Value::Array(*array_id)),
+                    ForeachTarget::Generator { gen_id, .. } => {
+                        roots.push(Value::Generator(*gen_id))
+                    }
+                }
+            }
+            for pa in &f.finally_stack {
+                match pa {
+                    PendingAction::Return(v) => roots.push(v.clone()),
+                    PendingAction::Throw(e) => roots.push(Value::Exception(*e)),
+                    PendingAction::GeneratorClose => {}
+                }
+            }
+        }
+        roots.extend(self.autoloaders.iter().cloned());
+        for c in self.classes.values() {
+            roots.extend(c.static_props.values().cloned());
+        }
+        roots
+    }
+
+    fn run_cycle_gc(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
+    ) -> Result<usize, Diagnostic> {
+        let roots = self.collect_roots(frames);
+        let garbage = self.heap.find_unreachable_cycles(&roots);
+        if garbage.dead_objects.is_empty()
+            && garbage.dead_arrays.is_empty()
+            && garbage.dead_refs.is_empty()
+            && garbage.dead_closures.is_empty()
+            && garbage.dead_generators.is_empty()
+        {
+            return Ok(0);
+        }
+
+        // Run destructors on unreachable cyclic objects (once each).
+        for oid in &garbage.dead_objects {
+            if !self.heap.is_object_live(*oid) || self.heap.object(*oid).destroyed {
+                continue;
+            }
+            self.heap.object_mut(*oid).destroyed = true;
+            let cname = self.heap.object(*oid).class_name.clone();
+            let ckey = normalize_class_name(&cname);
+            let dtor = self
+                .classes
+                .get(&ckey)
+                .and_then(|c| c.methods.get(b"__destruct".as_slice()).cloned());
+            if let Some(m) = dtor {
+                self.heap.retain_object(*oid);
+                let base_depth = frames.len();
+                let chunk = self.chunk(m.func_ref);
+                let mut regs = vec![Value::Undefined; chunk.register_count as usize];
+                if let Some(ts) = chunk.this_slot {
+                    regs[ts.0 as usize] = Value::Object(*oid);
+                }
+                frames.push(CallFrame {
+                    func_ref: m.func_ref,
+                    regs,
+                    pc: 0,
+                    return_dst: None,
+                    called_class: Some(cname),
+                    declaring_class: Some(m.owner_class),
+                    active_generator: None,
+                    ctor_return_obj: None,
+                    is_include: false,
+                    foreach_stack: Vec::new(),
+                    finally_stack: Vec::new(),
+                });
+                let _ = self.run_until_depth(frames, base_depth, host)?;
+            }
+        }
+
+        let roots_after = self.collect_roots(frames);
+        Ok(self.heap.sweep_cycles(garbage, &roots_after))
+    }
+
+    // --- Generators ---
+
+    fn resume_generator(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        gid: GeneratorId,
+        send_val: Value,
+        host: &mut dyn Host,
+    ) -> Result<(), Diagnostic> {
+        let status = self.heap.generator(gid).status;
+        if status == GeneratorStatus::Closed || status == GeneratorStatus::Running {
+            self.heap.release_value(&send_val);
+            return Ok(());
+        }
+        let (func_ref, pc, mut regs, yield_dst) = {
+            let g = self.heap.generator_mut(gid);
+            g.status = GeneratorStatus::Running;
+            (
+                g.func_ref,
+                g.pc,
+                std::mem::take(&mut g.regs),
+                g.yield_dst.take(),
+            )
+        };
+        if let Some(dst) = yield_dst {
+            let old = std::mem::replace(&mut regs[dst.0 as usize], send_val);
+            self.heap.release_value(&old);
+        } else {
+            self.heap.release_value(&send_val);
+        }
+        let base_depth = frames.len();
+        frames.push(CallFrame {
+            func_ref,
+            regs,
+            pc,
+            return_dst: None,
+            called_class: None,
+            declaring_class: None,
+            active_generator: Some(gid),
+            ctor_return_obj: None,
+            is_include: false,
+            foreach_stack: Vec::new(),
+            finally_stack: Vec::new(),
+        });
+        let _ = self.run_until_depth(frames, base_depth, host)?;
+        Ok(())
+    }
+
+    fn call_generator_method(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        gid: GeneratorId,
+        method: &[u8],
+        spec: &CallSpec,
+        host: &mut dyn Host,
+    ) -> Result<Value, Diagnostic> {
+        match method {
+            b"current" => {
+                if self.heap.generator(gid).status == GeneratorStatus::Created {
+                    self.resume_generator(frames, gid, Value::Null, host)?;
+                }
+                let g = self.heap.generator(gid);
+                if g.status == GeneratorStatus::Suspended {
+                    let v = g.current_val.clone();
+                    self.heap.retain_value(&v);
+                    Ok(v)
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            b"key" => {
+                if self.heap.generator(gid).status == GeneratorStatus::Created {
+                    self.resume_generator(frames, gid, Value::Null, host)?;
+                }
+                let g = self.heap.generator(gid);
+                if g.status == GeneratorStatus::Suspended {
+                    let k = g.current_key.clone();
+                    self.heap.retain_value(&k);
+                    Ok(k)
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            b"valid" => {
+                if self.heap.generator(gid).status == GeneratorStatus::Created {
+                    self.resume_generator(frames, gid, Value::Null, host)?;
+                }
+                Ok(Value::Bool(
+                    self.heap.generator(gid).status == GeneratorStatus::Suspended,
+                ))
+            }
+            b"next" => {
+                if self.heap.generator(gid).status == GeneratorStatus::Created {
+                    self.resume_generator(frames, gid, Value::Null, host)?;
+                }
+                if self.heap.generator(gid).status == GeneratorStatus::Suspended {
+                    self.resume_generator(frames, gid, Value::Null, host)?;
+                }
+                Ok(Value::Null)
+            }
+            b"send" => {
+                if self.heap.generator(gid).status == GeneratorStatus::Created {
+                    self.resume_generator(frames, gid, Value::Null, host)?;
+                }
+                let sent = spec
+                    .args
+                    .first()
+                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
+                if self.heap.generator(gid).status == GeneratorStatus::Suspended {
+                    self.resume_generator(frames, gid, sent, host)?;
+                } else {
+                    self.heap.release_value(&sent);
+                }
+                let g = self.heap.generator(gid);
+                if g.status == GeneratorStatus::Suspended {
+                    let v = g.current_val.clone();
+                    self.heap.retain_value(&v);
+                    Ok(v)
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            b"getreturn" => {
+                let v = self.heap.generator(gid).return_val.clone();
+                self.heap.retain_value(&v);
+                Ok(v)
+            }
+            _ => Ok(Value::Null),
+        }
+    }
+
+    // --- Class Registration, Inheritance, Traits, Visibility, Autoload ---
+
+    fn register_class(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        unit_id: UnitId,
+        class_idx: u32,
+        host: &mut dyn Host,
+        line: Option<u32>,
+    ) -> Result<(), Diagnostic> {
+        let bp = self.units[unit_id.0].classes[class_idx as usize].clone();
+
+        // Ensure parent, interfaces, and traits are loaded (invoking autoload if needed).
+        if let Some(p) = &bp.parent {
+            let _ = self.ensure_class_loaded(frames, p, host)?;
+        }
+        for iface in &bp.interfaces {
+            let _ = self.ensure_class_loaded(frames, iface, host)?;
+        }
+        for tr in &bp.traits {
+            let _ = self.ensure_class_loaded(frames, tr, host)?;
+        }
+
+        let mut properties = Vec::new();
+        let mut static_props = HashMap::new();
+        let mut constants = HashMap::new();
+        let mut methods = HashMap::new();
+        let mut interfaces = bp.interfaces.clone();
+
+        // 1. Inherit from parent class.
+        if let Some(parent_name) = &bp.parent {
+            let pkey = normalize_class_name(parent_name);
+            if let Some(pdef) = self.classes.get(&pkey).cloned() {
+                if pdef.kind == ClassKind::FinalClass {
+                    return Err(Diagnostic::runtime_error(
+                        format!(
+                            "Class {} cannot extend final class {}",
+                            String::from_utf8_lossy(&bp.name),
+                            String::from_utf8_lossy(&pdef.name)
+                        ),
+                        self.units[unit_id.0].source_path.clone(),
+                        line,
+                    ));
+                }
+                for i in pdef.interfaces {
+                    if !interfaces.iter().any(|x| x.eq_ignore_ascii_case(&i)) {
+                        interfaces.push(i);
+                    }
+                }
+                properties.extend(pdef.properties);
+                for (k, v) in pdef.static_props {
+                    self.heap.retain_value(&v);
+                    static_props.insert(k, v);
+                }
+                for (k, (vis, v)) in pdef.constants {
+                    self.heap.retain_value(&v);
+                    constants.insert(k, (vis, v));
+                }
+                methods.extend(pdef.methods);
+            }
+        }
+
+        // 2. Mix in traits.
+        for tr_name in &bp.traits {
+            let tkey = normalize_class_name(tr_name);
+            if let Some(tdef) = self.classes.get(&tkey).cloned() {
+                for p in tdef.properties {
+                    if !properties.iter().any(|existing| existing.name == p.name) {
+                        properties.push(p);
+                    }
+                }
+                for (k, v) in tdef.static_props {
+                    self.heap.retain_value(&v);
+                    static_props.entry(k).or_insert(v);
+                }
+                for (k, m) in tdef.methods {
+                    methods.insert(k, m);
+                }
+            }
+        }
+
+        // 3. Apply own properties, constants, and methods (overriding inherited/trait members).
+        for p in &bp.properties {
+            let default_value = match p.default_const {
+                Some(cid) => self.units[unit_id.0].constants[cid.0 as usize].to_value(),
+                None => {
+                    if p.type_hint.is_some() {
+                        Value::Undefined
+                    } else {
+                        Value::Null
+                    }
+                }
+            };
+            if p.is_static {
+                static_props.insert(p.name.clone(), default_value.clone());
+            }
+            if let Some(existing) = properties.iter_mut().find(|e| e.name == p.name) {
+                *existing = RuntimePropDef {
+                    name: p.name.clone(),
+                    owner_class: bp.name.clone(),
+                    visibility: p.visibility,
+                    is_static: p.is_static,
+                    type_hint: p.type_hint.clone(),
+                    default_value,
+                };
+            } else {
+                properties.push(RuntimePropDef {
+                    name: p.name.clone(),
+                    owner_class: bp.name.clone(),
+                    visibility: p.visibility,
+                    is_static: p.is_static,
+                    type_hint: p.type_hint.clone(),
+                    default_value,
+                });
+            }
+        }
+
+        for c in &bp.constants {
+            let v = self.units[unit_id.0].constants[c.value.0 as usize].to_value();
+            constants.insert(c.name.clone(), (c.visibility, v));
+        }
+
+        for m in &bp.methods {
+            let mkey: Vec<u8> = m.name.iter().map(u8::to_ascii_lowercase).collect();
+            if let Some(existing) = methods.get(&mkey)
+                && existing.is_final
+                && !existing.owner_class.eq_ignore_ascii_case(&bp.name)
+            {
+                return Err(Diagnostic::runtime_error(
+                    format!(
+                        "Cannot override final method {}::{}()",
+                        String::from_utf8_lossy(&existing.owner_class),
+                        String::from_utf8_lossy(&m.name)
+                    ),
+                    self.units[unit_id.0].source_path.clone(),
+                    line,
+                ));
+            }
+            methods.insert(
+                mkey,
+                RuntimeMethodDef {
+                    name: m.name.clone(),
+                    owner_class: bp.name.clone(),
+                    visibility: m.visibility,
+                    is_static: m.is_static,
+                    is_abstract: m.is_abstract,
+                    is_final: m.is_final,
+                    func_ref: FuncRef {
+                        unit: unit_id,
+                        func: m.func_id,
+                    },
+                },
+            );
+        }
+
+        let key = normalize_class_name(&bp.name);
+        self.classes.insert(
+            key,
+            ClassDef {
+                name: bp.name,
+                kind: bp.kind,
+                parent: bp.parent,
+                interfaces,
+                properties,
+                static_props,
+                constants,
+                methods,
+            },
+        );
+        Ok(())
+    }
+
+    fn ensure_class_loaded(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        class_name: &[u8],
+        host: &mut dyn Host,
+    ) -> Result<bool, Diagnostic> {
+        let key = normalize_class_name(class_name);
+        if self.classes.contains_key(&key) {
+            return Ok(true);
+        }
+        let loaders = self.autoloaders.clone();
+        for cb in &loaders {
+            self.heap.retain_value(cb);
+        }
+        for cb in loaders {
+            let _ = self.invoke_callable_with_values(
+                frames,
+                cb,
+                vec![Value::Bytes(class_name.to_vec())],
+                host,
+            )?;
+            if self.classes.contains_key(&key) {
+                return Ok(true);
+            }
+        }
+        Ok(self.classes.contains_key(&key))
+    }
+
+    fn invoke_callable_with_values(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        callee: Value,
+        args: Vec<Value>,
+        host: &mut dyn Host,
+    ) -> Result<Value, Diagnostic> {
+        match callee {
+            Value::Closure(cid) => {
+                let target_ref = self.heap.closure(cid).func_ref;
+                let captures = self.heap.closure(cid).captures.clone();
+                let chunk = self.chunk(target_ref).clone();
+                let mut regs = vec![Value::Undefined; chunk.register_count as usize];
+                for (spec_cap, val) in chunk.captures.iter().zip(captures) {
+                    self.heap.retain_value(&val);
+                    regs[spec_cap.slot.0 as usize] = val;
+                }
+                for (param, val) in chunk.params.iter().zip(args) {
+                    regs[param.slot.0 as usize] = val;
+                }
+                self.heap.release_closure(cid);
+                let base_depth = frames.len();
+                frames.push(CallFrame {
+                    func_ref: target_ref,
+                    regs,
+                    pc: 0,
+                    return_dst: None,
+                    called_class: None,
+                    declaring_class: None,
+                    active_generator: None,
+                    ctor_return_obj: None,
+                    is_include: false,
+                    foreach_stack: Vec::new(),
+                    finally_stack: Vec::new(),
+                });
+                let _ = self.run_until_depth(frames, base_depth, host)?;
+                Ok(Value::Null)
+            }
+            Value::Array(arr_id) => {
+                // Support `[ClassNameOrObj, 'methodName']` callables (used by Composer `ClassLoader`!).
+                let first = self.heap.array(arr_id).get(&ArrayKey::Int(0)).cloned();
+                let second = self.heap.array(arr_id).get(&ArrayKey::Int(1)).cloned();
+                self.heap.release_array(arr_id);
+                let (Some(target), Some(mval)) = (first, second) else {
+                    for a in args {
+                        self.heap.release_value(&a);
+                    }
+                    return Ok(Value::Null);
+                };
+                let mname = mval.to_echo_bytes(&self.heap);
+                let mlower: Vec<u8> = mname.iter().map(u8::to_ascii_lowercase).collect();
+                match self.heap.deref_value(&target).clone() {
+                    Value::Object(oid) => {
+                        let cname = self.heap.object(oid).class_name.clone();
+                        let ckey = normalize_class_name(&cname);
+                        if let Some(m) = self
+                            .classes
+                            .get(&ckey)
+                            .and_then(|c| c.methods.get(&mlower).cloned())
+                        {
+                            return self
+                                .invoke_magic_with_values(frames, m, oid, cname, args, host);
+                        }
+                    }
+                    Value::Bytes(cname) => {
+                        let ckey = normalize_class_name(&cname);
+                        if let Some(m) = self
+                            .classes
+                            .get(&ckey)
+                            .and_then(|c| c.methods.get(&mlower).cloned())
+                        {
+                            let chunk = self.chunk(m.func_ref).clone();
+                            let mut regs = vec![Value::Undefined; chunk.register_count as usize];
+                            for (param, val) in chunk.params.iter().zip(args) {
+                                regs[param.slot.0 as usize] = val;
+                            }
+                            let base_depth = frames.len();
+                            frames.push(CallFrame {
+                                func_ref: m.func_ref,
+                                regs,
+                                pc: 0,
+                                return_dst: None,
+                                called_class: Some(cname),
+                                declaring_class: Some(m.owner_class),
+                                active_generator: None,
+                                ctor_return_obj: None,
+                                is_include: false,
+                                foreach_stack: Vec::new(),
+                                finally_stack: Vec::new(),
+                            });
+                            let _ = self.run_until_depth(frames, base_depth, host)?;
+                            return Ok(Value::Null);
+                        }
+                    }
+                    _ => {}
+                }
+                for a in args {
+                    self.heap.release_value(&a);
+                }
+                Ok(Value::Null)
+            }
+            other => {
+                self.heap.release_value(&other);
+                for a in args {
+                    self.heap.release_value(&a);
+                }
+                Ok(Value::Null)
+            }
+        }
+    }
+
+    fn invoke_magic_with_values(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        method: RuntimeMethodDef,
+        oid: ObjectId,
+        called_class: Vec<u8>,
+        args: Vec<Value>,
+        host: &mut dyn Host,
+    ) -> Result<Value, Diagnostic> {
+        let chunk = self.chunk(method.func_ref).clone();
+        let mut regs = vec![Value::Undefined; chunk.register_count as usize];
+        if let Some(ts) = chunk.this_slot {
+            self.heap.retain_object(oid);
+            regs[ts.0 as usize] = Value::Object(oid);
+        }
+        for (param, val) in chunk.params.iter().zip(args) {
+            regs[param.slot.0 as usize] = val;
+        }
+        // Use a dedicated temporary return slot in caller frame if available; else run and drop.
+        let base_depth = frames.len();
+        frames.push(CallFrame {
+            func_ref: method.func_ref,
+            regs,
+            pc: 0,
+            return_dst: None,
+            called_class: Some(called_class),
+            declaring_class: Some(method.owner_class),
+            active_generator: None,
+            ctor_return_obj: None,
+            is_include: false,
+            foreach_stack: Vec::new(),
+            finally_stack: Vec::new(),
+        });
+        let _ = self.run_until_depth(frames, base_depth, host)?;
+        Ok(Value::Null)
+    }
+
+    fn resolve_runtime_class_keyword(&self, frames: &[CallFrame], raw: &[u8]) -> Vec<u8> {
+        if raw.eq_ignore_ascii_case(b"self") {
+            return frames
+                .last()
+                .and_then(|f| f.declaring_class.clone())
+                .unwrap_or_else(|| raw.to_vec());
+        }
+        if raw.eq_ignore_ascii_case(b"static") {
+            return frames
+                .last()
+                .and_then(|f| f.called_class.clone())
+                .unwrap_or_else(|| raw.to_vec());
+        }
+        if raw.eq_ignore_ascii_case(b"parent")
+            && let Some(decl) = frames.last().and_then(|f| f.declaring_class.as_ref())
+            && let Some(cdef) = self.classes.get(&normalize_class_name(decl))
+            && let Some(p) = &cdef.parent
+        {
+            return p.clone();
+        }
+        raw.strip_prefix(b"\\").unwrap_or(raw).to_vec()
+    }
+
+    fn current_this_object(&self, frames: &[CallFrame]) -> Option<ObjectId> {
+        let f = frames.last()?;
+        let ts = self.chunk(f.func_ref).this_slot?;
+        match self.heap.deref_value(&f.regs[ts.0 as usize]) {
+            Value::Object(oid) => Some(*oid),
+            _ => None,
+        }
+    }
+
+    fn find_prop_def(&self, ckey: &str, prop_name: &[u8]) -> Option<RuntimePropDef> {
+        self.classes
+            .get(ckey)
+            .and_then(|c| c.properties.iter().find(|p| p.name == prop_name).cloned())
+    }
+
+    fn can_access(&self, frames: &[CallFrame], owner_class: &[u8], vis: Visibility) -> bool {
+        match vis {
+            Visibility::Public => true,
+            Visibility::Private => frames
+                .last()
+                .and_then(|f| f.declaring_class.as_ref())
+                .is_some_and(|cur| cur.eq_ignore_ascii_case(owner_class)),
+            Visibility::Protected => frames
+                .last()
+                .and_then(|f| f.declaring_class.as_ref())
+                .is_some_and(|cur| {
+                    self.class_is_instance_of(cur, owner_class)
+                        || self.class_is_instance_of(owner_class, cur)
+                }),
+        }
+    }
+
+    fn class_is_instance_of(&self, actual: &[u8], target: &[u8]) -> bool {
+        if normalize_class_name(actual) == normalize_class_name(target) {
+            return true;
+        }
+        let target_key = normalize_class_name(target);
+        let mut cur_key = normalize_class_name(actual);
+        let mut guard = 0;
+        while let Some(cdef) = self.classes.get(&cur_key) {
+            guard += 1;
+            if guard > 64 {
+                break;
+            }
+            if cdef
+                .interfaces
+                .iter()
+                .any(|i| normalize_class_name(i) == target_key)
+            {
+                return true;
+            }
+            match &cdef.parent {
+                Some(p) => {
+                    let pk = normalize_class_name(p);
+                    if pk == target_key {
+                        return true;
+                    }
+                    cur_key = pk;
+                }
+                None => break,
+            }
+        }
+        false
+    }
+
+    fn resolve_include_path(&self, unit_id: UnitId, raw: &str) -> PathBuf {
+        let p = Path::new(raw);
+        if p.is_absolute() {
+            return p.to_path_buf();
+        }
+        if let Some(cur_file) = &self.units[unit_id.0].source_path
+            && let Some(dir) = cur_file.parent()
+        {
+            let candidate = dir.join(p);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        p.to_path_buf()
     }
 
     // --- Frame & Heap Helpers ---
 
+    fn const_bytes(&self, unit_id: UnitId, cid: crate::bytecode::ConstId) -> &[u8] {
+        match &self.units[unit_id.0].constants[cid.0 as usize] {
+            Constant::Bytes(b) => b.as_slice(),
+            _ => b"",
+        }
+    }
+
+    fn alloc_exc(
+        &mut self,
+        class_name: &[u8],
+        message: String,
+        unit_id: UnitId,
+        line: Option<u32>,
+    ) -> ExceptionId {
+        self.heap.alloc_exception(ExceptionObject {
+            class_name: class_name.to_vec(),
+            message: message.into_bytes(),
+            file: self.units[unit_id.0].source_path.clone(),
+            line: line.unwrap_or(0),
+        })
+    }
+
     fn release_frame(&mut self, frame: CallFrame) {
         for fs in frame.foreach_stack {
-            self.heap.release_array(fs.array_id);
+            match fs {
+                ForeachTarget::Array { array_id, .. } => self.heap.release_array(array_id),
+                ForeachTarget::Generator { gen_id, .. } => self.heap.release_generator(gen_id),
+            }
         }
         for pa in frame.finally_stack {
             match pa {
                 PendingAction::Return(v) => self.heap.release_value(&v),
                 PendingAction::Throw(e) => self.heap.release_exception(e),
+                PendingAction::GeneratorClose => {}
             }
         }
         for v in frame.regs {
@@ -873,8 +2738,6 @@ impl Vm {
         self.heap.release_value(&old);
     }
 
-    /// Assign a dereferenced value by-value to a local variable slot.
-    /// If the slot holds a `Value::Ref(rid)`, mutates the shared reference cell!
     fn assign_var_slot(&mut self, frames: &mut [CallFrame], slot: Reg, val: Value) {
         let existing_ref = match frames.last().unwrap().regs[slot.0 as usize] {
             Value::Ref(rid) => Some(rid),
@@ -887,7 +2750,6 @@ impl Vm {
         }
     }
 
-    /// Ensure a local variable slot contains a `Value::Ref(rid)` and return its `RefId`.
     fn ensure_var_ref(&mut self, frames: &mut [CallFrame], slot: Reg) -> RefId {
         if let Value::Ref(rid) = frames.last().unwrap().regs[slot.0 as usize] {
             return rid;
@@ -928,8 +2790,6 @@ impl Vm {
                     if self.heap.array_refcount(id) == 1 {
                         id
                     } else {
-                        // Retain `id` once so `separate_array` releases our temp retain and
-                        // `set_ref_val` cleanly releases the ref cell's own reference.
                         self.heap.retain_array(id);
                         let sep = self.heap.separate_array(id);
                         self.heap.set_ref_val(rid, Value::Array(sep));
@@ -951,7 +2811,6 @@ impl Vm {
         }
     }
 
-    /// Separate intermediate arrays along `keys[..len-1]` (or all `keys` when `append=true`).
     fn walk_writable_array(&mut self, mut cur: ArrayId, keys: &[ArrayKey]) -> ArrayId {
         for key in keys {
             let next = self.heap.array(cur).get(key).cloned();
@@ -1125,7 +2984,6 @@ impl Vm {
         if keys.is_empty() {
             return;
         }
-        // Only separate if the base is actually an array.
         if !matches!(
             self.heap
                 .deref_value(&frames.last().unwrap().regs[base_slot.0 as usize]),
@@ -1145,31 +3003,38 @@ impl Vm {
     fn push_user_call(
         &mut self,
         frames: &mut Vec<CallFrame>,
-        program: &Program,
-        target_fn: FuncId,
+        target_ref: FuncRef,
         closure_id: Option<crate::heap::ClosureId>,
+        this_obj: Option<ObjectId>,
+        called_class: Option<Vec<u8>>,
+        declaring_class: Option<Vec<u8>>,
+        ctor_return_obj: Option<ObjectId>,
         spec: &CallSpec,
+        caller_unit: UnitId,
         return_dst: Reg,
         caller_strict: bool,
         line: Option<u32>,
     ) -> Result<(), ExceptionId> {
         if frames.len() >= self.budget.max_call_depth {
-            return Err(self.heap.alloc_exception(ExceptionObject {
-                class_name: b"Error".to_vec(),
-                message: format!(
+            return Err(self.alloc_exc(
+                b"Error",
+                format!(
                     "Maximum call stack depth ({}) exceeded",
                     self.budget.max_call_depth
-                )
-                .into_bytes(),
-                file: program.source_path.clone(),
-                line: line.unwrap_or(0),
-            }));
+                ),
+                caller_unit,
+                line,
+            ));
         }
 
-        let callee = &program.functions[target_fn.0 as usize];
+        let callee = self.chunk(target_ref).clone();
         let mut new_regs = vec![Value::Undefined; callee.register_count as usize];
 
-        // Bind closure `use (...)` captures.
+        if let (Some(ts), Some(oid)) = (callee.this_slot, this_obj) {
+            self.heap.retain_object(oid);
+            new_regs[ts.0 as usize] = Value::Object(oid);
+        }
+
         if let Some(cid) = closure_id {
             let captured = self.heap.closure(cid).captures.clone();
             for (spec_cap, val) in callee.captures.iter().zip(captured) {
@@ -1178,7 +3043,6 @@ impl Vm {
             }
         }
 
-        // Bind positional & named arguments.
         let mut bound: Vec<Option<usize>> = vec![None; callee.params.len()];
         let mut variadic_extra: Vec<(Option<Vec<u8>>, usize)> = Vec::new();
         let variadic_idx = callee.params.iter().position(|p| p.variadic);
@@ -1186,43 +3050,38 @@ impl Vm {
 
         for (arg_i, arg) in spec.args.iter().enumerate() {
             if let Some(name_const) = arg.name {
-                let arg_name = match &program.constants[name_const.0 as usize] {
-                    Constant::Bytes(b) => b.as_slice(),
-                    _ => b"",
-                };
+                let arg_name = self.const_bytes(caller_unit, name_const).to_vec();
                 if let Some(p_idx) = callee.params.iter().position(|p| p.name == arg_name) {
                     if bound[p_idx].is_some() {
                         for r in new_regs {
                             self.heap.release_value(&r);
                         }
-                        return Err(self.heap.alloc_exception(ExceptionObject {
-                            class_name: b"Error".to_vec(),
-                            message: format!(
+                        return Err(self.alloc_exc(
+                            b"Error",
+                            format!(
                                 "Named parameter ${} overwrites previous argument",
-                                String::from_utf8_lossy(arg_name)
-                            )
-                            .into_bytes(),
-                            file: program.source_path.clone(),
-                            line: line.unwrap_or(0),
-                        }));
+                                String::from_utf8_lossy(&arg_name)
+                            ),
+                            caller_unit,
+                            line,
+                        ));
                     }
                     bound[p_idx] = Some(arg_i);
                 } else if variadic_idx.is_some() {
-                    variadic_extra.push((Some(arg_name.to_vec()), arg_i));
+                    variadic_extra.push((Some(arg_name), arg_i));
                 } else {
                     for r in new_regs {
                         self.heap.release_value(&r);
                     }
-                    return Err(self.heap.alloc_exception(ExceptionObject {
-                        class_name: b"Error".to_vec(),
-                        message: format!(
+                    return Err(self.alloc_exc(
+                        b"Error",
+                        format!(
                             "Unknown named parameter ${}",
-                            String::from_utf8_lossy(arg_name)
-                        )
-                        .into_bytes(),
-                        file: program.source_path.clone(),
-                        line: line.unwrap_or(0),
-                    }));
+                            String::from_utf8_lossy(&arg_name)
+                        ),
+                        caller_unit,
+                        line,
+                    ));
                 }
             } else if Some(pos_idx) == variadic_idx {
                 variadic_extra.push((None, arg_i));
@@ -1232,7 +3091,6 @@ impl Vm {
             }
         }
 
-        // Materialize parameters with defaults and strict/coercive type checks.
         for (p_idx, param) in callee.params.iter().enumerate() {
             if param.variadic {
                 let mut arr = PhpArray::new();
@@ -1254,18 +3112,17 @@ impl Vm {
                                 for r in new_regs {
                                     self.heap.release_value(&r);
                                 }
-                                return Err(self.heap.alloc_exception(ExceptionObject {
-                                    class_name: b"TypeError".to_vec(),
-                                    message: format!(
+                                return Err(self.alloc_exc(
+                                    b"TypeError",
+                                    format!(
                                         "{}(): Argument #{} (${}) {msg}",
                                         String::from_utf8_lossy(&callee.name),
                                         p_idx + 1,
                                         String::from_utf8_lossy(&param.name)
-                                    )
-                                    .into_bytes(),
-                                    file: program.source_path.clone(),
-                                    line: line.unwrap_or(0),
-                                }));
+                                    ),
+                                    caller_unit,
+                                    line,
+                                ));
                             }
                         }
                     } else {
@@ -1294,12 +3151,12 @@ impl Vm {
                     for r in new_regs {
                         self.heap.release_value(&r);
                     }
-                    return Err(self.heap.alloc_exception(ExceptionObject {
-                        class_name: b"Error".to_vec(),
-                        message: b"Cannot pass non-variable by reference".to_vec(),
-                        file: program.source_path.clone(),
-                        line: line.unwrap_or(0),
-                    }));
+                    return Err(self.alloc_exc(
+                        b"Error",
+                        "Cannot pass non-variable by reference".to_string(),
+                        caller_unit,
+                        line,
+                    ));
                 }
 
                 let raw = self.read_deref(frames, arg.reg);
@@ -1315,18 +3172,17 @@ impl Vm {
                             for r in new_regs {
                                 self.heap.release_value(&r);
                             }
-                            return Err(self.heap.alloc_exception(ExceptionObject {
-                                class_name: b"TypeError".to_vec(),
-                                message: format!(
+                            return Err(self.alloc_exc(
+                                b"TypeError",
+                                format!(
                                     "{}(): Argument #{} (${}) {msg}",
                                     String::from_utf8_lossy(&callee.name),
                                     p_idx + 1,
                                     String::from_utf8_lossy(&param.name)
-                                )
-                                .into_bytes(),
-                                file: program.source_path.clone(),
-                                line: line.unwrap_or(0),
-                            }));
+                                ),
+                                caller_unit,
+                                line,
+                            ));
                         }
                     }
                 } else {
@@ -1334,29 +3190,50 @@ impl Vm {
                 };
                 new_regs[param.slot.0 as usize] = val;
             } else if let Some(def_c) = param.default_const {
-                new_regs[param.slot.0 as usize] = program.constants[def_c.0 as usize].to_value();
+                new_regs[param.slot.0 as usize] =
+                    self.units[target_ref.unit.0].constants[def_c.0 as usize].to_value();
             } else {
                 for r in new_regs {
                     self.heap.release_value(&r);
                 }
-                return Err(self.heap.alloc_exception(ExceptionObject {
-                    class_name: b"ArgumentCountError".to_vec(),
-                    message: format!(
+                return Err(self.alloc_exc(
+                    b"ArgumentCountError",
+                    format!(
                         "Too few arguments to function {}()",
                         String::from_utf8_lossy(&callee.name)
-                    )
-                    .into_bytes(),
-                    file: program.source_path.clone(),
-                    line: line.unwrap_or(0),
-                }));
+                    ),
+                    caller_unit,
+                    line,
+                ));
             }
         }
 
+        if callee.is_generator {
+            let gid = self.heap.alloc_generator(GeneratorObject {
+                func_ref: target_ref,
+                regs: new_regs,
+                pc: 0,
+                status: GeneratorStatus::Created,
+                current_key: Value::Null,
+                current_val: Value::Null,
+                return_val: Value::Null,
+                next_int_key: 0,
+                yield_dst: None,
+            });
+            self.write_temp(frames, return_dst, Value::Generator(gid));
+            return Ok(());
+        }
+
         frames.push(CallFrame {
-            func_id: target_fn,
+            func_ref: target_ref,
             regs: new_regs,
             pc: 0,
             return_dst: Some(return_dst),
+            called_class,
+            declaring_class,
+            active_generator: None,
+            ctor_return_obj,
+            is_include: false,
             foreach_stack: Vec::new(),
             finally_stack: Vec::new(),
         });
@@ -1366,19 +3243,19 @@ impl Vm {
     fn throw_exception(
         &mut self,
         frames: &mut Vec<CallFrame>,
-        program: &Program,
         exc_id: ExceptionId,
         mut throw_pc: usize,
+        stop_depth: usize,
     ) -> Result<(), Diagnostic> {
         let thrown_class = self.heap.exception(exc_id).class_name.clone();
 
-        while let Some(frame) = frames.last_mut() {
-            let chunk = &program.functions[frame.func_id.0 as usize];
+        while frames.len() > stop_depth {
+            let func_ref = frames.last().unwrap().func_ref;
+            let regions = self.chunk(func_ref).exception_regions.clone();
+            let frame = frames.last_mut().unwrap();
 
-            // Search regions from innermost to outermost (compiler emits inner regions first).
-            for region in &chunk.exception_regions {
+            for region in &regions {
                 let pc32 = throw_pc as u32;
-                // 1. Inside `try` body: check `catch` handlers first, then `finally`.
                 if pc32 >= region.try_start && pc32 < region.try_end {
                     for catch in &region.catches {
                         if exception_matches_catch(&thrown_class, &catch.class_name) {
@@ -1401,7 +3278,6 @@ impl Vm {
                         return Ok(());
                     }
                 }
-                // 2. Inside a `catch` block of a region that also has a `finally`: run `finally`!
                 if let Some(ft) = region.finally_target
                     && pc32 >= region.try_end
                     && pc32 < ft
@@ -1412,7 +3288,6 @@ impl Vm {
                 }
             }
 
-            // No handler in this frame: unwind to caller.
             let popped = frames.pop().expect("active frame");
             self.release_frame(popped);
             if let Some(caller) = frames.last() {
@@ -1420,7 +3295,6 @@ impl Vm {
             }
         }
 
-        // Uncaught exception at top level.
         let exc = self.heap.exception(exc_id).clone();
         self.heap.release_exception(exc_id);
         Err(Diagnostic::runtime_error(
@@ -1429,7 +3303,7 @@ impl Vm {
                 String::from_utf8_lossy(&exc.class_name),
                 String::from_utf8_lossy(&exc.message)
             ),
-            exc.file.or_else(|| program.source_path.clone()),
+            exc.file,
             Some(exc.line),
         ))
     }
@@ -1437,95 +3311,426 @@ impl Vm {
     fn alloc_value_error(
         &mut self,
         err: ValueError,
-        program: &Program,
+        unit_id: UnitId,
         line: Option<u32>,
     ) -> ExceptionId {
         let msg = match err {
-            ValueError::DivisionByZero => b"Division by zero".to_vec(),
-            ValueError::ModuloByZero => b"Modulo by zero".to_vec(),
+            ValueError::DivisionByZero => "Division by zero",
+            ValueError::ModuloByZero => "Modulo by zero",
         };
-        self.heap.alloc_exception(ExceptionObject {
-            class_name: b"DivisionByZeroError".to_vec(),
-            message: msg,
-            file: program.source_path.clone(),
-            line: line.unwrap_or(0),
-        })
+        self.alloc_exc(b"DivisionByZeroError", msg.to_string(), unit_id, line)
     }
 
     fn invoke_builtin(
         &mut self,
         name: &[u8],
         spec: &CallSpec,
-        frames: &[CallFrame],
+        frames: &mut Vec<CallFrame>,
         host: &mut dyn Host,
-        program: &Program,
+        unit_id: UnitId,
         line: Option<u32>,
     ) -> Result<Value, Diagnostic> {
-        if name.eq_ignore_ascii_case(b"var_dump") {
-            for arg in &spec.args {
-                let val = &frames.last().unwrap().regs[arg.reg.0 as usize];
-                let bytes = val.var_dump_bytes(&self.heap);
-                host.write_stdout(&bytes).map_err(|err| {
-                    Diagnostic::runtime_error(
-                        format!("stdout write error: {err}"),
-                        program.source_path.clone(),
-                        line,
-                    )
-                })?;
+        let lower: Vec<u8> = name.iter().map(u8::to_ascii_lowercase).collect();
+        match lower.as_slice() {
+            b"var_dump" => {
+                for arg in &spec.args {
+                    let val = &frames.last().unwrap().regs[arg.reg.0 as usize];
+                    let bytes = val.var_dump_bytes(&self.heap);
+                    host.write_stdout(&bytes).map_err(|err| {
+                        Diagnostic::runtime_error(
+                            format!("stdout write error: {err}"),
+                            self.units[unit_id.0].source_path.clone(),
+                            line,
+                        )
+                    })?;
+                }
+                Ok(Value::Null)
             }
-            return Ok(Value::Null);
-        }
-        if name.eq_ignore_ascii_case(b"print_r") {
-            if let Some(first) = spec.args.first() {
-                let val = &frames.last().unwrap().regs[first.reg.0 as usize];
-                let bytes = val.print_r_bytes(&self.heap);
-                let return_str = spec.args.get(1).is_some_and(|a| {
+            b"print_r" => {
+                if let Some(first) = spec.args.first() {
+                    let val = &frames.last().unwrap().regs[first.reg.0 as usize];
+                    let bytes = val.print_r_bytes(&self.heap);
+                    let return_str = spec.args.get(1).is_some_and(|a| {
+                        frames.last().unwrap().regs[a.reg.0 as usize].to_bool(&self.heap)
+                    });
+                    if return_str {
+                        return Ok(Value::Bytes(bytes));
+                    }
+                    host.write_stdout(&bytes).map_err(|err| {
+                        Diagnostic::runtime_error(
+                            format!("stdout write error: {err}"),
+                            self.units[unit_id.0].source_path.clone(),
+                            line,
+                        )
+                    })?;
+                }
+                Ok(Value::Bool(true))
+            }
+            b"spl_autoload_register" => {
+                if let Some(first) = spec.args.first() {
+                    let cb = self.read_deref(frames, first.reg);
+                    self.autoloaders.push(cb);
+                }
+                Ok(Value::Bool(true))
+            }
+            b"gc_collect_cycles" => {
+                let collected = self.run_cycle_gc(frames, host)?;
+                Ok(Value::Int(collected as i64))
+            }
+            b"class_exists" | b"interface_exists" => {
+                let cname = spec
+                    .args
+                    .first()
+                    .map(|a| {
+                        frames.last().unwrap().regs[a.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let autoload = spec.args.get(1).is_none_or(|a| {
                     frames.last().unwrap().regs[a.reg.0 as usize].to_bool(&self.heap)
                 });
-                if return_str {
-                    return Ok(Value::Bytes(bytes));
-                }
-                host.write_stdout(&bytes).map_err(|err| {
-                    Diagnostic::runtime_error(
-                        format!("stdout write error: {err}"),
-                        program.source_path.clone(),
-                        line,
-                    )
-                })?;
+                let found = if autoload {
+                    self.ensure_class_loaded(frames, &cname, host)?
+                } else {
+                    self.classes.contains_key(&normalize_class_name(&cname))
+                };
+                Ok(Value::Bool(found))
             }
-            return Ok(Value::Bool(true));
-        }
-        if name.eq_ignore_ascii_case(b"count") {
-            let count = if let Some(first) = spec.args.first() {
-                match self
-                    .heap
-                    .deref_value(&frames.last().unwrap().regs[first.reg.0 as usize])
-                {
-                    Value::Array(id) => self.heap.array(*id).len() as i64,
-                    _ => 1,
+            b"count" => {
+                let count = if let Some(first) = spec.args.first() {
+                    match self
+                        .heap
+                        .deref_value(&frames.last().unwrap().regs[first.reg.0 as usize])
+                    {
+                        Value::Array(id) => self.heap.array(*id).len() as i64,
+                        _ => 1,
+                    }
+                } else {
+                    0
+                };
+                Ok(Value::Int(count))
+            }
+            b"strlen" => {
+                let len = spec.args.first().map_or(0, |a| {
+                    frames.last().unwrap().regs[a.reg.0 as usize]
+                        .to_echo_bytes(&self.heap)
+                        .len() as i64
+                });
+                Ok(Value::Int(len))
+            }
+            b"str_replace" => {
+                let search = spec
+                    .args
+                    .first()
+                    .map(|a| {
+                        frames.last().unwrap().regs[a.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let replace = spec
+                    .args
+                    .get(1)
+                    .map(|a| {
+                        frames.last().unwrap().regs[a.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let subject = spec
+                    .args
+                    .get(2)
+                    .map(|a| {
+                        frames.last().unwrap().regs[a.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                Ok(Value::Bytes(replace_bytes(&subject, &search, &replace)))
+            }
+            b"strncmp" => {
+                let a = spec
+                    .args
+                    .first()
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let b = spec
+                    .args
+                    .get(1)
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let n = spec
+                    .args
+                    .get(2)
+                    .map_or(0, |x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_int(&self.heap)
+                    })
+                    .max(0) as usize;
+                let sa = &a[..a.len().min(n)];
+                let sb = &b[..b.len().min(n)];
+                let cmp = match sa.cmp(sb) {
+                    Ordering::Less => -1,
+                    Ordering::Equal => 0,
+                    Ordering::Greater => 1,
+                };
+                Ok(Value::Int(cmp))
+            }
+            b"substr" => {
+                let s = spec
+                    .args
+                    .first()
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let offset = spec.args.get(1).map_or(0, |x| {
+                    frames.last().unwrap().regs[x.reg.0 as usize].to_int(&self.heap)
+                });
+                let len_opt = spec
+                    .args
+                    .get(2)
+                    .map(|x| frames.last().unwrap().regs[x.reg.0 as usize].to_int(&self.heap));
+                let slen = s.len() as i64;
+                let start = if offset < 0 {
+                    (slen + offset).max(0) as usize
+                } else {
+                    (offset as usize).min(s.len())
+                };
+                let end = match len_opt {
+                    None => s.len(),
+                    Some(l) if l < 0 => (slen + l).max(start as i64) as usize,
+                    Some(l) => (start + l as usize).min(s.len()),
+                };
+                Ok(Value::Bytes(s[start..end].to_vec()))
+            }
+            b"ltrim" => {
+                let s = spec
+                    .args
+                    .first()
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let chars = spec
+                    .args
+                    .get(1)
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_else(|| b" \t\n\r\x00\x0b".to_vec());
+                let start = s.iter().position(|b| !chars.contains(b)).unwrap_or(s.len());
+                Ok(Value::Bytes(s[start..].to_vec()))
+            }
+            b"rtrim" => {
+                let s = spec
+                    .args
+                    .first()
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let chars = spec
+                    .args
+                    .get(1)
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_else(|| b" \t\n\r\x00\x0b".to_vec());
+                let end = s
+                    .iter()
+                    .rposition(|b| !chars.contains(b))
+                    .map_or(0, |i| i + 1);
+                Ok(Value::Bytes(s[..end].to_vec()))
+            }
+            b"trim" => {
+                let s = spec
+                    .args
+                    .first()
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let chars = spec
+                    .args
+                    .get(1)
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_else(|| b" \t\n\r\x00\x0b".to_vec());
+                let start = s.iter().position(|b| !chars.contains(b)).unwrap_or(s.len());
+                let end = s[start..]
+                    .iter()
+                    .rposition(|b| !chars.contains(b))
+                    .map_or(start, |i| start + i + 1);
+                Ok(Value::Bytes(s[start..end].to_vec()))
+            }
+            b"file_exists" => {
+                let p = spec
+                    .args
+                    .first()
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let path = String::from_utf8_lossy(&p);
+                Ok(Value::Bool(Path::new(path.as_ref()).exists()))
+            }
+            b"is_file" => {
+                let p = spec
+                    .args
+                    .first()
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let path = String::from_utf8_lossy(&p);
+                Ok(Value::Bool(Path::new(path.as_ref()).is_file()))
+            }
+            b"dirname" => {
+                let p = spec
+                    .args
+                    .first()
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let levels = spec
+                    .args
+                    .get(1)
+                    .map_or(1, |x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_int(&self.heap)
+                    })
+                    .max(1);
+                let mut cur = PathBuf::from(String::from_utf8_lossy(&p).into_owned());
+                for _ in 0..levels {
+                    if let Some(parent) = cur.parent() {
+                        cur = if parent.as_os_str().is_empty() {
+                            PathBuf::from(".")
+                        } else {
+                            parent.to_path_buf()
+                        };
+                    }
                 }
-            } else {
-                0
-            };
-            return Ok(Value::Int(count));
+                Ok(Value::Bytes(
+                    cur.to_string_lossy().into_owned().into_bytes(),
+                ))
+            }
+            b"define" => {
+                let cname = spec
+                    .args
+                    .first()
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let val = spec
+                    .args
+                    .get(1)
+                    .map_or(Value::Null, |x| self.read_deref(frames, x.reg));
+                if let Some(old) = self.constants.insert(cname, val) {
+                    self.heap.release_value(&old);
+                }
+                Ok(Value::Bool(true))
+            }
+            b"defined" => {
+                let cname = spec
+                    .args
+                    .first()
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                Ok(Value::Bool(self.constants.contains_key(&cname)))
+            }
+            b"array_key_exists" => {
+                let key = spec
+                    .args
+                    .first()
+                    .map_or(Value::Null, |x| self.read_deref(frames, x.reg));
+                let arr_val = spec
+                    .args
+                    .get(1)
+                    .map_or(Value::Null, |x| self.read_deref(frames, x.reg));
+                let found = if let Value::Array(id) = arr_val {
+                    let k = ArrayKey::from_value(&key);
+                    self.heap.array(id).get(&k).is_some()
+                } else {
+                    false
+                };
+                self.heap.release_value(&key);
+                self.heap.release_value(&arr_val);
+                Ok(Value::Bool(found))
+            }
+            b"is_array" => Ok(Value::Bool(spec.args.first().is_some_and(|x| {
+                matches!(
+                    self.heap
+                        .deref_value(&frames.last().unwrap().regs[x.reg.0 as usize]),
+                    Value::Array(_)
+                )
+            }))),
+            b"is_string" => Ok(Value::Bool(spec.args.first().is_some_and(|x| {
+                matches!(
+                    self.heap
+                        .deref_value(&frames.last().unwrap().regs[x.reg.0 as usize]),
+                    Value::Bytes(_)
+                )
+            }))),
+            b"is_int" => Ok(Value::Bool(spec.args.first().is_some_and(|x| {
+                matches!(
+                    self.heap
+                        .deref_value(&frames.last().unwrap().regs[x.reg.0 as usize]),
+                    Value::Int(_)
+                )
+            }))),
+            b"is_null" => Ok(Value::Bool(spec.args.first().is_some_and(|x| {
+                matches!(
+                    self.heap
+                        .deref_value(&frames.last().unwrap().regs[x.reg.0 as usize]),
+                    Value::Null | Value::Undefined
+                )
+            }))),
+            b"str_starts_with" => {
+                let hay = spec
+                    .args
+                    .first()
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let needle = spec
+                    .args
+                    .get(1)
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                Ok(Value::Bool(hay.starts_with(&needle)))
+            }
+            b"str_contains" => {
+                let hay = spec
+                    .args
+                    .first()
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let needle = spec
+                    .args
+                    .get(1)
+                    .map(|x| {
+                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
+                    })
+                    .unwrap_or_default();
+                let found =
+                    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle.as_slice());
+                Ok(Value::Bool(found))
+            }
+            _ => Err(Diagnostic::runtime_error(
+                format!(
+                    "Uncaught Error: Call to undefined function {}()",
+                    String::from_utf8_lossy(name)
+                ),
+                self.units[unit_id.0].source_path.clone(),
+                line,
+            )),
         }
-        if name.eq_ignore_ascii_case(b"strlen") {
-            let len = if let Some(first) = spec.args.first() {
-                let v = &frames.last().unwrap().regs[first.reg.0 as usize];
-                v.to_echo_bytes(&self.heap).len() as i64
-            } else {
-                0
-            };
-            return Ok(Value::Int(len));
-        }
-        Err(Diagnostic::runtime_error(
-            format!(
-                "Uncaught Error: Call to undefined function {}()",
-                String::from_utf8_lossy(name)
-            ),
-            program.source_path.clone(),
-            line,
-        ))
     }
 }
 
@@ -1540,4 +3745,37 @@ fn find_enclosing_finally(chunk: &FunctionChunk, instr_pc: usize) -> Option<u32>
         }
     }
     None
+}
+
+fn is_builtin_exception_class(name: &[u8]) -> bool {
+    matches!(
+        normalize_class_name(name).as_str(),
+        "exception"
+            | "runtimeexception"
+            | "invalidargumentexception"
+            | "error"
+            | "typeerror"
+            | "valueerror"
+            | "arithmeticerror"
+            | "divisionbyzeroerror"
+            | "argumentcounterror"
+    )
+}
+
+fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
+    if needle.is_empty() {
+        return haystack.to_vec();
+    }
+    let mut out = Vec::with_capacity(haystack.len());
+    let mut i = 0;
+    while i < haystack.len() {
+        if haystack[i..].starts_with(needle) {
+            out.extend_from_slice(replacement);
+            i += needle.len();
+        } else {
+            out.push(haystack[i]);
+            i += 1;
+        }
+    }
+    out
 }

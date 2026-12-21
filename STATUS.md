@@ -2,28 +2,26 @@
 
 ## Resume Context
 
-- **Active milestone:** H3 complete — ready to begin **H4 (Objects, Namespaces, Autoload, Files, Generators & Cycle GC)**
+- **Active milestone:** H4 complete — starting **H5 (Modern PHP 8.5, Reflection, Attributes, SPL, Streams & CLI Apps)**
 - **Session date:** 2026-12-21
-- **Last verified commit:** Pending H3 closure commit (prior commit: `738691c`)
+- **Last verified commit:** Pending H4 closure commit (prior commit: `50b5e55`)
 - **What works (with evidence):**
-  - **Stage 3 differential parity:** `16 of 16 PASS` against pinned PHP `8.5.14` (`reports/h3-stage3-release.json`), covering ordered arrays (`"8"` vs `"08"`, negative keys, next free int key), nested CoW separation, preserved inner `&` aliases on container copy (`9298`), `foreach` by-ref + by-value alias behavior, closures (`use (&$x)`), named arguments, default params, variadics, `declare(strict_types=1)`, `TypeError`, and `try`/`catch`/`finally` deferred returns.
-  - **Official `php-src` PHPT (`190cfe4561e2cb241c255bb77e81eb51312faf2b`):** `10 of 10 PASS` via strict partial `TEST/FILE/EXPECT` runner (`reports/h3-phpt-lang.json`: `tests/lang/001`–`006`, `009`, `010`, `012`, `array_shortcut_001`).
-  - **Zero-leak memory pressure verified:** 2,000 iterations of nested CoW arrays + `&` aliases reclaim down to `0` live arrays and `0` live refs (`tests/h3_data_and_functions.rs`).
-  - All Rust tests (`22/22` debug & release), comparator self-tests (`9/9`), and PHPT adapter tests (`5/5`) green under `#![forbid(unsafe_code)]` and `clippy -D warnings`.
-- **Pending difference / objective:** Begin **H4** (`4_17_identity.php`, `4_18_destructor.php`, `4_19_autoload.php`, `4_20_generator.php` + separate feature-family suites + cycle GC + PSR-4 autoload library running without Zend).
+  - **Stage 4 differential parity:** **`20 of 20 PASS`** against pinned PHP `8.5.14` (`reports/h4-stage4-release.json`), completing the entire initial 20-case staged suite (`1_01`–`4_20`) with zero issues.
+  - **Official `php-src` PHPT (`190cfe4561e2cb241c255bb77e81eb51312faf2b`):** `10 of 10 PASS`.
+  - **OOP, Memory & Loading verified (`tests/h4_objects_and_loading.rs`):** object identity (`===`), `clone` + `__clone`, inheritance, interfaces, traits, `self`/`parent`/`static` (LSB), `public`/`protected`/`private` visibility enforcement, deterministic refcount-triggered `__destruct()`, mark-and-sweep cycle GC (`gc_collect_cycles()`), `WeakReference`, namespaces + `use` FQN resolution, `include`/`require`/`_once`, `spl_autoload_register`, suspendable generators (`yield`, `send`, `finally` on `unset`), and a real PSR-4 autoload mini-library running without Zend.
+  - All Rust tests (`26/26` debug & release), comparator self-tests (`9/9`), and PHPT adapter tests (`5/5`) green under `#![forbid(unsafe_code)]`, `clippy -D warnings`, and zero external runtime crates.
+- **Pending difference / objective:** Begin **H5** — Reflection (`ReflectionClass`, `ReflectionMethod`, `ReflectionParameter`, `ReflectionProperty`, `ReflectionNamedType`), attributes (`#[...]`), modern PHP 8.x/8.5 types (enums, readonly, union types, constructor promotion, `match`, `??`, arrow functions `fn`), SPL, streams, JSON, PCRE, official `run-tests.php` integration, CLI/DI apps, and Composer/Artisan compatibility audit.
 - **Exact reproduction command (from repo root):**
   ```bash
   cargo fmt --all -- --check && \
   cargo clippy --workspace --all-targets --locked -- -D warnings && \
   cargo test --workspace --release --locked && \
-  python3 tools/compat/compare.py --php .local/php-8.5.14/bin/php --engine target/release/phpx --stage 3 && \
-  python3 tools/compat/phpt.py --php .local/php-8.5.14/bin/php --engine target/release/phpx --root .local/build/php-8.5.14 --manifest tools/compat/phpt_h3_manifest.txt
+  python3 tools/compat/compare.py --php .local/php-8.5.14/bin/php --engine target/release/phpx --stage 4
   ```
-- **Next single-session task:** H4.1 — implement classes, typed properties, object handles (`ObjectId`), `new`, `->`, `clone`, object identity (`===`), and deterministic refcount-triggered `__destruct()` (`4_17_identity.php`, `4_18_destructor.php`).
 
 ## Reference Execution Manifest
 
 - **Reference PHP CLI:** `PHP 8.5.14 (cli)` · SHA-256 `20b0ccb22d91001b18ce1616d10160ca186d2f435ad09746cfeac0555c25ba86`
 - **php-src commit:** `190cfe4561e2cb241c255bb77e81eb51312faf2b` (tag `php-8.5.14`)
 - **Rust toolchain & candidate build:** `rustc 1.97.1` / `cargo 1.97.1` · `phpx 0.1.0-alpha.0` (`--release --locked`, `#![forbid(unsafe_code)]`)
-- **Latest compatibility reports:** `reports/h3-stage3-release.json` (**16 of 16 PASS**), `reports/h3-phpt-lang.json` (**10 of 10 PASS**)
+- **Latest compatibility reports:** `reports/h4-stage4-release.json` (**20 of 20 PASS**), `reports/h3-phpt-lang.json` (**10 of 10 PASS**)

@@ -8,6 +8,13 @@ pub struct Token {
     pub span: Span,
 }
 
+/// Piece of an interpolated double-quoted string (`"Hello, {$name}!"`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum StringPart {
+    Literal(Vec<u8>),
+    Var(Vec<u8>),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum TokenKind {
     InlineHtml(Vec<u8>),
@@ -32,6 +39,8 @@ pub enum TokenKind {
     Exit,
     Array,
     Unset,
+    Isset,
+    Empty,
     Function,
     Use,
     Return,
@@ -41,17 +50,43 @@ pub enum TokenKind {
     Throw,
     New,
     Declare,
+    Namespace,
+    Class,
+    Interface,
+    Trait,
+    Extends,
+    Implements,
+    Public,
+    Protected,
+    Private,
+    Static,
+    Abstract,
+    Final,
+    Const,
+    Clone,
+    InstanceOf,
+    Yield,
+    Include,
+    IncludeOnce,
+    Require,
+    RequireOnce,
+    MagicDir,
+    MagicFile,
+    MagicLine,
     LogicalAndWord,
     LogicalOrWord,
     // Literals & identifiers
     Int(i64),
     Float(f64),
     Bytes(Vec<u8>),
+    InterpolatedString(Vec<StringPart>),
     Variable(Vec<u8>),
     Ident(Vec<u8>),
     // Operators & punctuation
     Assign,        // =
     FatArrow,      // =>
+    Arrow,         // ->
+    DoubleColon,   // ::
     PlusAssign,    // +=
     MinusAssign,   // -=
     StarAssign,    // *=
@@ -120,6 +155,8 @@ impl TokenKind {
             Self::Exit => "token \"exit\"".to_string(),
             Self::Array => "token \"array\"".to_string(),
             Self::Unset => "token \"unset\"".to_string(),
+            Self::Isset => "token \"isset\"".to_string(),
+            Self::Empty => "token \"empty\"".to_string(),
             Self::Function => "token \"function\"".to_string(),
             Self::Use => "token \"use\"".to_string(),
             Self::Return => "token \"return\"".to_string(),
@@ -129,17 +166,42 @@ impl TokenKind {
             Self::Throw => "token \"throw\"".to_string(),
             Self::New => "token \"new\"".to_string(),
             Self::Declare => "token \"declare\"".to_string(),
+            Self::Namespace => "token \"namespace\"".to_string(),
+            Self::Class => "token \"class\"".to_string(),
+            Self::Interface => "token \"interface\"".to_string(),
+            Self::Trait => "token \"trait\"".to_string(),
+            Self::Extends => "token \"extends\"".to_string(),
+            Self::Implements => "token \"implements\"".to_string(),
+            Self::Public => "token \"public\"".to_string(),
+            Self::Protected => "token \"protected\"".to_string(),
+            Self::Private => "token \"private\"".to_string(),
+            Self::Static => "token \"static\"".to_string(),
+            Self::Abstract => "token \"abstract\"".to_string(),
+            Self::Final => "token \"final\"".to_string(),
+            Self::Const => "token \"const\"".to_string(),
+            Self::Clone => "token \"clone\"".to_string(),
+            Self::InstanceOf => "token \"instanceof\"".to_string(),
+            Self::Yield => "token \"yield\"".to_string(),
+            Self::Include => "token \"include\"".to_string(),
+            Self::IncludeOnce => "token \"include_once\"".to_string(),
+            Self::Require => "token \"require\"".to_string(),
+            Self::RequireOnce => "token \"require_once\"".to_string(),
+            Self::MagicDir => "token \"__DIR__\"".to_string(),
+            Self::MagicFile => "token \"__FILE__\"".to_string(),
+            Self::MagicLine => "token \"__LINE__\"".to_string(),
             Self::LogicalAndWord => "token \"and\"".to_string(),
             Self::LogicalOrWord => "token \"or\"".to_string(),
             Self::Int(n) => format!("integer \"{n}\""),
             Self::Float(f) => format!("floating-point number \"{f}\""),
-            Self::Bytes(_) => "string literal".to_string(),
+            Self::Bytes(_) | Self::InterpolatedString(_) => "string literal".to_string(),
             Self::Variable(name) => {
                 format!("variable \"${}\"", String::from_utf8_lossy(name))
             }
             Self::Ident(name) => format!("identifier \"{}\"", String::from_utf8_lossy(name)),
             Self::Assign => "token \"=\"".to_string(),
             Self::FatArrow => "token \"=>\"".to_string(),
+            Self::Arrow => "token \"->\"".to_string(),
+            Self::DoubleColon => "token \"::\"".to_string(),
             Self::PlusAssign => "token \"+=\"".to_string(),
             Self::MinusAssign => "token \"-=\"".to_string(),
             Self::StarAssign => "token \"*=\"".to_string(),
@@ -374,7 +436,10 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'-' => {
-                if self.starts_with(b"--") {
+                if self.starts_with(b"->") {
+                    self.pos += 2;
+                    TokenKind::Arrow
+                } else if self.starts_with(b"--") {
                     self.pos += 2;
                     TokenKind::MinusMinus
                 } else if self.starts_with(b"-=") {
@@ -383,6 +448,15 @@ impl<'a> Lexer<'a> {
                 } else {
                     self.pos += 1;
                     TokenKind::Minus
+                }
+            }
+            b':' => {
+                if self.starts_with(b"::") {
+                    self.pos += 2;
+                    TokenKind::DoubleColon
+                } else {
+                    self.pos += 1;
+                    TokenKind::Colon
                 }
             }
             b'*' => {
@@ -466,10 +540,6 @@ impl<'a> Lexer<'a> {
             b'?' => {
                 self.pos += 1;
                 TokenKind::Question
-            }
-            b':' => {
-                self.pos += 1;
-                TokenKind::Colon
             }
             b'@' => {
                 self.pos += 1;
@@ -595,6 +665,10 @@ impl<'a> Lexer<'a> {
             TokenKind::Array
         } else if slice.eq_ignore_ascii_case(b"unset") {
             TokenKind::Unset
+        } else if slice.eq_ignore_ascii_case(b"isset") {
+            TokenKind::Isset
+        } else if slice.eq_ignore_ascii_case(b"empty") {
+            TokenKind::Empty
         } else if slice.eq_ignore_ascii_case(b"function") {
             TokenKind::Function
         } else if slice.eq_ignore_ascii_case(b"use") {
@@ -613,6 +687,52 @@ impl<'a> Lexer<'a> {
             TokenKind::New
         } else if slice.eq_ignore_ascii_case(b"declare") {
             TokenKind::Declare
+        } else if slice.eq_ignore_ascii_case(b"namespace") {
+            TokenKind::Namespace
+        } else if slice.eq_ignore_ascii_case(b"class") {
+            TokenKind::Class
+        } else if slice.eq_ignore_ascii_case(b"interface") {
+            TokenKind::Interface
+        } else if slice.eq_ignore_ascii_case(b"trait") {
+            TokenKind::Trait
+        } else if slice.eq_ignore_ascii_case(b"extends") {
+            TokenKind::Extends
+        } else if slice.eq_ignore_ascii_case(b"implements") {
+            TokenKind::Implements
+        } else if slice.eq_ignore_ascii_case(b"public") {
+            TokenKind::Public
+        } else if slice.eq_ignore_ascii_case(b"protected") {
+            TokenKind::Protected
+        } else if slice.eq_ignore_ascii_case(b"private") {
+            TokenKind::Private
+        } else if slice.eq_ignore_ascii_case(b"static") {
+            TokenKind::Static
+        } else if slice.eq_ignore_ascii_case(b"abstract") {
+            TokenKind::Abstract
+        } else if slice.eq_ignore_ascii_case(b"final") {
+            TokenKind::Final
+        } else if slice.eq_ignore_ascii_case(b"const") {
+            TokenKind::Const
+        } else if slice.eq_ignore_ascii_case(b"clone") {
+            TokenKind::Clone
+        } else if slice.eq_ignore_ascii_case(b"instanceof") {
+            TokenKind::InstanceOf
+        } else if slice.eq_ignore_ascii_case(b"yield") {
+            TokenKind::Yield
+        } else if slice.eq_ignore_ascii_case(b"include") {
+            TokenKind::Include
+        } else if slice.eq_ignore_ascii_case(b"include_once") {
+            TokenKind::IncludeOnce
+        } else if slice.eq_ignore_ascii_case(b"require") {
+            TokenKind::Require
+        } else if slice.eq_ignore_ascii_case(b"require_once") {
+            TokenKind::RequireOnce
+        } else if slice.eq_ignore_ascii_case(b"__dir__") {
+            TokenKind::MagicDir
+        } else if slice.eq_ignore_ascii_case(b"__file__") {
+            TokenKind::MagicFile
+        } else if slice.eq_ignore_ascii_case(b"__line__") {
+            TokenKind::MagicLine
         } else if slice.eq_ignore_ascii_case(b"and") {
             TokenKind::LogicalAndWord
         } else if slice.eq_ignore_ascii_case(b"or") {
@@ -695,53 +815,103 @@ impl<'a> Lexer<'a> {
     fn lex_double_quoted_string(&mut self) -> Result<Token, Diagnostic> {
         let start = self.pos;
         self.pos += 1;
-        let mut out = Vec::new();
+        let mut parts: Vec<StringPart> = Vec::new();
+        let mut buf = Vec::new();
+        let mut has_var = false;
+
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             self.pos += 1;
             if b == b'"' {
+                if !has_var {
+                    return Ok(Token {
+                        kind: TokenKind::Bytes(buf),
+                        span: Span::new(start, self.pos),
+                    });
+                }
+                if !buf.is_empty() {
+                    parts.push(StringPart::Literal(buf));
+                }
                 return Ok(Token {
-                    kind: TokenKind::Bytes(out),
+                    kind: TokenKind::InterpolatedString(parts),
                     span: Span::new(start, self.pos),
                 });
+            }
+            if b == b'{' && self.peek() == Some(b'$') {
+                // Check for `{$var}` interpolation
+                let saved = self.pos;
+                self.pos += 1; // consume `$`
+                let vstart = self.pos;
+                if matches!(self.peek(), Some(c) if is_ident_start(c)) {
+                    self.pos += 1;
+                    while matches!(self.peek(), Some(c) if is_ident_continue(c)) {
+                        self.pos += 1;
+                    }
+                    let vend = self.pos;
+                    if self.peek() == Some(b'}') {
+                        self.pos += 1;
+                        has_var = true;
+                        if !buf.is_empty() {
+                            parts.push(StringPart::Literal(std::mem::take(&mut buf)));
+                        }
+                        parts.push(StringPart::Var(self.bytes[vstart..vend].to_vec()));
+                        continue;
+                    }
+                }
+                self.pos = saved;
+                buf.push(b'{');
+                continue;
+            }
+            if b == b'$' && matches!(self.peek(), Some(c) if is_ident_start(c)) {
+                let vstart = self.pos;
+                self.pos += 1;
+                while matches!(self.peek(), Some(c) if is_ident_continue(c)) {
+                    self.pos += 1;
+                }
+                has_var = true;
+                if !buf.is_empty() {
+                    parts.push(StringPart::Literal(std::mem::take(&mut buf)));
+                }
+                parts.push(StringPart::Var(self.bytes[vstart..self.pos].to_vec()));
+                continue;
             }
             if b == b'\\' && self.pos < self.bytes.len() {
                 let esc = self.bytes[self.pos];
                 match esc {
                     b'n' => {
-                        out.push(b'\n');
+                        buf.push(b'\n');
                         self.pos += 1;
                     }
                     b'r' => {
-                        out.push(b'\r');
+                        buf.push(b'\r');
                         self.pos += 1;
                     }
                     b't' => {
-                        out.push(b'\t');
+                        buf.push(b'\t');
                         self.pos += 1;
                     }
                     b'v' => {
-                        out.push(0x0b);
+                        buf.push(0x0b);
                         self.pos += 1;
                     }
                     b'e' => {
-                        out.push(0x1b);
+                        buf.push(0x1b);
                         self.pos += 1;
                     }
                     b'f' => {
-                        out.push(0x0c);
+                        buf.push(0x0c);
                         self.pos += 1;
                     }
                     b'\\' => {
-                        out.push(b'\\');
+                        buf.push(b'\\');
                         self.pos += 1;
                     }
                     b'"' => {
-                        out.push(b'"');
+                        buf.push(b'"');
                         self.pos += 1;
                     }
                     b'$' => {
-                        out.push(b'$');
+                        buf.push(b'$');
                         self.pos += 1;
                     }
                     b'x' => {
@@ -753,10 +923,10 @@ impl<'a> Lexer<'a> {
                             } else {
                                 d1
                             };
-                            out.push(byte);
+                            buf.push(byte);
                         } else {
-                            out.push(b'\\');
-                            out.push(b'x');
+                            buf.push(b'\\');
+                            buf.push(b'x');
                             self.pos += 1;
                         }
                     }
@@ -772,16 +942,16 @@ impl<'a> Lexer<'a> {
                                 break;
                             }
                         }
-                        out.push((val & 0xff) as u8);
+                        buf.push((val & 0xff) as u8);
                     }
                     other => {
-                        out.push(b'\\');
-                        out.push(other);
+                        buf.push(b'\\');
+                        buf.push(other);
                         self.pos += 1;
                     }
                 }
             } else {
-                out.push(b);
+                buf.push(b);
             }
         }
         Err(self.parse_error(

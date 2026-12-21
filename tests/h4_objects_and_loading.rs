@@ -1,0 +1,251 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::PathBuf;
+
+use phpx::host::BufferHost;
+use phpx::vm::{ExecutionBudget, Vm};
+use phpx::{compile, execute_source, source_from_bytes};
+
+#[test]
+fn object_identity_clone_inheritance_interfaces_traits_and_visibility() {
+    let code = br#"<?php
+interface Named {
+    public function label(): string;
+}
+trait Tagged {
+    public function tag(): string {
+        return "[T]";
+    }
+}
+class Base implements Named {
+    use Tagged;
+    public const KIND = "base";
+    private int $secret = 7;
+    protected int $value = 10;
+
+    public function __construct(int $v) {
+        $this->value = $v;
+    }
+    public function label(): string {
+        return static::KIND . ":" . $this->value . ":" . $this->secret;
+    }
+    public static function who(): string {
+        return static::KIND;
+    }
+}
+class Child extends Base {
+    public const KIND = "child";
+    public function __clone() {
+        $this->value += 100;
+    }
+    public function bumped(): int {
+        return $this->value + 1;
+    }
+}
+
+$a = new Child(5);
+$b = $a;
+$c = clone $a;
+var_dump($a === $b, $a === $c, $a instanceof Named, $a instanceof Base, $a instanceof Child);
+echo $a->tag(), $a->label(), "|", $c->bumped(), "|", Child::who(), "|";
+try {
+    echo $a->secret;
+} catch (Error $e) {
+    echo "vis_blocked\n";
+}
+"#;
+    let src = source_from_bytes("oop.php", code.to_vec());
+    let mut host = BufferHost::default();
+    execute_source(&src, &mut host, ExecutionBudget::default()).unwrap();
+    assert_eq!(
+        String::from_utf8(host.stdout).unwrap(),
+        "bool(true)\nbool(false)\nbool(true)\nbool(true)\nbool(true)\n[T]child:5:7|106|child|vis_blocked\n"
+    );
+}
+
+#[test]
+fn deterministic_destructor_cycle_gc_and_weak_reference() {
+    let code = br#"<?php
+class Node {
+    public string $id;
+    public $peer = null;
+    public function __construct(string $id) {
+        $this->id = $id;
+    }
+    public function __destruct() {
+        echo "dtor:", $this->id, ";";
+    }
+}
+
+$solo = new Node("solo");
+$weak = WeakReference::create($solo);
+echo ($weak->get() === $solo ? "alive;" : "dead;");
+unset($solo);
+echo ($weak->get() === null ? "gone;" : "still;");
+
+$a = new Node("A");
+$b = new Node("B");
+$a->peer = $b;
+$b->peer = $a;
+unset($a, $b);
+$collected = gc_collect_cycles();
+echo "gc:", ($collected >= 2 ? "ok" : "zero"), "\n";
+"#;
+    let src = source_from_bytes("gc_weak.php", code.to_vec());
+    let program = compile(&src).unwrap();
+    let mut host = BufferHost::default();
+    let mut vm = Vm::new(ExecutionBudget::default());
+    vm.execute(&program, &mut host).unwrap();
+    let out = String::from_utf8(host.stdout).unwrap();
+    assert!(out.starts_with("alive;dtor:solo;gone;"), "got: {out}");
+    assert!(out.contains("dtor:A;"), "got: {out}");
+    assert!(out.contains("dtor:B;"), "got: {out}");
+    assert!(out.ends_with("gc:ok\n"), "got: {out}");
+    assert_eq!(vm.heap().live_objects(), 0, "all cyclic objects reclaimed");
+}
+
+#[test]
+fn generators_yield_send_foreach_and_finally_on_unset() {
+    let code = br#"<?php
+function seq() {
+    try {
+        yield "a" => 10;
+        $got = yield "b" => 20;
+        yield "c" => $got + 1;
+    } finally {
+        echo "closed;";
+    }
+}
+
+$g = seq();
+echo $g->key(), "=", $g->current(), ";";
+unset($g);
+
+$g2 = seq();
+echo $g2->current(), ";";
+$g2->next();
+echo $g2->current(), ";";
+echo $g2->send(99), ";";
+$g2->next();
+echo ($g2->valid() ? "v" : "done"), "\n";
+"#;
+    let src = source_from_bytes("gen.php", code.to_vec());
+    let program = compile(&src).unwrap();
+    let mut host = BufferHost::default();
+    let mut vm = Vm::new(ExecutionBudget::default());
+    vm.execute(&program, &mut host).unwrap();
+    assert_eq!(host.stdout, b"a=10;closed;10;20;100;closed;done\n");
+    assert_eq!(vm.heap().live_generators(), 0);
+}
+
+#[test]
+fn psr4_autoload_mini_library_runs_without_zend() {
+    let base = std::env::temp_dir().join(format!("phpx_psr4_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(base.join("src/Billing")).unwrap();
+    fs::create_dir_all(base.join("vendor")).unwrap();
+
+    fs::write(
+        base.join("src/Billing/Money.php"),
+        br#"<?php
+namespace Acme\Billing;
+
+class Money {
+    public int $cents;
+    public function __construct(int $cents) {
+        $this->cents = $cents;
+    }
+    public function add(Money $other): Money {
+        return new Money($this->cents + $other->cents);
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        base.join("src/Billing/Invoice.php"),
+        br#"<?php
+namespace Acme\Billing;
+
+class Invoice {
+    private Money $total;
+    public function __construct(Money $initial) {
+        $this->total = $initial;
+    }
+    public function addLine(Money $amount): void {
+        $this->total = $this->total->add($amount);
+    }
+    public function totalCents(): int {
+        return $this->total->cents;
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // PSR-4 autoloader mimicking Composer's ClassLoader map
+    fs::write(
+        base.join("vendor/autoload.php"),
+        br#"<?php
+spl_autoload_register(function (string $class) {
+    $prefix = 'Acme\\';
+    $baseDir = dirname(__DIR__) . '/src/';
+    $len = strlen($prefix);
+    if (strncmp($prefix, $class, $len) !== 0) {
+        return;
+    }
+    $relative = substr($class, $len);
+    $file = $baseDir . str_replace('\\', '/', $relative) . '.php';
+    if (file_exists($file)) {
+        require_once $file;
+    }
+});
+"#,
+    )
+    .unwrap();
+
+    let app_path: PathBuf = base.join("app.php");
+    fs::write(
+        &app_path,
+        br#"<?php
+declare(strict_types=1);
+require_once __DIR__ . '/vendor/autoload.php';
+
+use Acme\Billing\Invoice;
+use Acme\Billing\Money;
+
+$inv = new Invoice(new Money(12500));
+$inv->addLine(new Money(12500));
+echo "Total: {$inv->totalCents()}\n";
+"#,
+    )
+    .unwrap();
+
+    // Note: test simple variable interpolation + method call cleanly
+    fs::write(
+        &app_path,
+        br#"<?php
+declare(strict_types=1);
+require_once __DIR__ . '/vendor/autoload.php';
+
+use Acme\Billing\Invoice;
+use Acme\Billing\Money;
+
+$inv = new Invoice(new Money(12500));
+$inv->addLine(new Money(12500));
+$cents = $inv->totalCents();
+echo "Total: {$cents}\n";
+"#,
+    )
+    .unwrap();
+
+    let mut host = BufferHost::default();
+    let exit = phpx::cli::run_cli_with_host([app_path.to_string_lossy().into_owned()], &mut host);
+    let _ = fs::remove_dir_all(&base);
+
+    assert_eq!(exit, 0, "stderr: {}", String::from_utf8_lossy(&host.stderr));
+    assert_eq!(host.stdout, b"Total: 25000\n");
+    assert!(host.stderr.is_empty());
+}

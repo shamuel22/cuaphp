@@ -1,4 +1,4 @@
-use crate::bytecode::TypeHint;
+use crate::bytecode::{ClassKind, IncludeKind, TypeHint, Visibility};
 use crate::source::Span;
 
 /// Top-level parsed PHP script.
@@ -21,6 +21,12 @@ pub enum StmtKind {
     Echo(Vec<Expr>),
     Expr(Expr),
     Block(Vec<Stmt>),
+    Namespace {
+        name: Option<Vec<u8>>,
+        body: Option<Vec<Stmt>>,
+    },
+    UseImport(Vec<UseItem>),
+    ClassDecl(ClassDecl),
     If {
         cond: Expr,
         then_branch: Box<Stmt>,
@@ -71,6 +77,56 @@ pub enum StmtKind {
     Nop,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UseItem {
+    pub fqn: Vec<u8>,
+    pub alias: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassDecl {
+    pub name: Vec<u8>,
+    pub kind: ClassKind,
+    pub parent: Option<Vec<u8>>,
+    pub interfaces: Vec<Vec<u8>>,
+    pub traits: Vec<Vec<u8>>,
+    pub properties: Vec<PropertyDecl>,
+    pub constants: Vec<ClassConstDecl>,
+    pub methods: Vec<MethodDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PropertyDecl {
+    pub name: Vec<u8>,
+    pub visibility: Visibility,
+    pub is_static: bool,
+    pub type_hint: Option<TypeHint>,
+    pub default_expr: Option<Expr>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClassConstDecl {
+    pub name: Vec<u8>,
+    pub visibility: Visibility,
+    pub value: Expr,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MethodDecl {
+    pub name: Vec<u8>,
+    pub visibility: Visibility,
+    pub is_static: bool,
+    pub is_abstract: bool,
+    pub is_final: bool,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeHint>,
+    pub body: Option<Vec<Stmt>>,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwitchCase {
     pub cond: Option<Expr>,
@@ -111,6 +167,14 @@ pub enum LValue {
         keys: Vec<Expr>,
         append: bool,
     },
+    Property {
+        object: Box<Expr>,
+        name: Vec<u8>,
+    },
+    StaticProperty {
+        class_name: Vec<u8>,
+        name: Vec<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -139,11 +203,42 @@ pub enum ExprKind {
     Int(i64),
     Float(f64),
     Bytes(Vec<u8>),
+    ConstFetch(Vec<u8>),
+    MagicDir,
+    MagicFile,
+    MagicLine(u32),
     Array(Vec<ArrayItem>),
     Variable(Vec<u8>),
     Index {
         target: Box<Expr>,
         key: Option<Box<Expr>>,
+    },
+    PropertyFetch {
+        object: Box<Expr>,
+        name: Vec<u8>,
+    },
+    MethodCall {
+        object: Box<Expr>,
+        name: Vec<u8>,
+        args: Vec<CallArgExpr>,
+    },
+    StaticPropertyFetch {
+        class_name: Vec<u8>,
+        name: Vec<u8>,
+    },
+    StaticMethodCall {
+        class_name: Vec<u8>,
+        name: Vec<u8>,
+        args: Vec<CallArgExpr>,
+    },
+    ClassConstFetch {
+        class_name: Vec<u8>,
+        name: Vec<u8>,
+    },
+    Clone(Box<Expr>),
+    InstanceOf {
+        expr: Box<Expr>,
+        class_name: Vec<u8>,
     },
     Unary {
         op: UnaryOp,
@@ -193,11 +288,27 @@ pub enum ExprKind {
         body: Vec<Stmt>,
     },
     New {
-        class_name: Vec<u8>,
+        class_target: NewTarget,
         args: Vec<CallArgExpr>,
     },
+    Yield {
+        key: Option<Box<Expr>>,
+        val: Option<Box<Expr>>,
+    },
+    Include {
+        kind: IncludeKind,
+        path: Box<Expr>,
+    },
+    Isset(Vec<LValue>),
+    Empty(Box<Expr>),
     Exit(Option<Box<Expr>>),
     ErrorSuppress(Box<Expr>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum NewTarget {
+    Named(Vec<u8>),
+    Expr(Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
