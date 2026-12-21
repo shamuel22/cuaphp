@@ -1,0 +1,4 @@
+<?php // setcookie() option array and validation.
+$R=[];$t=4102444800;
+foreach([['a','b c'],['a','b',$t,'/p','e.com',true,true],['a','b',['expires'=>$t,'path'=>'/','domain'=>'d.com','secure'=>true,'httponly'=>true,'samesite'=>'Lax']],['a',''],['a','b',1],['a','b',['path'=>"/\r\nX: y"]],['a','b',0,"/;x"],['a','b',['foo'=>1]],['a','b',[1]],['a=b','c'],['','c'],['a',"b\r\nc"],['a','b',['partitioned'=>true]],['a','b',['expires'=>1e12]],['a','b',[],'/'],['a','b',['domain'=>"x\n"]]] as $args){ try{ $R[]=(count($args)==2?setcookie($args[0],$args[1]):(count($args)==3?setcookie($args[0],$args[1],$args[2]):(count($args)==4?setcookie($args[0],$args[1],$args[2],$args[3]):setcookie($args[0],$args[1],$args[2],$args[3],$args[4],$args[5],$args[6])))); }catch(Error $e){ $R[]=get_class($e).$e->getMessage(); } }
+$R[]=setcookie('n','v',httponly:true); $R[]=@setcookie('n','v',['path'=>"/\0x"]); foreach($R as $r) var_dump($r);

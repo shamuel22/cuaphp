@@ -56,16 +56,22 @@ pub enum Constant {
     Int(i64),
     Float(f64),
     Bytes(Vec<u8>),
+    /// Array literal of constant items: `(explicit key, value)` in source order.
+    Array(Vec<(Option<Constant>, Constant)>),
 }
 
 impl Constant {
-    pub fn to_value(&self) -> Value {
+    /// Convert a scalar constant to a runtime value.
+    ///
+    /// Array constants live on the VM heap and are materialized by the VM; this returns `None`.
+    pub fn scalar_value(&self) -> Option<Value> {
         match self {
-            Self::Null => Value::Null,
-            Self::Bool(b) => Value::Bool(*b),
-            Self::Int(i) => Value::Int(*i),
-            Self::Float(f) => Value::Float(*f),
-            Self::Bytes(b) => Value::Bytes(b.clone()),
+            Self::Null => Some(Value::Null),
+            Self::Bool(b) => Some(Value::Bool(*b)),
+            Self::Int(i) => Some(Value::Int(*i)),
+            Self::Float(f) => Some(Value::Float(*f)),
+            Self::Bytes(b) => Some(Value::Bytes(b.clone())),
+            Self::Array(_) => None,
         }
     }
 }
@@ -185,6 +191,19 @@ pub struct ExceptionRegion {
     pub try_end: u32,
     pub catches: Vec<CatchClause>,
     pub finally_target: Option<u32>,
+    /// `foreach` loops of this function that are active around the `try` statement.
+    pub foreach_depth: u32,
+    /// `finally` bodies of this function that lexically enclose the `try` statement.
+    pub finally_depth: u32,
+}
+
+impl ExceptionRegion {
+    /// Whether leaving `pc` abruptly must run this region's `finally` block, i.e. `pc` lies in
+    /// the `try` body or one of its `catch` bodies. Returns the `finally` entry point.
+    pub fn finally_guarding(&self, pc: u32) -> Option<u32> {
+        self.finally_target
+            .filter(|&ft| pc >= self.try_start && pc < ft)
+    }
 }
 
 /// Call-site argument descriptor (positional or named, value or by-ref variable slot).
@@ -502,12 +521,28 @@ pub enum Instruction {
     Jump {
         target: u32,
     },
+    /// `break` / `continue` that leaves at least one `try` with a `finally`: run every
+    /// intervening `finally`, unwind to `foreach_depth` active loops, then jump to `target`.
+    JumpFinally {
+        target: u32,
+        foreach_depth: u32,
+    },
+    /// Enter a `finally` body by normal control flow.
+    EnterFinally,
     JumpIfFalse {
         cond: Reg,
         target: u32,
     },
     JumpIfTrue {
         cond: Reg,
+        target: u32,
+    },
+
+    /// Bind local `slot` to this function's `static` cell `index`; jumps to `target` when the
+    /// cell is already initialized, otherwise falls through into the initializer code.
+    BindStatic {
+        slot: Reg,
+        index: u32,
         target: u32,
     },
 
@@ -543,11 +578,13 @@ pub enum Instruction {
         dst: Reg,
         src: Reg,
     },
-    /// Read object property `$obj->prop`.
+    /// Read object property `$obj->prop`. With `quiet` (`isset` / `??` / `empty`), inaccessible
+    /// and uninitialized properties read as null instead of throwing.
     PropGet {
         dst: Reg,
         obj: Reg,
         prop: ConstId,
+        quiet: bool,
     },
     /// Write object property `$obj->prop = val`.
     PropSet {
@@ -583,11 +620,13 @@ pub enum Instruction {
         method: ConstId,
         call_spec: u32,
     },
-    /// Read static property `Class::$prop`.
+    /// Read static property `Class::$prop`. With `quiet` (`isset` / `??` / `empty`), undeclared
+    /// and inaccessible properties read as null instead of throwing.
     StaticPropGet {
         dst: Reg,
         class_name: ConstId,
         prop: ConstId,
+        quiet: bool,
     },
     /// Write static property `Class::$prop = val`.
     StaticPropSet {
@@ -659,6 +698,8 @@ pub struct FunctionChunk {
     pub call_specs: Vec<CallSpec>,
     pub capture_bindings: Vec<Vec<CaptureBinding>>,
     pub exception_regions: Vec<ExceptionRegion>,
+    /// Number of `static $var` cells declared in the body.
+    pub static_count: u32,
 }
 
 /// Immutable, verified bytecode program for one PHP source file.
@@ -732,6 +773,12 @@ pub enum VerifyError {
         func: u32,
         region: usize,
     },
+    StaticIndexOutOfBounds {
+        func: u32,
+        pc: usize,
+        index: u32,
+        count: u32,
+    },
 }
 
 impl fmt::Display for VerifyError {
@@ -766,6 +813,15 @@ impl fmt::Display for VerifyError {
             } => write!(
                 f,
                 "fn#{func} pc {pc}: constant c{constant} out of bounds (pool_len={pool_len})"
+            ),
+            Self::StaticIndexOutOfBounds {
+                func,
+                pc,
+                index,
+                count,
+            } => write!(
+                f,
+                "fn#{func} pc {pc}: static variable {index} out of bounds (static_count={count})"
             ),
             Self::JumpTargetOutOfBounds {
                 func,
@@ -948,7 +1004,7 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                 }
             }
             if let Some(ft) = region.finally_target
-                && (ft as usize) >= chunk.instructions.len()
+                && ((ft as usize) >= chunk.instructions.len() || ft < region.try_end)
             {
                 return Err(VerifyError::InvalidExceptionRegion {
                     func: f,
@@ -1127,7 +1183,25 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                     check_reg(pc, lhs)?;
                     check_reg(pc, rhs)?;
                 }
-                Instruction::Jump { target } => check_jump(pc, target)?,
+                Instruction::Jump { target } | Instruction::JumpFinally { target, .. } => {
+                    check_jump(pc, target)?;
+                }
+                Instruction::BindStatic {
+                    slot,
+                    index,
+                    target,
+                } => {
+                    check_reg(pc, slot)?;
+                    check_jump(pc, target)?;
+                    if index >= chunk.static_count {
+                        return Err(VerifyError::StaticIndexOutOfBounds {
+                            func: f,
+                            pc,
+                            index,
+                            count: chunk.static_count,
+                        });
+                    }
+                }
                 Instruction::JumpIfFalse { cond, target }
                 | Instruction::JumpIfTrue { cond, target } => {
                     check_reg(pc, cond)?;
@@ -1202,7 +1276,7 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                     }
                     check_call_spec(pc, call_spec)?;
                 }
-                Instruction::PropGet { dst, obj, prop }
+                Instruction::PropGet { dst, obj, prop, .. }
                 | Instruction::PropUpdate { dst, obj, prop, .. }
                 | Instruction::InstanceOf {
                     dst,
@@ -1254,6 +1328,7 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                     dst,
                     class_name,
                     prop,
+                    ..
                 }
                 | Instruction::ClassConstGet {
                     dst,
@@ -1291,6 +1366,7 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                     }
                 }
                 Instruction::ForeachEnd
+                | Instruction::EnterFinally
                 | Instruction::EndFinally
                 | Instruction::PushSuppress
                 | Instruction::PopSuppress

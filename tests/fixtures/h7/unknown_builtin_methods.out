@@ -1,0 +1,18 @@
+Call to undefined method DateTimeImmutable::bogusMethod()
+Call to undefined method DateTime::bogusMethod()
+Call to undefined method DateTimeZone::bogusMethod()
+Call to undefined method DateInterval::bogusMethod()
+Call to undefined method ArrayObject::bogusMethod()
+Call to undefined method SplStack::bogusMethod()
+Call to undefined method SplQueue::bogusMethod()
+Call to undefined method ReflectionClass::bogusMethod()
+Call to undefined method ReflectionMethod::bogusMethod()
+Call to undefined method ReflectionProperty::bogusMethod()
+Call to undefined method ReflectionParameter::bogusMethod()
+Call to undefined method ReflectionNamedType::bogusMethod()
+Call to undefined method DOMDocument::bogusMethod()
+Call to undefined method PDO::bogusMethod()
+Call to undefined method PDOStatement::bogusMethod()
+Undefined constant PDO::NOPE
+5Y-m-d\TH:i:sP
+a10221

@@ -27,6 +27,50 @@ pub struct PgError {
     pub uncertain_commit: bool,
 }
 
+impl PgError {
+    fn new(sqlstate: &str, message: impl Into<String>) -> Self {
+        Self {
+            sqlstate: sqlstate.to_string(),
+            message: message.into(),
+            uncertain_commit: false,
+        }
+    }
+}
+
+/// Largest server message accepted; PostgreSQL itself caps field values at 1 GiB.
+const MAX_SERVER_MESSAGE: usize = 1 << 30;
+
+/// Encode a byte length as the protocol's `Int32`, refusing values that would wrap.
+fn wire_i32(len: usize) -> Result<[u8; 4], PgError> {
+    i32::try_from(len).map(i32::to_be_bytes).map_err(|_| {
+        PgError::new(
+            "54000",
+            format!("PostgreSQL message of {len} bytes exceeds the protocol limit"),
+        )
+    })
+}
+
+/// Encode a parameter count as the protocol's `Int16`.
+fn wire_i16(count: usize) -> Result<[u8; 2], PgError> {
+    i16::try_from(count).map(i16::to_be_bytes).map_err(|_| {
+        PgError::new(
+            "54023",
+            format!("{count} bound parameters exceed the PostgreSQL limit of 32767"),
+        )
+    })
+}
+
+/// Protocol strings are NUL-terminated, so an embedded NUL would start a new field.
+fn reject_nul(what: &str, s: &str) -> Result<(), PgError> {
+    if s.contains('\0') {
+        return Err(PgError::new(
+            "22021",
+            format!("{what} must not contain NUL bytes"),
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone)]
 pub struct PgQueryResult {
     pub columns: Vec<String>,
@@ -48,6 +92,9 @@ impl PgConnection {
         password: &str,
         dbname: &str,
     ) -> Result<Self, PgError> {
+        reject_nul("User name", user)?;
+        reject_nul("Password", password)?;
+        reject_nul("Database name", dbname)?;
         let addr = format!("{host}:{port}");
         let mut stream = TcpStream::connect(&addr).map_err(|e| PgError {
             sqlstate: "08006".to_string(),
@@ -71,9 +118,9 @@ impl PgConnection {
         body.extend_from_slice(b"client_encoding\0UTF8\0");
         body.push(0);
 
-        let total_len = (body.len() + 4) as i32;
+        let total_len = wire_i32(body.len() + 4)?;
         stream
-            .write_all(&total_len.to_be_bytes())
+            .write_all(&total_len)
             .and_then(|()| stream.write_all(&body))
             .and_then(|()| stream.flush())
             .map_err(|e| PgError {
@@ -160,6 +207,7 @@ impl PgConnection {
                 uncertain_commit: is_commit,
             });
         }
+        reject_nul("SQL text", sql)?;
         let mut payload = sql.as_bytes().to_vec();
         payload.push(0);
         self.write_message(b'Q', &payload, is_commit)?;
@@ -224,6 +272,8 @@ impl PgConnection {
             });
         }
 
+        reject_nul("SQL text", sql)?;
+
         // 1. Parse (unnamed prepared statement "")
         let mut parse_msg = Vec::new();
         parse_msg.push(0); // statement name ""
@@ -236,30 +286,21 @@ impl PgConnection {
         bind_msg.push(0); // portal ""
         bind_msg.push(0); // statement ""
         bind_msg.extend_from_slice(&0i16.to_be_bytes()); // all params text format (0)
-        bind_msg.extend_from_slice(&(params.len() as i16).to_be_bytes());
+        bind_msg.extend_from_slice(&wire_i16(params.len())?);
         for p in params {
-            match p {
-                PgValue::Null => bind_msg.extend_from_slice(&(-1i32).to_be_bytes()),
-                PgValue::Bool(b) => {
-                    let s: &[u8] = if *b { b"true" } else { b"false" };
-                    bind_msg.extend_from_slice(&(s.len() as i32).to_be_bytes());
-                    bind_msg.extend_from_slice(s);
+            let text: std::borrow::Cow<'_, [u8]> = match p {
+                PgValue::Null => {
+                    bind_msg.extend_from_slice(&(-1i32).to_be_bytes());
+                    continue;
                 }
-                PgValue::Int(n) => {
-                    let s = n.to_string();
-                    bind_msg.extend_from_slice(&(s.len() as i32).to_be_bytes());
-                    bind_msg.extend_from_slice(s.as_bytes());
-                }
-                PgValue::Float(f) => {
-                    let s = format!("{f}");
-                    bind_msg.extend_from_slice(&(s.len() as i32).to_be_bytes());
-                    bind_msg.extend_from_slice(s.as_bytes());
-                }
-                PgValue::Text(b) => {
-                    bind_msg.extend_from_slice(&(b.len() as i32).to_be_bytes());
-                    bind_msg.extend_from_slice(b);
-                }
-            }
+                PgValue::Bool(true) => b"true".into(),
+                PgValue::Bool(false) => b"false".into(),
+                PgValue::Int(n) => n.to_string().into_bytes().into(),
+                PgValue::Float(f) => format!("{f}").into_bytes().into(),
+                PgValue::Text(b) => b.as_slice().into(),
+            };
+            bind_msg.extend_from_slice(&wire_i32(text.len())?);
+            bind_msg.extend_from_slice(&text);
         }
         bind_msg.extend_from_slice(&0i16.to_be_bytes()); // all result columns text format
 
@@ -273,11 +314,11 @@ impl PgConnection {
 
         // Write Parse + Bind + Describe + Execute + Sync in one pipeline
         let mut batch = Vec::new();
-        push_msg(&mut batch, b'P', &parse_msg);
-        push_msg(&mut batch, b'B', &bind_msg);
-        push_msg(&mut batch, b'D', &desc_msg);
-        push_msg(&mut batch, b'E', &exec_msg);
-        push_msg(&mut batch, b'S', &[]);
+        push_msg(&mut batch, b'P', &parse_msg)?;
+        push_msg(&mut batch, b'B', &bind_msg)?;
+        push_msg(&mut batch, b'D', &desc_msg)?;
+        push_msg(&mut batch, b'E', &exec_msg)?;
+        push_msg(&mut batch, b'S', &[])?;
 
         if let Err(e) = self
             .stream
@@ -342,7 +383,7 @@ impl PgConnection {
 
     fn write_message(&mut self, tag: u8, payload: &[u8], is_commit: bool) -> Result<(), PgError> {
         let mut buf = Vec::with_capacity(5 + payload.len());
-        push_msg(&mut buf, tag, payload);
+        push_msg(&mut buf, tag, payload)?;
         self.stream
             .write_all(&buf)
             .and_then(|()| self.stream.flush())
@@ -382,19 +423,29 @@ impl PgConnection {
         }
         let tag = header[0];
         let len = i32::from_be_bytes([header[1], header[2], header[3], header[4]]);
-        if len < 4 {
+        let payload_len = usize::try_from(len).ok().and_then(|n| n.checked_sub(4));
+        let Some(payload_len) = payload_len.filter(|n| *n <= MAX_SERVER_MESSAGE) else {
             self.dead = true;
+            self.in_tx = false;
             return Err(PgError {
                 sqlstate: "08P01".to_string(),
                 message: format!("Invalid PostgreSQL message length {len}"),
                 uncertain_commit: is_commit,
             });
-        }
-        let payload_len = (len - 4) as usize;
-        let mut payload = vec![0u8; payload_len];
-        if payload_len > 0
-            && let Err(e) = self.stream.read_exact(&mut payload)
-        {
+        };
+        // Grow with the bytes that arrive, not with the length the server announces.
+        let mut payload = Vec::new();
+        let received = (&mut self.stream)
+            .take(payload_len as u64)
+            .read_to_end(&mut payload)
+            .and_then(|n| {
+                if n == payload_len {
+                    Ok(())
+                } else {
+                    Err(std::io::ErrorKind::UnexpectedEof.into())
+                }
+            });
+        if let Err(e) = received {
             self.dead = true;
             self.in_tx = false;
             return Err(PgError {
@@ -428,10 +479,12 @@ impl Drop for PgConnection {
     }
 }
 
-fn push_msg(out: &mut Vec<u8>, tag: u8, payload: &[u8]) {
+fn push_msg(out: &mut Vec<u8>, tag: u8, payload: &[u8]) -> Result<(), PgError> {
+    let len = wire_i32(payload.len().saturating_add(4))?;
     out.push(tag);
-    out.extend_from_slice(&((payload.len() + 4) as i32).to_be_bytes());
+    out.extend_from_slice(&len);
     out.extend_from_slice(payload);
+    Ok(())
 }
 
 fn parse_row_description(payload: &[u8]) -> (Vec<String>, Vec<u32>) {
@@ -545,5 +598,34 @@ fn parse_error_response(payload: &[u8], uncertain_commit: bool) -> PgError {
         sqlstate,
         message,
         uncertain_commit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_lengths_are_checked_instead_of_wrapping() {
+        assert_eq!(wire_i16(32_767).unwrap(), [0x7f, 0xff]);
+        assert_eq!(wire_i16(32_768).unwrap_err().sqlstate, "54023");
+        assert_eq!(wire_i16(65_537).unwrap_err().sqlstate, "54023");
+        assert_eq!(wire_i32(5).unwrap(), [0, 0, 0, 5]);
+        assert_eq!(
+            wire_i32(i32::MAX as usize + 1).unwrap_err().sqlstate,
+            "54000"
+        );
+        assert_eq!(wire_i32((1usize << 32) + 8).unwrap_err().sqlstate, "54000");
+    }
+
+    #[test]
+    fn nul_bytes_cannot_smuggle_protocol_fields() {
+        assert!(reject_nul("SQL text", "SELECT 1").is_ok());
+        assert_eq!(
+            reject_nul("User name", "app\0database\0admin")
+                .unwrap_err()
+                .sqlstate,
+            "22021"
+        );
     }
 }

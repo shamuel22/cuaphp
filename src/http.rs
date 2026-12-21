@@ -10,12 +10,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::compile;
 use crate::ext_hash::{os_random_bytes, to_hex};
@@ -31,6 +31,81 @@ static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADER_COUNT: usize = 128;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_CONNECTIONS: usize = 256;
+/// Time a client has to deliver its complete request, however slowly it trickles in.
+const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(30);
+
+static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+/// One slot of the connection cap, returned when the connection ends (even by panic).
+struct ConnectionSlot;
+
+impl ConnectionSlot {
+    fn acquire() -> Option<Self> {
+        ACTIVE_CONNECTIONS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < MAX_HTTP_CONNECTIONS).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Serve one accepted connection on its own thread, or refuse it when at capacity.
+fn spawn_connection(mut stream: TcpStream, config: &Arc<HttpServerConfig>) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(REQUEST_READ_DEADLINE));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let Some(slot) = ConnectionSlot::acquire() else {
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+        let _ = write_http_response(
+            &mut stream,
+            503,
+            &[("Content-Type".to_string(), "text/plain".to_string())],
+            b"Service Unavailable",
+            false,
+        );
+        return;
+    };
+    let config = Arc::clone(config);
+    let _ = thread::Builder::new().spawn(move || {
+        let _slot = slot;
+        handle_connection(stream, &config);
+    });
+}
+
+/// Reader enforcing a deadline for the whole request instead of a timeout per read.
+struct DeadlineReader {
+    stream: TcpStream,
+    deadline: Instant,
+}
+
+impl Read for DeadlineReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        self.stream.read(buf)
+    }
+}
+
+/// Read one line of at most `limit` bytes (longer lines are cut, which callers detect by size).
+fn read_limited_line(
+    reader: &mut BufReader<DeadlineReader>,
+    limit: usize,
+) -> std::io::Result<String> {
+    let mut line = String::new();
+    reader.take(limit as u64).read_line(&mut line)?;
+    Ok(line)
+}
 
 /// Per-request HTTP response state owned exclusively by one `Vm`.
 #[derive(Debug, Clone)]
@@ -42,6 +117,8 @@ pub struct HttpContext {
     pub session_id: Option<String>,
     pub session_started: bool,
     pub session_destroyed: bool,
+    /// Exclusive lock on the session, held until the request ends.
+    session_lock: Option<Arc<fs::File>>,
 }
 
 impl Default for HttpContext {
@@ -54,6 +131,7 @@ impl Default for HttpContext {
             session_id: None,
             session_started: false,
             session_destroyed: false,
+            session_lock: None,
         }
     }
 }
@@ -102,7 +180,9 @@ impl HttpContext {
         }
     }
 
-    pub fn load_session(&mut self, vm_heap: &mut crate::heap::Heap) -> PhpArray {
+    /// Lock and read the session, creating it if the client sent no valid ID. `None` if the
+    /// operating system cannot provide an unpredictable ID or the lock.
+    pub fn load_session(&mut self, vm_heap: &mut crate::heap::Heap) -> Option<PhpArray> {
         let _ = fs::create_dir_all(&self.session_dir);
         let _ = fs::set_permissions(&self.session_dir, fs::Permissions::from_mode(0o700));
         // Strict session ID validation: only reuse an existing server-created 32-char hex session
@@ -116,7 +196,7 @@ impl HttpContext {
         let sid = match existing_valid {
             Some(s) => s,
             None => {
-                let rand_bytes = os_random_bytes(16).unwrap_or_else(|_| vec![0x42; 16]);
+                let rand_bytes = os_random_bytes(16).ok()?;
                 let generated = String::from_utf8_lossy(&to_hex(&rand_bytes)).into_owned();
                 self.session_id = Some(generated.clone());
                 self.add_header(
@@ -127,6 +207,15 @@ impl HttpContext {
                 generated
             }
         };
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(self.session_dir.join(format!("sess_{sid}.lock")))
+            .ok()?;
+        lock.lock().ok()?;
+        self.session_lock = Some(Arc::new(lock));
         let path = session_file_path(&self.session_dir, &sid);
         if let Ok(bytes) = fs::read(&path)
             && let Ok(Value::Array(aid)) = json_decode(&bytes, true, vm_heap)
@@ -136,9 +225,9 @@ impl HttpContext {
                 vm_heap.retain_value(v);
             }
             vm_heap.release_array(aid);
-            return arr;
+            return Some(arr);
         }
-        PhpArray::new()
+        Some(PhpArray::new())
     }
 
     pub fn save_or_destroy_session(
@@ -165,8 +254,13 @@ impl HttpContext {
             if let Ok(json_bytes) = json_encode(&Value::Array(aid), 0, &temp_heap) {
                 let seq = SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let tmp = self.session_dir.join(format!("sess_{sid}_{seq}.tmp"));
-                if fs::write(&tmp, &json_bytes).is_ok() {
-                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+                let written = fs::OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .mode(0o600)
+                    .open(&tmp)
+                    .and_then(|mut f| f.write_all(&json_bytes));
+                if written.is_ok() {
                     let _ = fs::rename(&tmp, &path);
                 }
             }
@@ -271,13 +365,7 @@ pub fn start_http_server(config: HttpServerConfig) -> Result<RunningHttpServer, 
                     if flag.load(Ordering::SeqCst) {
                         break;
                     }
-                    let c = Arc::clone(&cfg);
-                    thread::spawn(move || {
-                        let _ = stream.set_nonblocking(false);
-                        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-                        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-                        handle_connection(stream, &c);
-                    });
+                    spawn_connection(stream, &cfg);
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
@@ -316,12 +404,7 @@ pub fn serve_blocking(config: HttpServerConfig) -> Result<(), String> {
         let Ok(stream) = incoming else {
             continue;
         };
-        let c = Arc::clone(&cfg);
-        thread::spawn(move || {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
-            handle_connection(stream, &c);
-        });
+        spawn_connection(stream, &cfg);
     }
     Ok(())
 }
@@ -345,11 +428,14 @@ fn read_http_request(stream: &mut TcpStream) -> RequestReadResult {
     let Ok(cloned) = stream.try_clone() else {
         return RequestReadResult::Closed;
     };
-    let mut reader = BufReader::new(cloned);
-    let mut request_line = String::new();
-    let Ok(n) = reader.read_line(&mut request_line) else {
+    let mut reader = BufReader::new(DeadlineReader {
+        stream: cloned,
+        deadline: Instant::now() + REQUEST_READ_DEADLINE,
+    });
+    let Ok(request_line) = read_limited_line(&mut reader, MAX_HTTP_HEADER_BYTES + 1) else {
         return RequestReadResult::Closed;
     };
+    let n = request_line.len();
     if n == 0 {
         return RequestReadResult::Closed;
     }
@@ -371,10 +457,11 @@ fn read_http_request(stream: &mut TcpStream) -> RequestReadResult {
     let mut content_length = 0usize;
     let mut total_header_bytes = n;
     loop {
-        let mut line = String::new();
-        let Ok(read) = reader.read_line(&mut line) else {
+        let budget = MAX_HTTP_HEADER_BYTES + 1 - total_header_bytes;
+        let Ok(line) = read_limited_line(&mut reader, budget) else {
             return RequestReadResult::Closed;
         };
+        let read = line.len();
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
         }
@@ -391,6 +478,9 @@ fn read_http_request(stream: &mut TcpStream) -> RequestReadResult {
                     Ok(_) => return RequestReadResult::Error(413, "Payload Too Large"),
                     Err(_) => return RequestReadResult::Error(400, "Invalid Content-Length"),
                 }
+            }
+            if key == "transfer-encoding" {
+                return RequestReadResult::Error(501, "Transfer-Encoding Not Supported");
             }
             headers.insert(key, val);
         }
@@ -654,6 +744,7 @@ fn write_http_response(
         413 => "Payload Too Large",
         422 => "Unprocessable Entity",
         431 => "Request Header Fields Too Large",
+        501 => "Not Implemented",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "OK",
@@ -697,10 +788,11 @@ fn parse_cookies(raw: &str) -> PhpArray {
     for part in raw.split(';') {
         let p = part.trim();
         if let Some((k, v)) = p.split_once('=') {
-            arr.insert(
-                ArrayKey::Bytes(k.trim().as_bytes().to_vec()),
-                Value::Bytes(v.trim().as_bytes().to_vec()),
-            );
+            // The first occurrence of a name wins, as in PHP.
+            let key = ArrayKey::Bytes(k.trim().as_bytes().to_vec());
+            if arr.get(&key).is_none() {
+                arr.insert(key, Value::Bytes(url_decode(v.trim())));
+            }
         }
     }
     arr

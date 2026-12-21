@@ -1,0 +1,10 @@
+ctor
+ok
+destroyed
+z
+B::__construct(): Argument #1 ($x) must be of type int, string given, called in __FILE__ on line 6
+Too few arguments to function B::__construct(), 0 passed in __FILE__ on line 7 and exactly 1 expected
+kd
+cl
+end
+kd

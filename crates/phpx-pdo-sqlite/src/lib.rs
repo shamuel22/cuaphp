@@ -206,6 +206,34 @@ impl SqliteConnection {
         Ok(last_changes)
     }
 
+    /// Compile `sql` without running it, reporting syntax and schema errors.
+    pub fn check(&mut self, sql: &str) -> Result<(), SqliteError> {
+        let bytes = sql.as_bytes();
+        let sql_len = c_int::try_from(bytes.len()).map_err(|_| SqliteError {
+            sqlstate: "HY000".to_string(),
+            code: 18,
+            message: "SQL statement exceeds maximum 32-bit length".to_string(),
+        })?;
+        let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
+        // SAFETY: `self.db` is open, `bytes` is valid for `sql_len` bytes, `stmt` is a valid
+        // out-pointer. Finalizing a NULL statement is a no-op.
+        let rc = unsafe {
+            sqlite3_prepare_v2(
+                self.db,
+                bytes.as_ptr().cast::<c_char>(),
+                sql_len,
+                &mut stmt,
+                ptr::null_mut(),
+            )
+        };
+        if rc != SQLITE_OK {
+            return Err(self.last_error(rc));
+        }
+        // SAFETY: `stmt` was just prepared and is finalized exactly once.
+        unsafe { sqlite3_finalize(stmt) };
+        Ok(())
+    }
+
     /// Prepare, bind 1-based positional parameters, execute, and collect all rows.
     pub fn execute_bound(
         &mut self,

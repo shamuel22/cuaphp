@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::bytecode::Visibility;
 use crate::heap::{ArrayKey, ClassDef, Heap, ObjectInstance, PhpArray, normalize_class_name};
-use crate::value::Value;
+use crate::value::{Value, format_php_float_json};
 
 pub const JSON_HEX_TAG: i64 = 1;
 pub const JSON_UNESCAPED_SLASHES: i64 = 64;
@@ -21,7 +22,7 @@ pub fn json_encode_with_classes(
     val: &Value,
     flags: i64,
     heap: &Heap,
-    classes: Option<&HashMap<String, ClassDef>>,
+    classes: Option<&HashMap<String, Arc<ClassDef>>>,
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     encode_value(val, flags, heap, classes, &mut out, 0, 0)?;
@@ -32,7 +33,7 @@ fn encode_value(
     val: &Value,
     flags: i64,
     heap: &Heap,
-    classes: Option<&HashMap<String, ClassDef>>,
+    classes: Option<&HashMap<String, Arc<ClassDef>>>,
     out: &mut Vec<u8>,
     depth: usize,
     indent: usize,
@@ -50,7 +51,7 @@ fn encode_value(
             if !f.is_finite() {
                 return Err("Inf and NaN cannot be JSON encoded".to_string());
             }
-            out.extend_from_slice(format!("{f}").as_bytes());
+            out.extend_from_slice(format_php_float_json(*f).as_bytes());
         }
         Value::Bytes(b) => encode_string(b, flags, out)?,
         Value::Array(id) => {

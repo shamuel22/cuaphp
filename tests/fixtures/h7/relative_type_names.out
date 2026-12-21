@@ -1,0 +1,4 @@
+R::a(): Return value must be of type R, Q returned
+R::b(): Argument #1 ($x) must be of type R, Q given, called in __FILE__ on line 3
+R2::c(): Return value must be of type R, Q returned
+R2::d(): Return value must be of type ?R2, Q returned

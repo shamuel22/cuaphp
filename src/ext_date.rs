@@ -190,6 +190,20 @@ pub fn parse_datetime_str(spec: &str, base_ts: i64) -> Option<i64> {
     None
 }
 
+/// `DateTimeInterface` format constants.
+pub fn date_format_const(name: &[u8]) -> Option<Value> {
+    let fmt: &[u8] = match name {
+        b"ATOM" | b"RFC3339" | b"W3C" => b"Y-m-d\\TH:i:sP",
+        b"ISO8601" => b"Y-m-d\\TH:i:sO",
+        b"COOKIE" => b"l, d-M-Y H:i:s T",
+        b"RFC822" | b"RFC1036" => b"D, d M y H:i:s O",
+        b"RFC1123" | b"RFC2822" | b"RSS" => b"D, d M Y H:i:s O",
+        b"RFC7231" => b"D, d M Y H:i:s \\G\\M\\T",
+        _ => return None,
+    };
+    Some(Value::Bytes(fmt.to_vec()))
+}
+
 impl Vm {
     pub(crate) fn construct_date_object(
         &mut self,
@@ -310,8 +324,9 @@ impl Vm {
                         .unwrap_or_else(|| Value::Bytes(b"UTC".to_vec()));
                     Some(BuiltinOutcome::Value(n))
                 }
-                _ => Some(BuiltinOutcome::Value(Value::Null)),
+                _ => Some(BuiltinOutcome::Undefined),
             },
+            "dateinterval" => Some(BuiltinOutcome::Undefined),
             "datetimeimmutable" | "datetime" => {
                 let is_immutable = ckey == "datetimeimmutable";
                 let (ts, tz_name, tz_off) = {
@@ -432,7 +447,7 @@ impl Vm {
                             Some(BuiltinOutcome::Value(Value::Object(oid)))
                         }
                     }
-                    _ => Some(BuiltinOutcome::Value(Value::Null)),
+                    _ => Some(BuiltinOutcome::Undefined),
                 }
             }
             _ => None,

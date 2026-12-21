@@ -153,6 +153,14 @@ impl<'a> Parser<'a> {
             TokenKind::Continue => self.parse_jump_stmt(false),
             TokenKind::Unset => self.parse_unset_stmt(),
             TokenKind::Global => self.parse_global_stmt(),
+            TokenKind::Static
+                if matches!(
+                    self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                    Some(TokenKind::Variable(_))
+                ) =>
+            {
+                self.parse_static_vars_stmt()
+            }
             TokenKind::Const => self.parse_const_decl_stmt(),
             TokenKind::Function if self.is_named_function_decl() => {
                 self.parse_function_decl(Vec::new())
@@ -293,6 +301,31 @@ impl<'a> Parser<'a> {
         let end = self.expect_stmt_end()?;
         Ok(Stmt {
             kind: StmtKind::Global(vars),
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_static_vars_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let start = self.peek().span;
+        self.pos += 1;
+        let mut vars = Vec::new();
+        loop {
+            let name = self.expect_variable()?;
+            let init = if matches!(self.peek().kind, TokenKind::Assign) {
+                self.pos += 1;
+                Some(self.parse_expr(0)?)
+            } else {
+                None
+            };
+            vars.push((name, init));
+            if !matches!(self.peek().kind, TokenKind::Comma) {
+                break;
+            }
+            self.pos += 1;
+        }
+        let end = self.expect_stmt_end()?;
+        Ok(Stmt {
+            kind: StmtKind::StaticVars(vars),
             span: start.merge(end),
         })
     }
@@ -1726,8 +1759,8 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
-            TokenKind::Function => self.parse_closure_expr(),
-            TokenKind::Fn => self.parse_arrow_function_expr(),
+            TokenKind::Function => self.parse_closure_expr(false),
+            TokenKind::Fn => self.parse_arrow_function_expr(false),
             TokenKind::Match => self.parse_match_expr(),
             TokenKind::Clone => {
                 self.pos += 1;
@@ -1857,7 +1890,7 @@ impl<'a> Parser<'a> {
                 ) =>
             {
                 self.pos += 1;
-                self.parse_closure_expr()
+                self.parse_closure_expr(true)
             }
             TokenKind::Static
                 if matches!(
@@ -1866,7 +1899,7 @@ impl<'a> Parser<'a> {
                 ) =>
             {
                 self.pos += 1;
-                self.parse_arrow_function_expr()
+                self.parse_arrow_function_expr(true)
             }
             TokenKind::Ident(_) | TokenKind::Backslash | TokenKind::Static => {
                 let qname = self.parse_qualified_name()?;
@@ -2076,7 +2109,7 @@ impl<'a> Parser<'a> {
         Ok((items, end))
     }
 
-    fn parse_arrow_function_expr(&mut self) -> Result<Expr, Diagnostic> {
+    fn parse_arrow_function_expr(&mut self, is_static: bool) -> Result<Expr, Diagnostic> {
         let start = self.peek().span;
         self.pos += 1;
         if matches!(self.peek().kind, TokenKind::Amp) {
@@ -2089,6 +2122,7 @@ impl<'a> Parser<'a> {
         let span = start.merge(expr.span);
         Ok(Expr {
             kind: ExprKind::ArrowFunction {
+                is_static,
                 params,
                 return_type,
                 expr: Box::new(expr),
@@ -2148,7 +2182,7 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_closure_expr(&mut self) -> Result<Expr, Diagnostic> {
+    fn parse_closure_expr(&mut self, is_static: bool) -> Result<Expr, Diagnostic> {
         let start = self.peek().span;
         self.pos += 1;
         if matches!(self.peek().kind, TokenKind::Amp) {
@@ -2180,6 +2214,7 @@ impl<'a> Parser<'a> {
         let (body, body_span) = self.parse_block_stmts()?;
         Ok(Expr {
             kind: ExprKind::Closure {
+                is_static,
                 params,
                 uses,
                 return_type,
@@ -2363,6 +2398,13 @@ fn desugar_interpolated(parts: Vec<StringPart>, span: Span) -> Expr {
 }
 
 fn ident_to_type_hint(name: &[u8]) -> TypeHint {
+    // `iterable` is an alias of `Traversable|array`.
+    if name.eq_ignore_ascii_case(b"iterable") {
+        return TypeHint::Union(vec![
+            TypeHint::Named(b"\\Traversable".to_vec()),
+            TypeHint::Array,
+        ]);
+    }
     if name.eq_ignore_ascii_case(b"int") {
         TypeHint::Int
     } else if name.eq_ignore_ascii_case(b"float") {
