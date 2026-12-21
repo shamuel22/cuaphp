@@ -1,0 +1,18 @@
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+bool(true)
+string(102) "ValueErrorsetcookie(): "path" option cannot contain ",", ";", " ", "\t", "\r", "\n", "\013", or "\014""
+string(102) "ValueErrorsetcookie(): "path" option cannot contain ",", ";", " ", "\t", "\r", "\n", "\013", or "\014""
+string(46) "ValueErrorsetcookie(): option "foo" is invalid"
+string(60) "ValueErrorsetcookie(): option array cannot have numeric keys"
+string(113) "ValueErrorsetcookie(): Argument #1 ($name) cannot contain "=", ",", ";", " ", "\t", "\r", "\n", "\013", or "\014""
+string(60) "ValueErrorsetcookie(): Argument #1 ($name) must not be empty"
+bool(true)
+string(82) "ValueErrorsetcookie(): "partitioned" option cannot be used without "secure" option"
+string(76) "ValueErrorsetcookie(): "expires" option cannot have a year greater than 9999"
+string(109) "ArgumentCountErrorsetcookie(): Expects exactly 3 arguments when argument #3 ($expires_or_options) is an array"
+string(104) "ValueErrorsetcookie(): "domain" option cannot contain ",", ";", " ", "\t", "\r", "\n", "\013", or "\014""
+bool(true)
+bool(false)

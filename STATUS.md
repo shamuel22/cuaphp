@@ -2,9 +2,9 @@
 
 ## Resume Context
 
-- **Active milestone:** H6 + Core Composer/Laravel Extensions + Claude Opus P0 Security/Soundness Audit Fixes complete — next: **Opus P1 Engine Contracts (unify Throwable/Closure/Generator as objects, `static $var`, `include` scope sharing, `Arc<FunctionChunk>` perf) & H7**
+- **Active milestone:** Claude Opus audit P0 and high-impact P1 fixes complete — next: **remaining engine contracts (user classes extending `Exception`, `include` scope sharing, destructuring) & H7**
 - **Session date:** 2026-12-21
-- **Last verified commit:** Pending commit (prior commit: `00a83c7`)
+- **Last verified commit:** Opus P1 commit on branch `fix/opus-audit-p1` (prior commit: `5c960fd`)
 - **What works (with evidence):**
   - **20 honest built-in PHP modules (`phpx -m`):** `Core`, `ctype`, `date`, `dom`, `fileinfo`, `filter`, `hash`, `json`, `mbstring`, `pcre` (`libpcre2-8`), `PDO`, `pdo_pgsql` (safe-Rust wire v3.0), `pdo_sqlite` (`libsqlite3`), `Reflection`, `session`, `SPL`, `standard`, `tokenizer`, `xml`, `zlib` (`libz`).
   - **Engine hooks & modern syntax:** `static function`/`static fn`, casts `(int)`/`(float)`/`(string)`/`(bool)`/`(array)`/`(object)`, bitwise ops (`&`, `|`, `^`, `~`, `<<`, `>>`), `**`, `<=>`, `?:`, `??=`, heredoc/nowdoc, hex/bin/oct/sci numbers, shebang `#!`, `<?=`, `const`, `ob_start`/`ob_get_clean`, `ArrayAccess`, `Countable`, `__toString()`, `JsonSerializable`, `__invoke()`, `IteratorAggregate`.
@@ -15,11 +15,13 @@
     - SQLite FFI `c_int::try_from` length guard (closing >2 GiB UB) and last-statement `changes` accuracy.
     - PDO UTF-8 safe SQL placeholder scanner (comments, quoted identifiers, `??`, `::`) + `SQLSTATE[HY093]` on missing bindings + `PDO::quote()`.
     - `json_encode` visibility filtering (never leaks `private`/`protected` properties), static method visibility enforcement, array copy refcount-1 alias unwrapping, `InvalidArgumentException` -> `LogicException` hierarchy, and `str_repeat`/`range` allocation bounds.
-  - **Verification:** `42/42` Rust workspace tests PASS (release), `20/20` Stage 4 differential PASS, `10/10` official `php-src/run-tests.php` PASS, `10/10` HTTP/PDO Invoice parity vs PHP `8.5.14` PASS, and all `5/5` Brief §8 Invoice scenarios PASS on SQLite & real PostgreSQL 18.
+  - **Opus audit P1 round:** see the `Fixed` section of `CHANGELOG.md`; regression tests in `tests/h7_opus_audit_p1.rs`.
+  - **Verification:** `69/69` Rust workspace tests PASS (release), `20/20` Stage 4 differential PASS, `10/10` HTTP/PDO Invoice parity vs PHP `8.5.14` PASS, and all `5/5` Brief §8 Invoice scenarios PASS on SQLite & real PostgreSQL 18. The official `php-src/run-tests.php` subset (`10/10` at `5c960fd`) was not rerun this round.
 - **Next atomic objective (Opus P1 + Composer/Laravel boot):**
-  1. Unify `Throwable` (allowing `class MyEx extends Exception`), `Closure` (`$this` binding + `Closure` type hint), and `Generator` (full frame save across `foreach`) as real heap objects; allow exceptions to cross callbacks/generators.
-  2. Support `static $var = init;` inside functions, shared variable scope in `include`/`require`, `[]` constant default expressions, `__callStatic`, and array destructuring `[$a, $b] = $arr`.
-  3. Switch `FunctionChunk` & `ClassDef` to `Arc<...>` (eliminating per-call bytecode cloning identified by Opus) and run differential + HTTP parity suites in GitHub Actions CI.
+  1. Allow user classes to extend `Exception` and other built-in classes.
+  2. Share variable scope with `include`/`require`; support `global $x`, array destructuring, argument unpacking, `$this->items[] = $x`, and user `Iterator` objects in `foreach`.
+  3. Bind `PDOStatement::bindParam()` by reference; add TLS and SCRAM to the PostgreSQL driver.
+  4. Run differential + HTTP parity suites in GitHub Actions CI.
 - **Exact reproduction command (from repo root):**
   ```bash
   cargo fmt --all -- --check && \

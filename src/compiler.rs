@@ -66,6 +66,7 @@ fn empty_chunk(name: Vec<u8>, return_type: Option<TypeHint>, strict_types: bool)
         call_specs: Vec::new(),
         capture_bindings: Vec::new(),
         exception_regions: Vec::new(),
+        static_count: 0,
     }
 }
 
@@ -103,6 +104,7 @@ impl<'a> ProgramCompiler<'a> {
         if raw.eq_ignore_ascii_case(b"self")
             || raw.eq_ignore_ascii_case(b"parent")
             || raw.eq_ignore_ascii_case(b"static")
+            || raw.eq_ignore_ascii_case(b"never")
         {
             return raw.to_vec();
         }
@@ -164,12 +166,28 @@ impl<'a> ProgramCompiler<'a> {
     }
 
     fn eval_const_expr(&mut self, expr: &Expr) -> Result<ConstId, Diagnostic> {
-        let c = match &expr.kind {
+        let c = self.fold_const_expr(expr)?;
+        Ok(self.add_const(c))
+    }
+
+    fn fold_const_expr(&self, expr: &Expr) -> Result<Constant, Diagnostic> {
+        Ok(match &expr.kind {
             ExprKind::Null => Constant::Null,
             ExprKind::Bool(b) => Constant::Bool(*b),
             ExprKind::Int(n) => Constant::Int(*n),
             ExprKind::Float(f) => Constant::Float(*f),
             ExprKind::Bytes(b) => Constant::Bytes(b.clone()),
+            ExprKind::Array(items) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    let key = match &item.key {
+                        Some(k) => Some(self.fold_const_expr(k)?),
+                        None => None,
+                    };
+                    out.push((key, self.fold_const_expr(&item.value)?));
+                }
+                Constant::Array(out)
+            }
             ExprKind::Unary {
                 op: UnaryOp::Neg,
                 expr: inner,
@@ -191,8 +209,7 @@ impl<'a> ProgramCompiler<'a> {
                     self.source.line_col(expr.span.start),
                 ));
             }
-        };
-        Ok(self.add_const(c))
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -224,7 +241,22 @@ impl<'a> ProgramCompiler<'a> {
                 Some(e) => Some(fn_c.prog.eval_const_expr(e)?),
                 None => None,
             };
-            let resolved_hint = p.type_hint.as_ref().map(|h| fn_c.prog.resolve_type_hint(h));
+            let null_default =
+                matches!(&p.default_expr, Some(e) if matches!(e.kind, ExprKind::Null));
+            let resolved_hint = p.type_hint.as_ref().map(|h| {
+                let resolved = fn_c.prog.resolve_type_hint(h);
+                // `T $x = null` implicitly makes the parameter nullable.
+                if null_default
+                    && !matches!(
+                        resolved,
+                        TypeHint::Nullable(_) | TypeHint::Mixed | TypeHint::Null
+                    )
+                {
+                    TypeHint::Nullable(Box::new(resolved))
+                } else {
+                    resolved
+                }
+            });
             let attributes = fn_c.prog.compile_attributes(&p.attributes)?;
             param_specs.push(ParamSpec {
                 name: p.name.clone(),
@@ -408,6 +440,14 @@ struct LoopContext {
     is_foreach: bool,
 }
 
+/// Lexically enclosing `try ... finally` part, used to route `break` / `continue`.
+struct FinallyContext {
+    /// Number of loops open when the `try` statement was entered.
+    loops_len: usize,
+    /// True inside the `finally` body itself, false inside `try` / `catch` bodies.
+    in_finally_body: bool,
+}
+
 struct FnCompiler<'p, 's> {
     prog: &'p mut ProgramCompiler<'s>,
     name: Vec<u8>,
@@ -418,7 +458,13 @@ struct FnCompiler<'p, 's> {
     line_map: Vec<u32>,
     vars: HashMap<Vec<u8>, Reg>,
     stmt_temps: Vec<Reg>,
+    /// Released temporaries available for reuse, keeping frames small in long functions.
+    free_temps: Vec<Reg>,
     loops: Vec<LoopContext>,
+    finally_ctx: Vec<FinallyContext>,
+    static_count: u32,
+    /// Set immediately before compiling the operand of `isset` / `??` / `empty`.
+    quiet_fetch: bool,
     call_specs: Vec<CallSpec>,
     capture_bindings: Vec<Vec<CaptureBinding>>,
     exception_regions: Vec<ExceptionRegion>,
@@ -452,7 +498,11 @@ impl<'p, 's> FnCompiler<'p, 's> {
             line_map: Vec::new(),
             vars,
             stmt_temps: Vec::new(),
+            free_temps: Vec::new(),
             loops: Vec::new(),
+            finally_ctx: Vec::new(),
+            static_count: 0,
+            quiet_fetch: false,
             call_specs: Vec::new(),
             capture_bindings: Vec::new(),
             exception_regions: Vec::new(),
@@ -476,6 +526,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
             call_specs: self.call_specs,
             capture_bindings: self.capture_bindings,
             exception_regions: self.exception_regions,
+            static_count: self.static_count,
         }
     }
 
@@ -870,14 +921,37 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     ));
                 }
                 let target_idx = self.loops.len() - lvl;
-                let foreach_pops = self.loops[(target_idx + 1)..]
-                    .iter()
-                    .filter(|inner| inner.is_foreach)
-                    .count();
-                for _ in 0..foreach_pops {
-                    self.emit(Instruction::ForeachEnd, line);
+                // `try` statements opened inside the loop we are leaving.
+                let mut crosses_finally = false;
+                for ctx in &self.finally_ctx {
+                    if ctx.loops_len > target_idx {
+                        if ctx.in_finally_body {
+                            return Err(Diagnostic::compile_error(
+                                "jump out of a finally block is disallowed",
+                                self.prog.source.path().to_path_buf(),
+                                self.prog.source.line_col(stmt.span.start),
+                            ));
+                        }
+                        crosses_finally = true;
+                    }
                 }
-                let pc = self.emit_placeholder(Instruction::Jump { target: 0 }, line);
+                let pc = if crosses_finally {
+                    let foreach_depth = self.foreach_depth(target_idx + 1);
+                    self.emit_placeholder(
+                        Instruction::JumpFinally {
+                            target: 0,
+                            foreach_depth,
+                        },
+                        line,
+                    )
+                } else {
+                    let foreach_pops =
+                        self.foreach_depth(self.loops.len()) - self.foreach_depth(target_idx + 1);
+                    for _ in 0..foreach_pops {
+                        self.emit(Instruction::ForeachEnd, line);
+                    }
+                    self.emit_placeholder(Instruction::Jump { target: 0 }, line)
+                };
                 if is_break {
                     self.loops[target_idx].break_patches.push(pc);
                 } else {
@@ -921,6 +995,43 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 Ok(())
             }
             StmtKind::Global(_) => Ok(()),
+            StmtKind::StaticVars(vars) => {
+                for (name, init) in vars {
+                    let slot = self.var_reg(name, stmt.span)?;
+                    let index = self.static_count;
+                    self.static_count += 1;
+                    let bind = self.emit_placeholder(
+                        Instruction::BindStatic {
+                            slot,
+                            index,
+                            target: 0,
+                        },
+                        line,
+                    );
+                    let mark = self.stmt_temps.len();
+                    let src = match init {
+                        Some(e) => self.compile_expr(e)?,
+                        None => {
+                            let c = self.prog.add_const(Constant::Null);
+                            let r = self.alloc_reg(stmt.span)?;
+                            self.emit(
+                                Instruction::LoadConst {
+                                    dst: r,
+                                    constant: c,
+                                },
+                                line,
+                            );
+                            r
+                        }
+                    };
+                    let dst = self.alloc_reg(stmt.span)?;
+                    self.emit(Instruction::AssignVar { dst, slot, src }, line);
+                    self.release_temps_since(mark, line);
+                    let after = self.current_pc();
+                    self.patch_jump(bind, after);
+                }
+                Ok(())
+            }
             StmtKind::ConstDecl(items) => {
                 let mark = self.stmt_temps.len();
                 for (name, val_expr) in items {
@@ -975,6 +1086,18 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 catches,
                 finally_body,
             } => {
+                let foreach_depth = self.foreach_depth(self.loops.len());
+                let finally_depth = self
+                    .finally_ctx
+                    .iter()
+                    .filter(|c| c.in_finally_body)
+                    .count() as u32;
+                if finally_body.is_some() {
+                    self.finally_ctx.push(FinallyContext {
+                        loops_len: self.loops.len(),
+                        in_finally_body: false,
+                    });
+                }
                 let try_start = self.current_pc();
                 for s in body {
                     self.compile_stmt(s)?;
@@ -1010,10 +1133,16 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 }
 
                 let finally_target = if let Some(f_stmts) = finally_body {
+                    self.emit(Instruction::EnterFinally, line);
                     let ft = self.current_pc();
+                    self.finally_ctx
+                        .last_mut()
+                        .expect("balanced finally contexts")
+                        .in_finally_body = true;
                     for s in f_stmts {
                         self.compile_stmt(s)?;
                     }
+                    self.finally_ctx.pop();
                     self.emit(Instruction::EndFinally, line);
                     Some(ft)
                 } else {
@@ -1025,13 +1154,28 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     try_end,
                     catches: catch_clauses,
                     finally_target,
+                    foreach_depth,
+                    finally_depth,
                 });
                 Ok(())
             }
         }
     }
 
+    /// Number of `foreach` loops among the outermost `len` open loops.
+    fn foreach_depth(&self, len: usize) -> u32 {
+        self.loops[..len].iter().filter(|l| l.is_foreach).count() as u32
+    }
+
+    /// Compile the operand of `isset` / `??` / `empty`: the fetch chain itself never throws for
+    /// missing or inaccessible properties (nested call arguments are unaffected).
+    fn compile_quiet(&mut self, expr: &Expr) -> Result<Reg, Diagnostic> {
+        self.quiet_fetch = true;
+        self.compile_expr(expr)
+    }
+
     fn compile_expr(&mut self, expr: &Expr) -> Result<Reg, Diagnostic> {
+        let quiet = std::mem::take(&mut self.quiet_fetch);
         let line = self.line(expr.span);
         match &expr.kind {
             ExprKind::Null => {
@@ -1153,6 +1297,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                         self.prog.source.line_col(expr.span.start),
                     ));
                 };
+                self.quiet_fetch = quiet;
                 let arr_reg = self.compile_expr(target)?;
                 let key_reg = self.compile_expr(k_expr)?;
                 let dst = self.alloc_reg(expr.span)?;
@@ -1167,13 +1312,23 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 Ok(dst)
             }
             ExprKind::PropertyFetch { object, name } => {
+                self.quiet_fetch = quiet;
                 let obj = self.compile_expr(object)?;
                 let prop = self.prog.add_const(Constant::Bytes(name.clone()));
                 let dst = self.alloc_reg(expr.span)?;
-                self.emit(Instruction::PropGet { dst, obj, prop }, line);
+                self.emit(
+                    Instruction::PropGet {
+                        dst,
+                        obj,
+                        prop,
+                        quiet,
+                    },
+                    line,
+                );
                 Ok(dst)
             }
             ExprKind::NullsafePropertyFetch { object, name } => {
+                self.quiet_fetch = quiet;
                 let obj = self.compile_expr(object)?;
                 let dst = self.alloc_reg(expr.span)?;
                 let null_c = self.prog.add_const(Constant::Null);
@@ -1202,7 +1357,15 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     line,
                 );
                 let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                self.emit(Instruction::PropGet { dst, obj, prop }, line);
+                self.emit(
+                    Instruction::PropGet {
+                        dst,
+                        obj,
+                        prop,
+                        quiet,
+                    },
+                    line,
+                );
                 let jmp_end = self.emit_placeholder(Instruction::Jump { target: 0 }, line);
                 let null_pc = self.current_pc();
                 self.patch_jump(jmp_null, null_pc);
@@ -1296,6 +1459,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                         dst,
                         class_name: cname,
                         prop,
+                        quiet,
                     },
                     line,
                 );
@@ -1460,6 +1624,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                             dst: cur,
                             class_name: cname,
                             prop,
+                            quiet: false,
                         },
                         line,
                     );
@@ -1589,7 +1754,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
             ExprKind::Coalesce { lhs, rhs } => {
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(Instruction::PushSuppress, line);
-                let l_reg = self.compile_expr(lhs)?;
+                let l_reg = self.compile_quiet(lhs)?;
                 self.emit(Instruction::PopSuppress, line);
                 let null_c = self.prog.add_const(Constant::Null);
                 let null_r = self.alloc_reg(expr.span)?;
@@ -1663,7 +1828,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 };
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(Instruction::PushSuppress, line);
-                let cur_reg = self.compile_expr(&read_expr)?;
+                let cur_reg = self.compile_quiet(&read_expr)?;
                 self.emit(Instruction::PopSuppress, line);
                 let null_c = self.prog.add_const(Constant::Null);
                 let null_r = self.alloc_reg(expr.span)?;
@@ -1803,10 +1968,12 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 Ok(dst)
             }
             ExprKind::ArrowFunction {
+                is_static,
                 params,
                 return_type,
                 expr: body_expr,
             } => {
+                let has_this = !is_static && self.this_slot.is_some();
                 let param_set: HashSet<Vec<u8>> = params.iter().map(|p| p.name.clone()).collect();
                 let mut free_vars = Vec::new();
                 collect_free_vars(body_expr, &param_set, &mut free_vars);
@@ -1837,7 +2004,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     &uses,
                     return_type.clone(),
                     &[ret_stmt],
-                    false,
+                    has_this,
                     expr.span,
                 )?;
                 let dst = self.alloc_reg(expr.span)?;
@@ -2035,6 +2202,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                             dst: cur,
                             obj,
                             prop,
+                            quiet: false,
                         },
                         line,
                     );
@@ -2063,6 +2231,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                             dst: cur,
                             class_name: cname,
                             prop,
+                            quiet: false,
                         },
                         line,
                     );
@@ -2113,11 +2282,13 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 Ok(dst)
             }
             ExprKind::Closure {
+                is_static,
                 params,
                 uses,
                 return_type,
                 body,
             } => {
+                let has_this = !is_static && self.this_slot.is_some();
                 let mut bindings = Vec::with_capacity(uses.len());
                 for u in uses {
                     let src_slot = self.var_reg(&u.name, expr.span)?;
@@ -2135,7 +2306,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     uses,
                     return_type.clone(),
                     body,
-                    false,
+                    has_this,
                     expr.span,
                 )?;
                 let dst = self.alloc_reg(expr.span)?;
@@ -2231,7 +2402,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                         }
                         LValue::Property { object, name } => {
                             self.emit(Instruction::PushSuppress, line);
-                            let obj = self.compile_expr(object)?;
+                            let obj = self.compile_quiet(object)?;
                             let prop = self.prog.add_const(Constant::Bytes(name.clone()));
                             let val = self.alloc_reg(expr.span)?;
                             self.emit(
@@ -2239,6 +2410,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                                     dst: val,
                                     obj,
                                     prop,
+                                    quiet: true,
                                 },
                                 line,
                             );
@@ -2271,6 +2443,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                                     dst: val,
                                     class_name: cname,
                                     prop,
+                                    quiet: true,
                                 },
                                 line,
                             );
@@ -2315,7 +2488,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     self.emit(Instruction::EmptyVar { dst, slot }, line);
                 } else {
                     self.emit(Instruction::PushSuppress, line);
-                    let r = self.compile_expr(inner)?;
+                    let r = self.compile_quiet(inner)?;
                     self.emit(Instruction::PopSuppress, line);
                     self.emit(Instruction::Not { dst, src: r }, line);
                 }
@@ -2344,10 +2517,12 @@ impl<'p, 's> FnCompiler<'p, 's> {
         for k in keys {
             evaluated.push(self.compile_expr(k)?);
         }
+        // Key registers must be contiguous, so they cannot come from the free list.
         let start = Reg(self.next_reg);
         let line = self.line(span);
         for src in evaluated {
-            let dst = self.alloc_reg(span)?;
+            let dst = self.alloc_raw_reg(span)?;
+            self.stmt_temps.push(dst);
             self.emit(Instruction::Move { dst, src }, line);
         }
         Ok((start, keys.len() as u32))
@@ -2398,7 +2573,10 @@ impl<'p, 's> FnCompiler<'p, 's> {
     }
 
     fn alloc_reg(&mut self, span: Span) -> Result<Reg, Diagnostic> {
-        let reg = self.alloc_raw_reg(span)?;
+        let reg = match self.free_temps.pop() {
+            Some(reg) => reg,
+            None => self.alloc_raw_reg(span)?,
+        };
         self.stmt_temps.push(reg);
         Ok(reg)
     }
@@ -2407,6 +2585,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
         let temps: Vec<Reg> = self.stmt_temps.drain(mark..).collect();
         for reg in temps {
             self.emit(Instruction::UnsetVar { slot: reg }, line);
+            self.free_temps.push(reg);
         }
     }
 
@@ -2428,6 +2607,8 @@ impl<'p, 's> FnCompiler<'p, 's> {
     fn patch_jump(&mut self, idx: usize, target: u32) {
         match &mut self.instructions[idx] {
             Instruction::Jump { target: t }
+            | Instruction::JumpFinally { target: t, .. }
+            | Instruction::BindStatic { target: t, .. }
             | Instruction::JumpIfFalse { target: t, .. }
             | Instruction::JumpIfTrue { target: t, .. } => *t = target,
             _ => unreachable!("attempted to patch non-jump instruction"),

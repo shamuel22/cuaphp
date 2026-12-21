@@ -1,0 +1,8 @@
+Call to undefined method DateTime::bogus()
+Call to undefined method PDO::bogus()
+Call to undefined method ArrayObject::bogus()
+Call to undefined method Closure::bogus()
+Call to undefined method Closure::bogus()
+Call to undefined method Generator::bogus()
+Call to undefined method Exception::bogus()
+Call to a member function x() on null

@@ -7,16 +7,22 @@ use std::collections::HashMap;
 use phpx_pdo_sqlite::{SqliteConnection, SqliteError, SqliteValue};
 
 use crate::bytecode::{CallSpec, UnitId};
-use crate::heap::{ArrayKey, ExceptionObject, ObjectId, ObjectInstance, PhpArray};
+use crate::heap::{ArrayKey, ExceptionObject, NativeHandle, ObjectId, ObjectInstance, PhpArray};
+use crate::host::Host;
 use crate::pdo_pgsql::{PgConnection, PgError, PgValue};
 use crate::stdlib::BuiltinOutcome;
-use crate::value::Value;
+use crate::value::{Value, given_type_name};
 use crate::vm::{CallFrame, Vm};
 
 pub const PDO_FETCH_ASSOC: i64 = 2;
 pub const PDO_FETCH_NUM: i64 = 3;
 pub const PDO_FETCH_BOTH: i64 = 4;
+pub const PDO_FETCH_OBJ: i64 = 5;
+pub const PDO_FETCH_COLUMN: i64 = 7;
+pub const PDO_FETCH_KEY_PAIR: i64 = 12;
 pub const PDO_ATTR_ERRMODE: i64 = 3;
+pub const PDO_ATTR_DRIVER_NAME: i64 = 16;
+pub const PDO_ATTR_DEFAULT_FETCH_MODE: i64 = 19;
 pub const PDO_ERRMODE_SILENT: i64 = 0;
 pub const PDO_ERRMODE_WARNING: i64 = 1;
 pub const PDO_ERRMODE_EXCEPTION: i64 = 2;
@@ -99,26 +105,68 @@ impl DbValue {
 #[derive(Debug, Clone)]
 pub(crate) struct DbError {
     pub sqlstate: String,
+    /// Complete `PDOException` message.
     pub message: String,
+    /// Driver-specific code and message, as in `errorInfo[1]` and `errorInfo[2]`.
+    pub driver: Option<(i64, String)>,
+}
+
+impl DbError {
+    fn new(sqlstate: &str, message: impl Into<String>) -> Self {
+        Self {
+            sqlstate: sqlstate.to_string(),
+            message: message.into(),
+            driver: None,
+        }
+    }
+
+    /// The connection was dropped underneath the PHP object.
+    fn closed() -> Self {
+        Self::new("08003", "SQLSTATE[08003]: PDO connection is closed")
+    }
 }
 
 impl From<SqliteError> for DbError {
     fn from(e: SqliteError) -> Self {
-        let message = format!("SQLSTATE[{}]: {}", e.sqlstate, e.message);
+        let kind = if e.sqlstate == "23000" {
+            "Integrity constraint violation"
+        } else {
+            "General error"
+        };
         Self {
+            message: format!("SQLSTATE[{}]: {kind}: {} {}", e.sqlstate, e.code, e.message),
             sqlstate: e.sqlstate,
-            message,
+            driver: Some((i64::from(e.code), e.message)),
         }
     }
 }
 
 impl From<PgError> for DbError {
     fn from(e: PgError) -> Self {
-        let message = format!("SQLSTATE[{}]: {}", e.sqlstate, e.message);
         Self {
+            message: format!("SQLSTATE[{}]: {}", e.sqlstate, e.message),
             sqlstate: e.sqlstate,
-            message,
+            // libpq reports PGRES_FATAL_ERROR (7) for every failed command.
+            driver: Some((7, e.message)),
         }
+    }
+}
+
+/// Reject `sslmode` values that promise an encrypted connection: this client has no TLS, and
+/// connecting anyway would send credentials in cleartext.
+fn check_pg_sslmode(mode: &str) -> Result<(), DbError> {
+    match mode {
+        "disable" | "allow" | "prefer" => Ok(()),
+        "require" | "verify-ca" | "verify-full" => Err(DbError::new(
+            "08006",
+            format!(
+                "SQLSTATE[08006] [7] sslmode={mode} requires TLS, which this PostgreSQL driver does not support"
+            ),
+        )),
+        other => Err(DbError::new(
+            "08006",
+            format!("SQLSTATE[08006] [7] invalid sslmode value: \"{other}\""),
+        )),
     }
 }
 
@@ -142,6 +190,14 @@ impl PdoBackend {
         match self {
             Self::Sqlite(c) => Ok(c.exec_batch(sql)?),
             Self::Postgres(c) => Ok(c.simple_query(sql)?.affected_rows),
+        }
+    }
+
+    /// Report syntax errors at `prepare()` time where the backend can do so without a round trip.
+    fn check(&mut self, sql: &str) -> Result<(), DbError> {
+        match self {
+            Self::Sqlite(c) => Ok(c.check(sql)?),
+            Self::Postgres(_) => Ok(()),
         }
     }
 
@@ -254,13 +310,27 @@ pub(crate) struct PdoStmtState {
     pub rows: Vec<Vec<DbValue>>,
     pub cursor: usize,
     pub affected_rows: i64,
+    /// Mode of `fetch()` calls that do not name one.
+    pub fetch_mode: i64,
+    /// `None` until executed; then the outcome of the last operation.
+    pub last_result: Option<Result<(), DbError>>,
+}
+
+/// A live database connection, shared by its `PDO` object and that object's statements.
+pub(crate) struct PdoConn {
+    backend: PdoBackend,
+    /// PHP objects keeping the connection open.
+    owners: usize,
+    errmode: i64,
+    default_fetch: i64,
+    last_result: Option<Result<(), DbError>>,
 }
 
 #[derive(Default)]
 pub(crate) struct PdoRegistry {
     next_conn_id: i64,
     next_stmt_id: i64,
-    connections: HashMap<i64, PdoBackend>,
+    connections: HashMap<i64, PdoConn>,
     statements: HashMap<i64, PdoStmtState>,
 }
 
@@ -270,19 +340,52 @@ impl PdoRegistry {
         self.connections.clear();
     }
 
-    fn add_conn(&mut self, backend: PdoBackend) -> i64 {
+    fn add_conn(&mut self, conn: PdoConn) -> i64 {
         self.next_conn_id += 1;
         let id = self.next_conn_id;
-        self.connections.insert(id, backend);
+        self.connections.insert(id, conn);
         id
     }
 
     fn add_stmt(&mut self, stmt: PdoStmtState) -> i64 {
+        if let Some(conn) = self.connections.get_mut(&stmt.conn_id) {
+            conn.owners += 1;
+        }
         self.next_stmt_id += 1;
         let id = self.next_stmt_id;
         self.statements.insert(id, stmt);
         id
     }
+
+    /// Drop one owner of a connection. The last one closes it, rolling back any open transaction.
+    pub fn release_connection(&mut self, id: i64) {
+        let Some(conn) = self.connections.get_mut(&id) else {
+            return;
+        };
+        conn.owners = conn.owners.saturating_sub(1);
+        if conn.owners == 0
+            && let Some(mut conn) = self.connections.remove(&id)
+            && conn.backend.in_transaction()
+        {
+            // Closing the handle discards the transaction even if this fails.
+            let _ = conn.backend.rollback();
+        }
+    }
+
+    pub fn release_statement(&mut self, id: i64) {
+        if let Some(stmt) = self.statements.remove(&id) {
+            self.release_connection(stmt.conn_id);
+        }
+    }
+}
+
+/// Where a PDO operation was called, for error reporting.
+struct PdoCall {
+    conn_id: i64,
+    stmt_id: Option<i64>,
+    func: String,
+    unit_id: UnitId,
+    line: Option<u32>,
 }
 
 impl Vm {
@@ -291,6 +394,12 @@ impl Vm {
             b"FETCH_ASSOC" => Some(Value::Int(PDO_FETCH_ASSOC)),
             b"FETCH_NUM" => Some(Value::Int(PDO_FETCH_NUM)),
             b"FETCH_BOTH" => Some(Value::Int(PDO_FETCH_BOTH)),
+            b"FETCH_OBJ" => Some(Value::Int(PDO_FETCH_OBJ)),
+            b"FETCH_COLUMN" => Some(Value::Int(PDO_FETCH_COLUMN)),
+            b"FETCH_KEY_PAIR" => Some(Value::Int(PDO_FETCH_KEY_PAIR)),
+            b"ATTR_DEFAULT_FETCH_MODE" => Some(Value::Int(PDO_ATTR_DEFAULT_FETCH_MODE)),
+            b"ATTR_DRIVER_NAME" => Some(Value::Int(PDO_ATTR_DRIVER_NAME)),
+            b"ERR_NONE" => Some(Value::Bytes(b"00000".to_vec())),
             b"ATTR_ERRMODE" => Some(Value::Int(PDO_ATTR_ERRMODE)),
             b"ERRMODE_SILENT" => Some(Value::Int(PDO_ERRMODE_SILENT)),
             b"ERRMODE_WARNING" => Some(Value::Int(PDO_ERRMODE_WARNING)),
@@ -314,164 +423,210 @@ impl Vm {
         let user = self.pdo_arg_string(spec, frames, 1);
         let pass = self.pdo_arg_string(spec, frames, 2);
 
-        let backend = if let Some(path) = dsn.strip_prefix("sqlite:") {
-            match SqliteConnection::open(path) {
-                Ok(conn) => PdoBackend::Sqlite(conn),
-                Err(err) => return self.pdo_throw(DbError::from(err), unit_id, line),
-            }
-        } else if let Some(rest) = dsn.strip_prefix("pgsql:") {
-            let mut host = "127.0.0.1".to_string();
-            let mut port = 5432u16;
-            let mut dbname = String::new();
-            let mut eff_user = user;
-            let mut eff_pass = pass;
-            for part in rest.split(';') {
-                let p = part.trim();
-                if let Some((k, v)) = p.split_once('=') {
-                    match k.trim().to_ascii_lowercase().as_str() {
-                        "host" => host = v.trim().to_string(),
-                        "port" => {
-                            if let Ok(n) = v.trim().parse::<u16>() {
-                                port = n;
-                            }
-                        }
-                        "dbname" => dbname = v.trim().to_string(),
-                        "user" if eff_user.is_empty() => eff_user = v.trim().to_string(),
-                        "password" if eff_pass.is_empty() => eff_pass = v.trim().to_string(),
-                        _ => {}
-                    }
+        let backend = match open_backend(&dsn, user, pass) {
+            Ok(b) => b,
+            // The constructor throws regardless of the error mode.
+            Err(err) => return self.pdo_throw(&err, unit_id, line),
+        };
+        let mut conn = PdoConn {
+            backend,
+            owners: 1,
+            errmode: PDO_ERRMODE_EXCEPTION,
+            default_fetch: PDO_FETCH_BOTH,
+            last_result: None,
+        };
+        if let Some(opts) = spec.args.get(3)
+            && let Value::Array(aid) = *self
+                .heap
+                .deref_value(&frames.last().unwrap().regs[opts.reg.0 as usize])
+        {
+            for (k, v) in self.heap.array(aid).raw_entries().iter().flatten() {
+                let ArrayKey::Int(attr) = k else {
+                    continue;
+                };
+                let val = self.heap.deref_value(v);
+                if let Err((class, msg)) = set_conn_attribute(&mut conn, *attr, val, &self.heap) {
+                    let msg = format!("PDO::__construct(): {msg}");
+                    return BuiltinOutcome::Throw(self.alloc_exc(class, msg, unit_id, line));
                 }
             }
-            if eff_user.is_empty() {
-                eff_user = std::env::var("USER").unwrap_or_else(|_| "postgres".to_string());
-            }
-            match PgConnection::connect(&host, port, &eff_user, &eff_pass, &dbname) {
-                Ok(conn) => PdoBackend::Postgres(conn),
-                Err(err) => return self.pdo_throw(DbError::from(err), unit_id, line),
-            }
-        } else {
-            return self.pdo_throw(
-                DbError {
-                    sqlstate: "IM002".to_string(),
-                    message: format!("could not find driver for DSN '{dsn}'"),
-                },
-                unit_id,
-                line,
-            );
-        };
+        }
 
-        let conn_id = self.pdo.add_conn(backend);
-        let mut props = HashMap::new();
-        props.insert(b"__pdo_conn".to_vec(), Value::Int(conn_id));
+        let conn_id = self.pdo.add_conn(conn);
         let oid = self.heap.alloc_object(ObjectInstance {
             class_name: b"PDO".to_vec(),
-            prop_order: vec![b"__pdo_conn".to_vec()],
-            props,
+            prop_order: Vec::new(),
+            props: HashMap::new(),
             destroyed: false,
         });
+        self.heap
+            .attach_native(oid, NativeHandle::PdoConnection(conn_id));
         BuiltinOutcome::Value(Value::Object(oid))
     }
 
+    /// Record a failed operation and report it according to the connection's error mode.
+    fn pdo_fail(&mut self, call: &PdoCall, err: DbError, host: &mut dyn Host) -> BuiltinOutcome {
+        let mut errmode = PDO_ERRMODE_EXCEPTION;
+        if let Some(conn) = self.pdo.connections.get_mut(&call.conn_id) {
+            errmode = conn.errmode;
+            if call.stmt_id.is_none() {
+                conn.last_result = Some(Err(err.clone()));
+            }
+        }
+        if let Some(st) = call.stmt_id.and_then(|id| self.pdo.statements.get_mut(&id)) {
+            st.last_result = Some(Err(err.clone()));
+        }
+        match errmode {
+            PDO_ERRMODE_SILENT => {}
+            PDO_ERRMODE_WARNING => {
+                let msg = format!("{}(): {}", call.func, err.message);
+                self.emit_warning(host, msg, call.unit_id, call.line);
+            }
+            _ => return self.pdo_throw(&err, call.unit_id, call.line),
+        }
+        BuiltinOutcome::Value(Value::Bool(false))
+    }
+
+    /// Run an operation on the call's connection, reporting failures per the error mode.
+    fn pdo_run<T>(
+        &mut self,
+        call: &PdoCall,
+        host: &mut dyn Host,
+        op: impl FnOnce(&mut PdoBackend) -> Result<T, DbError>,
+    ) -> Result<T, BuiltinOutcome> {
+        let result = match self.pdo.connections.get_mut(&call.conn_id) {
+            Some(conn) => op(&mut conn.backend),
+            None => Err(DbError::closed()),
+        };
+        match result {
+            Ok(v) => {
+                if let Some(st) = call.stmt_id.and_then(|id| self.pdo.statements.get_mut(&id)) {
+                    st.last_result = Some(Ok(()));
+                } else if let Some(conn) = self.pdo.connections.get_mut(&call.conn_id) {
+                    conn.last_result = Some(Ok(()));
+                }
+                Ok(v)
+            }
+            Err(e) => Err(self.pdo_fail(call, e, host)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn call_pdo_method(
         &mut self,
         oid: ObjectId,
         mlower: &[u8],
         spec: &CallSpec,
         frames: &mut [CallFrame],
+        host: &mut dyn Host,
         unit_id: UnitId,
         line: Option<u32>,
     ) -> BuiltinOutcome {
-        let conn_id = match self.heap.object(oid).props.get(b"__pdo_conn".as_slice()) {
-            Some(Value::Int(id)) => *id,
-            _ => {
-                return self.pdo_throw(
-                    DbError {
-                        sqlstate: "08003".to_string(),
-                        message: "PDO connection not initialized".to_string(),
-                    },
-                    unit_id,
-                    line,
-                );
-            }
+        let Some(NativeHandle::PdoConnection(conn_id)) = self.heap.native_handle(oid) else {
+            return self.pdo_throw(&DbError::closed(), unit_id, line);
+        };
+        let call_as = |name: &str| PdoCall {
+            conn_id,
+            stmt_id: None,
+            func: format!("PDO::{name}"),
+            unit_id,
+            line,
         };
 
         match mlower {
-            b"setattribute" => BuiltinOutcome::Value(Value::Bool(true)),
-            b"getattribute" => {
-                let attr = spec.args.first().map_or(0, |a| {
-                    frames.last().unwrap().regs[a.reg.0 as usize].to_int(&self.heap)
+            b"setattribute" => {
+                let attr = self.pdo_arg_int(spec, frames, 0).unwrap_or(0);
+                let val = spec.args.get(1).map_or(Value::Null, |a| {
+                    self.heap
+                        .deref_value(&frames.last().unwrap().regs[a.reg.0 as usize])
+                        .clone()
                 });
-                if attr == PDO_ATTR_ERRMODE {
-                    BuiltinOutcome::Value(Value::Int(PDO_ERRMODE_EXCEPTION))
-                } else {
-                    BuiltinOutcome::Value(Value::Null)
+                let Some(conn) = self.pdo.connections.get_mut(&conn_id) else {
+                    return BuiltinOutcome::Value(Value::Bool(false));
+                };
+                match set_conn_attribute(conn, attr, &val, &self.heap) {
+                    Ok(known) => BuiltinOutcome::Value(Value::Bool(known)),
+                    Err((class, msg)) => {
+                        let msg = format!("PDO::setAttribute(): {msg}");
+                        BuiltinOutcome::Throw(self.alloc_exc(class, msg, unit_id, line))
+                    }
                 }
+            }
+            b"getattribute" => {
+                let attr = self.pdo_arg_int(spec, frames, 0).unwrap_or(0);
+                let known = self.pdo.connections.get(&conn_id).and_then(|c| match attr {
+                    PDO_ATTR_ERRMODE => Some(Value::Int(c.errmode)),
+                    PDO_ATTR_DEFAULT_FETCH_MODE => Some(Value::Int(c.default_fetch)),
+                    PDO_ATTR_DRIVER_NAME => Some(Value::Bytes(
+                        if c.backend.is_postgres() {
+                            b"pgsql".as_slice()
+                        } else {
+                            b"sqlite"
+                        }
+                        .to_vec(),
+                    )),
+                    _ => None,
+                });
+                match known {
+                    Some(v) => BuiltinOutcome::Value(v),
+                    None => self.pdo_fail(
+                        &call_as("getAttribute"),
+                        DbError::new(
+                            "IM001",
+                            "SQLSTATE[IM001]: Driver does not support this function: driver does not support that attribute",
+                        ),
+                        host,
+                    ),
+                }
+            }
+            b"errorcode" => {
+                let last = self
+                    .pdo
+                    .connections
+                    .get(&conn_id)
+                    .and_then(|c| c.last_result.as_ref());
+                BuiltinOutcome::Value(error_code(last))
+            }
+            b"errorinfo" => {
+                let last = self
+                    .pdo
+                    .connections
+                    .get(&conn_id)
+                    .and_then(|c| c.last_result.as_ref());
+                let info = error_info(last);
+                BuiltinOutcome::Value(Value::Array(self.heap.alloc_array(info)))
             }
             b"exec" => {
                 let sql = self.pdo_arg_string(spec, frames, 0);
-                let Some(conn) = self.pdo.connections.get_mut(&conn_id) else {
-                    return BuiltinOutcome::Value(Value::Bool(false));
-                };
-                match conn.exec(&sql) {
+                match self.pdo_run(&call_as("exec"), host, |c| c.exec(&sql)) {
                     Ok(n) => BuiltinOutcome::Value(Value::Int(n)),
-                    Err(e) => self.pdo_throw(e, unit_id, line),
+                    Err(out) => out,
                 }
             }
-            b"begintransaction" => {
-                let Some(conn) = self.pdo.connections.get_mut(&conn_id) else {
-                    return BuiltinOutcome::Value(Value::Bool(false));
+            b"begintransaction" | b"commit" | b"rollback" => {
+                let active = self
+                    .pdo
+                    .connections
+                    .get(&conn_id)
+                    .is_some_and(|c| c.backend.in_transaction());
+                let starting = mlower == b"begintransaction";
+                if active == starting {
+                    // A usage error, thrown whatever the error mode.
+                    let msg = if starting {
+                        "There is already an active transaction"
+                    } else {
+                        "There is no active transaction"
+                    };
+                    return self.pdo_throw(&DbError::new("0", msg), unit_id, line);
+                }
+                let done = match mlower {
+                    b"commit" => self.pdo_run(&call_as("commit"), host, PdoBackend::commit),
+                    b"rollback" => self.pdo_run(&call_as("rollBack"), host, PdoBackend::rollback),
+                    _ => self.pdo_run(&call_as("beginTransaction"), host, PdoBackend::begin),
                 };
-                if conn.in_transaction() {
-                    return self.pdo_throw(
-                        DbError {
-                            sqlstate: "HY000".to_string(),
-                            message: "There is already an active transaction".to_string(),
-                        },
-                        unit_id,
-                        line,
-                    );
-                }
-                match conn.begin() {
+                match done {
                     Ok(()) => BuiltinOutcome::Value(Value::Bool(true)),
-                    Err(e) => self.pdo_throw(e, unit_id, line),
-                }
-            }
-            b"commit" => {
-                let Some(conn) = self.pdo.connections.get_mut(&conn_id) else {
-                    return BuiltinOutcome::Value(Value::Bool(false));
-                };
-                if !conn.in_transaction() {
-                    return self.pdo_throw(
-                        DbError {
-                            sqlstate: "HY000".to_string(),
-                            message: "There is no active transaction".to_string(),
-                        },
-                        unit_id,
-                        line,
-                    );
-                }
-                match conn.commit() {
-                    Ok(()) => BuiltinOutcome::Value(Value::Bool(true)),
-                    Err(e) => self.pdo_throw(e, unit_id, line),
-                }
-            }
-            b"rollback" => {
-                let Some(conn) = self.pdo.connections.get_mut(&conn_id) else {
-                    return BuiltinOutcome::Value(Value::Bool(false));
-                };
-                if !conn.in_transaction() {
-                    return self.pdo_throw(
-                        DbError {
-                            sqlstate: "HY000".to_string(),
-                            message: "There is no active transaction".to_string(),
-                        },
-                        unit_id,
-                        line,
-                    );
-                }
-                match conn.rollback() {
-                    Ok(()) => BuiltinOutcome::Value(Value::Bool(true)),
-                    Err(e) => self.pdo_throw(e, unit_id, line),
+                    Err(out) => out,
                 }
             }
             b"intransaction" => {
@@ -479,37 +634,24 @@ impl Vm {
                     .pdo
                     .connections
                     .get(&conn_id)
-                    .is_some_and(PdoBackend::in_transaction);
+                    .is_some_and(|c| c.backend.in_transaction());
                 BuiltinOutcome::Value(Value::Bool(active))
             }
             b"lastinsertid" => {
-                let seq = if spec.args.is_empty() {
-                    None
-                } else {
-                    let s = self.pdo_arg_string(spec, frames, 0);
-                    if s.is_empty() { None } else { Some(s) }
-                };
-                let Some(conn) = self.pdo.connections.get_mut(&conn_id) else {
-                    return BuiltinOutcome::Value(Value::Bool(false));
-                };
-                match conn.last_insert_id(seq.as_deref()) {
+                let seq = Some(self.pdo_arg_string(spec, frames, 0)).filter(|s| !s.is_empty());
+                match self.pdo_run(&call_as("lastInsertId"), host, |c| {
+                    c.last_insert_id(seq.as_deref())
+                }) {
                     Ok(id) => BuiltinOutcome::Value(Value::Bytes(id.into_bytes())),
-                    Err(e) => self.pdo_throw(e, unit_id, line),
+                    Err(out) => out,
                 }
             }
             b"prepare" => {
                 let sql = self.pdo_arg_string(spec, frames, 0);
-                let stmt_id = self.pdo.add_stmt(PdoStmtState {
-                    conn_id,
-                    sql,
-                    positional_binds: HashMap::new(),
-                    named_binds: HashMap::new(),
-                    columns: Vec::new(),
-                    rows: Vec::new(),
-                    cursor: 0,
-                    affected_rows: 0,
-                });
-                BuiltinOutcome::Value(self.make_pdo_stmt_obj(stmt_id))
+                if let Err(out) = self.pdo_run(&call_as("prepare"), host, |c| c.check(&sql)) {
+                    return out;
+                }
+                BuiltinOutcome::Value(self.make_pdo_stmt_obj(conn_id, sql, None))
             }
             b"quote" => {
                 let raw = self.pdo_arg_string(spec, frames, 0);
@@ -518,43 +660,51 @@ impl Vm {
             }
             b"query" => {
                 let sql = self.pdo_arg_string(spec, frames, 0);
-                let Some(conn) = self.pdo.connections.get_mut(&conn_id) else {
-                    return BuiltinOutcome::Value(Value::Bool(false));
-                };
-                match conn.execute_bound(&sql, &[]) {
-                    Ok(qr) => {
-                        let stmt_id = self.pdo.add_stmt(PdoStmtState {
-                            conn_id,
-                            sql,
-                            positional_binds: HashMap::new(),
-                            named_binds: HashMap::new(),
-                            columns: qr.columns,
-                            rows: qr.rows,
-                            cursor: 0,
-                            affected_rows: qr.affected_rows,
-                        });
-                        BuiltinOutcome::Value(self.make_pdo_stmt_obj(stmt_id))
+                let mode = self.pdo_arg_int(spec, frames, 1);
+                if let Some(m) = mode
+                    && let Err(out) = self.check_fetch_mode("PDO::query", m, unit_id, line)
+                {
+                    return out;
+                }
+                match self.pdo_run(&call_as("query"), host, |c| c.execute_bound(&sql, &[])) {
+                    Ok(rows) => {
+                        let stmt = self.make_pdo_stmt_obj(conn_id, sql, Some(rows));
+                        if let (Some(m), Value::Object(oid)) = (mode, &stmt)
+                            && let Some(NativeHandle::PdoStatement(id)) =
+                                self.heap.native_handle(*oid)
+                            && let Some(st) = self.pdo.statements.get_mut(&id)
+                            && m != 0
+                        {
+                            st.fetch_mode = m;
+                        }
+                        BuiltinOutcome::Value(stmt)
                     }
-                    Err(e) => self.pdo_throw(e, unit_id, line),
+                    Err(out) => out,
                 }
             }
-            _ => BuiltinOutcome::Value(Value::Null),
+            _ => BuiltinOutcome::Undefined,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn call_pdo_stmt_method(
         &mut self,
         oid: ObjectId,
         mlower: &[u8],
         spec: &CallSpec,
         frames: &mut [CallFrame],
+        host: &mut dyn Host,
         unit_id: UnitId,
         line: Option<u32>,
     ) -> BuiltinOutcome {
-        let stmt_id = match self.heap.object(oid).props.get(b"__pdo_stmt".as_slice()) {
-            Some(Value::Int(id)) => *id,
-            _ => return BuiltinOutcome::Value(Value::Bool(false)),
+        let Some(NativeHandle::PdoStatement(stmt_id)) = self.heap.native_handle(oid) else {
+            return self.pdo_throw(&DbError::closed(), unit_id, line);
         };
+        let Some(st) = self.pdo.statements.get(&stmt_id) else {
+            return self.pdo_throw(&DbError::closed(), unit_id, line);
+        };
+        let conn_id = st.conn_id;
+        let default_mode = st.fetch_mode;
 
         match mlower {
             b"bindvalue" | b"bindparam" => {
@@ -567,11 +717,15 @@ impl Vm {
                     .get(1)
                     .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
                 let db_val = DbValue::from_php(&val_php, &self.heap);
+                let mut bad_index = false;
                 if let Some(st) = self.pdo.statements.get_mut(&stmt_id) {
                     match &key_val {
-                        Value::Int(n) => {
-                            st.positional_binds.insert((*n).max(1) as usize, db_val);
-                        }
+                        Value::Int(n) => match usize::try_from(*n) {
+                            Ok(idx) if idx > 0 => {
+                                st.positional_binds.insert(idx, db_val);
+                            }
+                            _ => bad_index = true,
+                        },
                         _ => {
                             let s = String::from_utf8_lossy(&key_val.to_echo_bytes(&self.heap))
                                 .into_owned();
@@ -582,90 +736,73 @@ impl Vm {
                 }
                 self.heap.release_value(&key_val);
                 self.heap.release_value(&val_php);
+                if bad_index {
+                    let func = if mlower == b"bindvalue" {
+                        "bindValue"
+                    } else {
+                        "bindParam"
+                    };
+                    let msg = format!(
+                        "PDOStatement::{func}(): Argument #1 ($param) must be greater than or equal to 1"
+                    );
+                    return BuiltinOutcome::Throw(self.alloc_exc(
+                        b"ValueError",
+                        msg,
+                        unit_id,
+                        line,
+                    ));
+                }
                 BuiltinOutcome::Value(Value::Bool(true))
             }
             b"execute" => {
-                let mut pos_override: Option<Vec<DbValue>> = None;
-                let mut named_override: Option<HashMap<String, DbValue>> = None;
-
                 if let Some(first) = spec.args.first() {
                     let av = self.read_deref(frames, first.reg);
                     if let Value::Array(aid) = av {
-                        let entries: Vec<(ArrayKey, Value)> = self
-                            .heap
-                            .array(aid)
-                            .raw_entries()
-                            .iter()
-                            .flatten()
-                            .cloned()
-                            .collect();
-                        let has_named =
-                            entries.iter().any(|(k, _)| matches!(k, ArrayKey::Bytes(_)));
-                        if has_named {
-                            let mut map = HashMap::new();
-                            for (k, v) in entries {
-                                let name = match k {
-                                    ArrayKey::Bytes(b) => {
-                                        let s = String::from_utf8_lossy(&b).into_owned();
-                                        s.strip_prefix(':').unwrap_or(&s).to_string()
-                                    }
-                                    ArrayKey::Int(n) => n.to_string(),
-                                };
-                                map.insert(name, DbValue::from_php(&v, &self.heap));
+                        // Parameters passed here replace all earlier bindings.
+                        let mut positional = HashMap::new();
+                        let mut named = HashMap::new();
+                        for (k, v) in self.heap.array(aid).raw_entries().iter().flatten() {
+                            let bound = DbValue::from_php(v, &self.heap);
+                            match k {
+                                ArrayKey::Bytes(b) => {
+                                    let s = String::from_utf8_lossy(b);
+                                    named.insert(s.strip_prefix(':').unwrap_or(&s).into(), bound);
+                                }
+                                ArrayKey::Int(n) => {
+                                    // An out-of-range key becomes an extra bind, reported below.
+                                    let idx = usize::try_from(*n).map_or(usize::MAX, |n| n + 1);
+                                    positional.insert(idx, bound);
+                                }
                             }
-                            named_override = Some(map);
-                        } else {
-                            let mut vec = Vec::with_capacity(entries.len());
-                            for (_, v) in entries {
-                                vec.push(DbValue::from_php(&v, &self.heap));
-                            }
-                            pos_override = Some(vec);
                         }
-                        self.heap.release_array(aid);
-                    } else {
-                        self.heap.release_value(&av);
+                        if let Some(st) = self.pdo.statements.get_mut(&stmt_id) {
+                            st.positional_binds = positional;
+                            st.named_binds = named;
+                        }
                     }
+                    self.heap.release_value(&av);
                 }
 
-                let Some((conn_id, sql, pos_binds, named_binds)) =
-                    self.pdo.statements.get(&stmt_id).map(|s| {
-                        (
-                            s.conn_id,
-                            s.sql.clone(),
-                            s.positional_binds.clone(),
-                            s.named_binds.clone(),
-                        )
-                    })
-                else {
-                    return BuiltinOutcome::Value(Value::Bool(false));
+                let call = PdoCall {
+                    conn_id,
+                    stmt_id: Some(stmt_id),
+                    func: "PDOStatement::execute".to_string(),
+                    unit_id,
+                    line,
                 };
-
-                let Some(is_pg) = self
+                let is_pg = self
                     .pdo
                     .connections
                     .get(&conn_id)
-                    .map(PdoBackend::is_postgres)
-                else {
-                    return BuiltinOutcome::Value(Value::Bool(false));
-                };
-
-                let (rewritten_sql, bound_values) = match rewrite_sql_placeholders(
-                    &sql,
-                    is_pg,
-                    pos_override.as_deref(),
-                    named_override.as_ref(),
-                    &pos_binds,
-                    &named_binds,
-                ) {
+                    .is_some_and(|c| c.backend.is_postgres());
+                let st = &self.pdo.statements[&stmt_id];
+                let rewritten =
+                    rewrite_sql_placeholders(&st.sql, is_pg, &st.positional_binds, &st.named_binds);
+                let (sql, params) = match rewritten {
                     Ok(pair) => pair,
-                    Err(e) => return self.pdo_throw(e, unit_id, line),
+                    Err(e) => return self.pdo_fail(&call, e, host),
                 };
-
-                let Some(conn) = self.pdo.connections.get_mut(&conn_id) else {
-                    return BuiltinOutcome::Value(Value::Bool(false));
-                };
-
-                match conn.execute_bound(&rewritten_sql, &bound_values) {
+                match self.pdo_run(&call, host, |c| c.execute_bound(&sql, &params)) {
                     Ok(qr) => {
                         if let Some(st) = self.pdo.statements.get_mut(&stmt_id) {
                             st.columns = qr.columns;
@@ -675,101 +812,244 @@ impl Vm {
                         }
                         BuiltinOutcome::Value(Value::Bool(true))
                     }
-                    Err(e) => self.pdo_throw(e, unit_id, line),
+                    Err(out) => out,
                 }
             }
-            b"fetch" => {
-                let mode = spec.args.first().map_or(PDO_FETCH_BOTH, |a| {
-                    frames.last().unwrap().regs[a.reg.0 as usize].to_int(&self.heap)
-                });
-                let next_row = self.pdo.statements.get_mut(&stmt_id).and_then(|st| {
-                    if st.cursor < st.rows.len() {
-                        let r = st.rows[st.cursor].clone();
-                        st.cursor += 1;
-                        Some((st.columns.clone(), r))
-                    } else {
-                        None
-                    }
-                });
-                match next_row {
-                    Some((cols, row)) => {
-                        let arr = build_php_row(&cols, &row, mode);
-                        BuiltinOutcome::Value(Value::Array(self.heap.alloc_array(arr)))
-                    }
-                    None => BuiltinOutcome::Value(Value::Bool(false)),
+            b"setfetchmode" => {
+                let mode = self.pdo_arg_int(spec, frames, 0).unwrap_or(0);
+                if let Err(out) =
+                    self.check_fetch_mode("PDOStatement::setFetchMode", mode, unit_id, line)
+                {
+                    return out;
                 }
+                if let Some(st) = self.pdo.statements.get_mut(&stmt_id)
+                    && mode != 0
+                {
+                    st.fetch_mode = mode;
+                }
+                BuiltinOutcome::Value(Value::Bool(true))
+            }
+            b"fetch" | b"fetchobject" => {
+                let mode = if mlower == b"fetchobject" {
+                    if !spec.args.is_empty() {
+                        return self.pdo_throw(
+                            &DbError::new(
+                                "0",
+                                "PDOStatement::fetchObject(): custom classes are not supported",
+                            ),
+                            unit_id,
+                            line,
+                        );
+                    }
+                    PDO_FETCH_OBJ
+                } else {
+                    let mode = self.pdo_arg_int(spec, frames, 0).unwrap_or(0);
+                    if let Err(out) =
+                        self.check_fetch_mode("PDOStatement::fetch", mode, unit_id, line)
+                    {
+                        return out;
+                    }
+                    if mode == 0 { default_mode } else { mode }
+                };
+                let next_row = self.pdo.statements.get_mut(&stmt_id).and_then(|st| {
+                    let row = st.rows.get(st.cursor).cloned()?;
+                    st.cursor += 1;
+                    Some((st.columns.clone(), row))
+                });
+                BuiltinOutcome::Value(match next_row {
+                    Some((cols, row)) => self.pdo_row_value(&cols, &row, mode, 0),
+                    None => Value::Bool(false),
+                })
             }
             b"fetchall" => {
-                let mode = spec.args.first().map_or(PDO_FETCH_BOTH, |a| {
-                    frames.last().unwrap().regs[a.reg.0 as usize].to_int(&self.heap)
-                });
-                let remaining = self.pdo.statements.get_mut(&stmt_id).map(|st| {
-                    let cols = st.columns.clone();
-                    let rows = st.rows[st.cursor..].to_vec();
-                    st.cursor = st.rows.len();
-                    (cols, rows)
-                });
-                let mut outer = PhpArray::new();
-                if let Some((cols, rows)) = remaining {
-                    for row in rows {
-                        let arr = build_php_row(&cols, &row, mode);
-                        outer.push(Value::Array(self.heap.alloc_array(arr)));
-                    }
+                let mode = self.pdo_arg_int(spec, frames, 0).unwrap_or(0);
+                if let Err(out) =
+                    self.check_fetch_mode("PDOStatement::fetchAll", mode, unit_id, line)
+                {
+                    return out;
                 }
-                BuiltinOutcome::Value(Value::Array(self.heap.alloc_array(outer)))
+                let mode = if mode == 0 { default_mode } else { mode };
+                let column = self.pdo_arg_int(spec, frames, 1).unwrap_or(0).max(0) as usize;
+                let rows = self.pdo_drain_rows(stmt_id, mode, column);
+                BuiltinOutcome::Value(Value::Array(self.heap.alloc_array(rows)))
             }
             b"fetchcolumn" => {
-                let col_idx = spec
-                    .args
-                    .first()
-                    .map_or(0, |a| {
-                        frames.last().unwrap().regs[a.reg.0 as usize].to_int(&self.heap)
-                    })
-                    .max(0) as usize;
+                let col_idx = self.pdo_arg_int(spec, frames, 0).unwrap_or(0).max(0) as usize;
                 let cell = self.pdo.statements.get_mut(&stmt_id).and_then(|st| {
-                    if st.cursor < st.rows.len() {
-                        let val = st.rows[st.cursor].get(col_idx).cloned();
-                        st.cursor += 1;
-                        val
-                    } else {
-                        None
-                    }
+                    let val = st.rows.get(st.cursor)?.get(col_idx).cloned();
+                    st.cursor += 1;
+                    val
                 });
                 BuiltinOutcome::Value(cell.map_or(Value::Bool(false), |v| v.to_php()))
             }
             b"rowcount" => {
-                let rc = self
-                    .pdo
-                    .statements
-                    .get(&stmt_id)
-                    .map_or(0, |s| s.affected_rows);
-                BuiltinOutcome::Value(Value::Int(rc))
+                BuiltinOutcome::Value(Value::Int(self.pdo.statements[&stmt_id].affected_rows))
             }
-            _ => BuiltinOutcome::Value(Value::Null),
+            b"columncount" => BuiltinOutcome::Value(Value::Int(
+                self.pdo.statements[&stmt_id].columns.len() as i64,
+            )),
+            b"closecursor" => {
+                if let Some(st) = self.pdo.statements.get_mut(&stmt_id) {
+                    st.rows.clear();
+                    st.cursor = 0;
+                }
+                BuiltinOutcome::Value(Value::Bool(true))
+            }
+            b"errorcode" => BuiltinOutcome::Value(error_code(
+                self.pdo.statements[&stmt_id].last_result.as_ref(),
+            )),
+            b"errorinfo" => {
+                let info = error_info(self.pdo.statements[&stmt_id].last_result.as_ref());
+                BuiltinOutcome::Value(Value::Array(self.heap.alloc_array(info)))
+            }
+            _ => BuiltinOutcome::Undefined,
         }
     }
 
-    fn make_pdo_stmt_obj(&mut self, stmt_id: i64) -> Value {
+    /// Refuse fetch modes this driver does not implement instead of returning another shape.
+    fn check_fetch_mode(
+        &mut self,
+        func: &str,
+        mode: i64,
+        unit_id: UnitId,
+        line: Option<u32>,
+    ) -> Result<(), BuiltinOutcome> {
+        if mode == 0 || is_supported_fetch_mode(mode) {
+            return Ok(());
+        }
+        let msg = format!("{func}(): Fetch mode {mode} is not supported");
+        Err(BuiltinOutcome::Throw(self.alloc_exc(
+            b"ValueError",
+            msg,
+            unit_id,
+            line,
+        )))
+    }
+
+    /// Convert one row to the PHP value produced by a fetch mode.
+    fn pdo_row_value(
+        &mut self,
+        cols: &[String],
+        row: &[DbValue],
+        mode: i64,
+        column: usize,
+    ) -> Value {
+        match mode {
+            PDO_FETCH_COLUMN => row.get(column).map_or(Value::Bool(false), DbValue::to_php),
+            PDO_FETCH_OBJ => {
+                let mut prop_order: Vec<Vec<u8>> = Vec::with_capacity(row.len());
+                let mut props = HashMap::with_capacity(row.len());
+                for (name, val) in cols.iter().zip(row) {
+                    let name = name.as_bytes().to_vec();
+                    if props.insert(name.clone(), val.to_php()).is_none() {
+                        prop_order.push(name);
+                    }
+                }
+                Value::Object(self.heap.alloc_object(ObjectInstance {
+                    class_name: b"stdClass".to_vec(),
+                    prop_order,
+                    props,
+                    destroyed: false,
+                }))
+            }
+            _ => Value::Array(self.heap.alloc_array(build_php_row(cols, row, mode))),
+        }
+    }
+
+    /// Fetch every remaining row of a statement.
+    fn pdo_drain_rows(&mut self, stmt_id: i64, mode: i64, column: usize) -> PhpArray {
+        let mut out = PhpArray::new();
+        let Some(st) = self.pdo.statements.get_mut(&stmt_id) else {
+            return out;
+        };
+        let cols = st.columns.clone();
+        let start = st.cursor.min(st.rows.len());
+        let rows = st.rows.split_off(start);
+        for row in rows {
+            if mode == PDO_FETCH_KEY_PAIR {
+                if let [key, val, ..] = row.as_slice() {
+                    out.insert(ArrayKey::from_value(&key.to_php()), val.to_php());
+                }
+            } else {
+                let v = self.pdo_row_value(&cols, &row, mode, column);
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    /// Rows yielded by `foreach ($statement as $row)`.
+    pub(crate) fn pdo_statement_rows(&mut self, oid: ObjectId) -> PhpArray {
+        let Some(NativeHandle::PdoStatement(id)) = self.heap.native_handle(oid) else {
+            return PhpArray::new();
+        };
+        let mode = self
+            .pdo
+            .statements
+            .get(&id)
+            .map_or(PDO_FETCH_BOTH, |s| s.fetch_mode);
+        self.pdo_drain_rows(id, mode, 0)
+    }
+
+    fn make_pdo_stmt_obj(&mut self, conn_id: i64, sql: String, result: Option<QueryRows>) -> Value {
+        let fetch_mode = self
+            .pdo
+            .connections
+            .get(&conn_id)
+            .map_or(PDO_FETCH_BOTH, |c| c.default_fetch);
         let mut props = HashMap::new();
-        props.insert(b"__pdo_stmt".to_vec(), Value::Int(stmt_id));
+        props.insert(
+            b"queryString".to_vec(),
+            Value::Bytes(sql.clone().into_bytes()),
+        );
+        let last_result = result.is_some().then_some(Ok(()));
+        let result = result.unwrap_or(QueryRows {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            affected_rows: 0,
+        });
+        let stmt_id = self.pdo.add_stmt(PdoStmtState {
+            conn_id,
+            sql,
+            positional_binds: HashMap::new(),
+            named_binds: HashMap::new(),
+            columns: result.columns,
+            rows: result.rows,
+            cursor: 0,
+            affected_rows: result.affected_rows,
+            fetch_mode,
+            last_result,
+        });
         let oid = self.heap.alloc_object(ObjectInstance {
             class_name: b"PDOStatement".to_vec(),
-            prop_order: vec![b"__pdo_stmt".to_vec()],
+            prop_order: vec![b"queryString".to_vec()],
             props,
             destroyed: false,
         });
+        self.heap
+            .attach_native(oid, NativeHandle::PdoStatement(stmt_id));
         Value::Object(oid)
     }
 
-    fn pdo_throw(&mut self, err: DbError, unit_id: UnitId, line: Option<u32>) -> BuiltinOutcome {
+    fn pdo_throw(&mut self, err: &DbError, unit_id: UnitId, line: Option<u32>) -> BuiltinOutcome {
         let eid = self.heap.alloc_exception(ExceptionObject {
             class_name: b"PDOException".to_vec(),
-            message: err.message.into_bytes(),
-            code: err.sqlstate.into_bytes(),
+            message: err.message.clone().into_bytes(),
+            code: err.sqlstate.clone().into_bytes(),
             file: self.units[unit_id.0].source_path.clone(),
             line: line.unwrap_or(0),
+            previous: None,
         });
         BuiltinOutcome::Throw(eid)
+    }
+
+    fn pdo_arg_int(&self, spec: &CallSpec, frames: &[CallFrame], idx: usize) -> Option<i64> {
+        let arg = spec.args.get(idx)?;
+        let reg = &frames.last().unwrap().regs[arg.reg.0 as usize];
+        match self.heap.deref_value(reg) {
+            Value::Null | Value::Undefined => None,
+            v => Some(v.to_int(&self.heap)),
+        }
     }
 
     fn pdo_arg_string(&self, spec: &CallSpec, frames: &[CallFrame], idx: usize) -> String {
@@ -783,6 +1063,129 @@ impl Vm {
             })
             .unwrap_or_default()
     }
+}
+
+fn open_backend(dsn: &str, user: String, pass: String) -> Result<PdoBackend, DbError> {
+    if let Some(path) = dsn.strip_prefix("sqlite:") {
+        return Ok(PdoBackend::Sqlite(SqliteConnection::open(path)?));
+    }
+    let Some(rest) = dsn.strip_prefix("pgsql:") else {
+        return Err(DbError::new(
+            "IM002",
+            format!("could not find driver for DSN '{dsn}'"),
+        ));
+    };
+    let mut host = "127.0.0.1".to_string();
+    let mut port = 5432u16;
+    let mut dbname = String::new();
+    let mut eff_user = user;
+    let mut eff_pass = pass;
+    // libpq's default would try TLS first; `prefer` also permits plaintext.
+    let mut sslmode = std::env::var("PGSSLMODE").unwrap_or_else(|_| "prefer".to_string());
+    // Parameters may be separated by semicolons or, as in libpq conninfo strings, by spaces.
+    for part in rest.split([';', ' ']) {
+        let Some((k, v)) = part.trim().split_once('=') else {
+            continue;
+        };
+        let v = v.trim();
+        match k.trim().to_ascii_lowercase().as_str() {
+            "host" => host = v.to_string(),
+            "port" => {
+                port = v.parse().map_err(|_| {
+                    DbError::new(
+                        "08006",
+                        format!("SQLSTATE[08006] [7] invalid port number: \"{v}\""),
+                    )
+                })?;
+            }
+            "dbname" => dbname = v.to_string(),
+            "user" if eff_user.is_empty() => eff_user = v.to_string(),
+            "password" if eff_pass.is_empty() => eff_pass = v.to_string(),
+            "sslmode" => sslmode = v.trim_matches('\'').to_ascii_lowercase(),
+            _ => {}
+        }
+    }
+    check_pg_sslmode(&sslmode)?;
+    if eff_user.is_empty() {
+        eff_user = std::env::var("USER").unwrap_or_else(|_| "postgres".to_string());
+    }
+    let conn = PgConnection::connect(&host, port, &eff_user, &eff_pass, &dbname)?;
+    Ok(PdoBackend::Postgres(conn))
+}
+
+fn is_supported_fetch_mode(mode: i64) -> bool {
+    matches!(
+        mode,
+        PDO_FETCH_ASSOC
+            | PDO_FETCH_NUM
+            | PDO_FETCH_BOTH
+            | PDO_FETCH_OBJ
+            | PDO_FETCH_COLUMN
+            | PDO_FETCH_KEY_PAIR
+    )
+}
+
+/// Apply `PDO::setAttribute()`. `Ok(false)` means the driver does not know the attribute.
+fn set_conn_attribute(
+    conn: &mut PdoConn,
+    attr: i64,
+    val: &Value,
+    heap: &crate::heap::Heap,
+) -> Result<bool, (&'static [u8], String)> {
+    if !matches!(attr, PDO_ATTR_ERRMODE | PDO_ATTR_DEFAULT_FETCH_MODE) {
+        return Ok(false);
+    }
+    let n = match val {
+        Value::Int(n) => *n,
+        Value::Bool(b) => i64::from(*b),
+        Value::Bytes(b) if !b.is_empty() && b.iter().all(u8::is_ascii_digit) => val.to_int(heap),
+        other => {
+            return Err((
+                b"TypeError",
+                format!(
+                    "Attribute value must be of type int for selected attribute, {} given",
+                    given_type_name(other, heap)
+                ),
+            ));
+        }
+    };
+    if attr == PDO_ATTR_ERRMODE {
+        if !(PDO_ERRMODE_SILENT..=PDO_ERRMODE_EXCEPTION).contains(&n) {
+            return Err((
+                b"ValueError",
+                "Argument #2 ($value) Error mode must be one of the PDO::ERRMODE_* constants"
+                    .to_string(),
+            ));
+        }
+        conn.errmode = n;
+    } else {
+        if !is_supported_fetch_mode(n) {
+            return Err((b"ValueError", format!("Fetch mode {n} is not supported")));
+        }
+        conn.default_fetch = n;
+    }
+    Ok(true)
+}
+
+fn error_code(last: Option<&Result<(), DbError>>) -> Value {
+    match last {
+        None => Value::Null,
+        Some(Ok(())) => Value::Bytes(b"00000".to_vec()),
+        Some(Err(e)) => Value::Bytes(e.sqlstate.clone().into_bytes()),
+    }
+}
+
+fn error_info(last: Option<&Result<(), DbError>>) -> PhpArray {
+    let (code, driver) = match last {
+        None => ("", None),
+        Some(Ok(())) => ("00000", None),
+        Some(Err(e)) => (e.sqlstate.as_str(), e.driver.as_ref()),
+    };
+    let mut info = PhpArray::new();
+    info.push(Value::Bytes(code.as_bytes().to_vec()));
+    info.push(driver.map_or(Value::Null, |(n, _)| Value::Int(*n)));
+    info.push(driver.map_or(Value::Null, |(_, m)| Value::Bytes(m.clone().into_bytes())));
+    info
 }
 
 fn build_php_row(cols: &[String], row: &[DbValue], mode: i64) -> PhpArray {
@@ -811,12 +1214,11 @@ fn build_php_row(cols: &[String], row: &[DbValue], mode: i64) -> PhpArray {
 
 /// Rewrite `?` and `:named` SQL placeholders into `?` (SQLite) or `$1, $2, ...` (PostgreSQL),
 /// preserving UTF-8 bytes intact, skipping single/double-quoted literals, `--` and `/* */`
-/// comments, and PostgreSQL `::type` casts. Returns `SQLSTATE[HY093]` on missing bindings.
+/// comments, and PostgreSQL `::type` casts. Returns `SQLSTATE[HY093]` on missing or
+/// surplus bindings.
 fn rewrite_sql_placeholders(
     sql: &str,
     is_pg: bool,
-    pos_override: Option<&[DbValue]>,
-    named_override: Option<&HashMap<String, DbValue>>,
     pos_binds: &HashMap<usize, DbValue>,
     named_binds: &HashMap<String, DbValue>,
 ) -> Result<(String, Vec<DbValue>), DbError> {
@@ -825,6 +1227,7 @@ fn rewrite_sql_placeholders(
     let mut params = Vec::new();
     let mut i = 0usize;
     let mut pos_idx = 0usize;
+    let mut used_names = std::collections::HashSet::new();
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -898,18 +1301,13 @@ fn rewrite_sql_placeholders(
                 continue;
             }
             pos_idx += 1;
-            let val = if let Some(arr) = pos_override {
-                arr.get(pos_idx - 1).cloned()
-            } else {
-                pos_binds.get(&pos_idx).cloned()
-            };
-            let Some(bound) = val else {
-                return Err(DbError {
-                    sqlstate: "HY093".to_string(),
-                    message: format!(
+            let Some(bound) = pos_binds.get(&pos_idx).cloned() else {
+                return Err(DbError::new(
+                    "HY093",
+                    format!(
                         "SQLSTATE[HY093]: Invalid parameter number: missing positional parameter #{pos_idx}"
                     ),
-                });
+                ));
             };
             params.push(bound);
             if is_pg {
@@ -935,17 +1333,14 @@ fn rewrite_sql_placeholders(
                 end += 1;
             }
             let name = &sql[start..end];
-            let val = named_override
-                .and_then(|m| m.get(name))
-                .or_else(|| named_binds.get(name))
-                .cloned();
-            let Some(bound) = val else {
-                return Err(DbError {
-                    sqlstate: "HY093".to_string(),
-                    message: format!(
+            used_names.insert(name);
+            let Some(bound) = named_binds.get(name).cloned() else {
+                return Err(DbError::new(
+                    "HY093",
+                    format!(
                         "SQLSTATE[HY093]: Invalid parameter number: parameter :{name} was not defined"
                     ),
-                });
+                ));
             };
             params.push(bound);
             if is_pg {
@@ -960,9 +1355,21 @@ fn rewrite_sql_placeholders(
         i += 1;
     }
 
-    let rewritten = String::from_utf8(out).map_err(|_| DbError {
-        sqlstate: "HY000".to_string(),
-        message: "SQLSTATE[HY000]: SQL query contains invalid UTF-8".to_string(),
+    // A bind that matches no placeholder is a mistake in the query or the call.
+    if pos_binds.keys().any(|i| *i > pos_idx)
+        || named_binds.keys().any(|n| !used_names.contains(n.as_str()))
+    {
+        return Err(DbError::new(
+            "HY093",
+            "SQLSTATE[HY093]: Invalid parameter number: number of bound variables does not match number of tokens",
+        ));
+    }
+
+    let rewritten = String::from_utf8(out).map_err(|_| {
+        DbError::new(
+            "HY000",
+            "SQLSTATE[HY000]: SQL query contains invalid UTF-8".to_string(),
+        )
     })?;
     Ok((rewritten, params))
 }

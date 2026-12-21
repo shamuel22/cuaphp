@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 
+use crate::bytecode::TypeHint;
 use crate::heap::{
     ArrayId, ArrayKey, ClosureId, ExceptionId, GeneratorId, Heap, ObjectId, RefId, WeakRefId,
 };
@@ -29,6 +30,19 @@ pub enum ValueError {
 }
 
 impl Value {
+    /// Whether this value owns a reference count on a heap slot.
+    pub fn is_heap_handle(&self) -> bool {
+        !matches!(
+            self,
+            Self::Undefined
+                | Self::Null
+                | Self::Bool(_)
+                | Self::Int(_)
+                | Self::Float(_)
+                | Self::Bytes(_)
+        )
+    }
+
     pub fn to_bool(&self, heap: &Heap) -> bool {
         match heap.deref_value(self) {
             Self::Undefined | Self::Null => false,
@@ -204,7 +218,7 @@ impl Value {
             Self::Bool(false) => out.extend_from_slice(b"bool(false)\n"),
             Self::Int(n) => out.extend_from_slice(format!("int({n})\n").as_bytes()),
             Self::Float(f) => {
-                out.extend_from_slice(format!("float({})\n", format_php_float(*f)).as_bytes());
+                out.extend_from_slice(format!("float({})\n", format_php_float_repr(*f)).as_bytes());
             }
             Self::Bytes(b) => {
                 out.extend_from_slice(format!("string({}) \"", b.len()).as_bytes());
@@ -739,186 +753,247 @@ fn trim_php_ascii_ws(b: &[u8]) -> &[u8] {
     b
 }
 
-fn format_php_float(f: f64) -> String {
+/// `echo` / string conversion: PHP `precision=14` (`%.14G`), e.g. `0.1 + 0.2` -> `0.3`.
+pub fn format_php_float(f: f64) -> String {
+    format_php_double(f, Some(14), 'E')
+}
+
+/// `var_dump` / `var_export`: PHP `serialize_precision=-1`, the shortest round-trip form.
+pub fn format_php_float_repr(f: f64) -> String {
+    format_php_double(f, None, 'E')
+}
+
+/// `json_encode`: shortest round-trip form with a lowercase exponent marker.
+pub fn format_php_float_json(f: f64) -> String {
+    format_php_double(f, None, 'e')
+}
+
+/// Port of `zend_gcvt` formatting on top of Rust's exactly rounded digit generation.
+fn format_php_double(f: f64, precision: Option<usize>, exp_char: char) -> String {
     if f.is_nan() {
         return "NAN".to_string();
     }
+    let sign = if f.is_sign_negative() { "-" } else { "" };
     if f.is_infinite() {
-        return if f.is_sign_negative() {
-            "-INF".to_string()
-        } else {
-            "INF".to_string()
-        };
+        return format!("{sign}INF");
     }
-    format!("{f}")
+    if f == 0.0 {
+        return format!("{sign}0");
+    }
+    let sci = match precision {
+        Some(p) => format!("{:.*e}", p.saturating_sub(1), f.abs()),
+        None => format!("{:e}", f.abs()),
+    };
+    let (mantissa, exponent) = sci.split_once('e').expect("scientific notation");
+    let mut digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    digits.truncate(digits.trim_end_matches('0').len().max(1));
+    let max_digits = precision.unwrap_or(17) as i32;
+    // Position of the decimal point relative to the first significant digit.
+    let point = exponent.parse::<i32>().expect("decimal exponent") + 1;
+
+    if point < -3 || point > max_digits {
+        let (first, rest) = digits.split_at(1);
+        let rest = if rest.is_empty() { "0" } else { rest };
+        let exp = point - 1;
+        let exp_sign = if exp < 0 { '-' } else { '+' };
+        return format!("{sign}{first}.{rest}{exp_char}{exp_sign}{}", exp.abs());
+    }
+    if point <= 0 {
+        return format!(
+            "{sign}0.{}{digits}",
+            "0".repeat(point.unsigned_abs() as usize)
+        );
+    }
+    let point = point as usize;
+    if digits.len() <= point {
+        format!("{sign}{digits}{}", "0".repeat(point - digits.len()))
+    } else {
+        format!("{sign}{}.{}", &digits[..point], &digits[point..])
+    }
 }
 
-/// Coerce or strictly validate a PHP value against a parameter/property/return type hint.
+/// Class-table queries the VM provides to type checks.
+pub struct TypeEnv<'a> {
+    /// `value instanceof class` (handles `self` / `static` / `parent`, interfaces, built-ins).
+    pub instance_of: &'a dyn Fn(&Value, &[u8]) -> bool,
+    pub is_callable: &'a dyn Fn(&Value) -> bool,
+}
+
+/// PHP spelling of a type declaration, in the canonical order used by engine messages.
+pub fn type_hint_display(hint: &TypeHint) -> String {
+    fn rank(h: &TypeHint) -> u8 {
+        match h {
+            TypeHint::Named(_) => 0,
+            TypeHint::Array => 1,
+            TypeHint::String => 2,
+            TypeHint::Int => 3,
+            TypeHint::Float => 4,
+            TypeHint::Object => 5,
+            TypeHint::Callable => 6,
+            TypeHint::Bool => 7,
+            _ => 8,
+        }
+    }
+    match hint {
+        TypeHint::Int => "int".to_string(),
+        TypeHint::Float => "float".to_string(),
+        TypeHint::String => "string".to_string(),
+        TypeHint::Bool => "bool".to_string(),
+        TypeHint::Array => "array".to_string(),
+        TypeHint::Null => "null".to_string(),
+        TypeHint::Void => "void".to_string(),
+        TypeHint::Mixed => "mixed".to_string(),
+        TypeHint::Callable => "callable".to_string(),
+        TypeHint::Object => "object".to_string(),
+        TypeHint::Named(n) => String::from_utf8_lossy(n).into_owned(),
+        TypeHint::Nullable(sub) => match &**sub {
+            TypeHint::Union(_) => format!("{}|null", type_hint_display(sub)),
+            _ => format!("?{}", type_hint_display(sub)),
+        },
+        TypeHint::Union(parts) => {
+            let mut sorted: Vec<&TypeHint> = parts.iter().collect();
+            sorted.sort_by_key(|h| rank(h));
+            match sorted.as_slice() {
+                [one, TypeHint::Null] => format!("?{}", type_hint_display(one)),
+                _ => sorted
+                    .iter()
+                    .map(|h| type_hint_display(h))
+                    .collect::<Vec<_>>()
+                    .join("|"),
+            }
+        }
+    }
+}
+
+/// Type of a value as spelled in `TypeError` messages (class name for objects).
+pub fn given_type_name(val: &Value, heap: &Heap) -> String {
+    match heap.deref_value(val) {
+        Value::Object(id) => String::from_utf8_lossy(&heap.object(*id).class_name).into_owned(),
+        Value::Exception(id) => {
+            String::from_utf8_lossy(&heap.exception(*id).class_name).into_owned()
+        }
+        other => other.type_name(heap).to_string(),
+    }
+}
+
+/// Validate a value against a parameter/property/return type hint, applying PHP's scalar
+/// coercions (weak mode) or only int -> float widening (`strict_types=1`).
+///
+/// Returns `None` on a type mismatch. The result borrows the caller's reference count.
 pub fn check_or_coerce_type(
     val: &Value,
-    hint: &crate::bytecode::TypeHint,
+    hint: &TypeHint,
     strict: bool,
     heap: &Heap,
-) -> Result<Value, String> {
-    use crate::bytecode::TypeHint;
-
+    env: &TypeEnv<'_>,
+) -> Option<Value> {
     let inner = heap.deref_value(val);
+    let is_null = matches!(inner, Value::Null | Value::Undefined);
     match hint {
-        TypeHint::Mixed => Ok(inner.clone()),
-        TypeHint::Null => match inner {
-            Value::Null | Value::Undefined => Ok(Value::Null),
-            _ => Err(format!("expected null, {} given", val.type_name(heap))),
-        },
-        TypeHint::Void => match inner {
-            Value::Null | Value::Undefined => Ok(Value::Null),
-            _ => Err(format!("expected void, {} given", val.type_name(heap))),
-        },
-        TypeHint::Object => match inner {
+        TypeHint::Mixed => Some(if is_null { Value::Null } else { inner.clone() }),
+        TypeHint::Null | TypeHint::Void => is_null.then_some(Value::Null),
+        TypeHint::Object => matches!(
+            inner,
             Value::Object(_)
-            | Value::Closure(_)
-            | Value::Generator(_)
-            | Value::WeakRef(_)
-            | Value::Exception(_) => Ok(inner.clone()),
-            _ => Err(format!(
-                "must be of type object, {} given",
-                val.type_name(heap)
-            )),
-        },
-        TypeHint::Nullable(sub) => {
-            if matches!(inner, Value::Null | Value::Undefined) {
-                Ok(Value::Null)
-            } else {
-                check_or_coerce_type(inner, sub, strict, heap)
-            }
-        }
-        TypeHint::Union(members) => {
-            // Try exact/strict match across union members first, then coercive match if !strict.
-            for m in members {
-                if let Ok(v) = check_or_coerce_type(inner, m, true, heap) {
-                    return Ok(v);
-                }
-            }
-            if !strict {
-                for m in members {
-                    if let Ok(v) = check_or_coerce_type(inner, m, false, heap) {
-                        return Ok(v);
-                    }
-                }
-            }
-            Err(format!(
-                "does not match union type, {} given",
-                val.type_name(heap)
-            ))
-        }
+                | Value::Closure(_)
+                | Value::Generator(_)
+                | Value::WeakRef(_)
+                | Value::Exception(_)
+        )
+        .then(|| inner.clone()),
+        TypeHint::Nullable(_) if is_null => Some(Value::Null),
+        TypeHint::Nullable(sub) => check_or_coerce_type(inner, sub, strict, heap, env),
+        TypeHint::Union(members) => check_union(inner, members, strict, heap, env),
         TypeHint::Int => match inner {
-            Value::Int(n) => Ok(Value::Int(*n)),
-            _ if strict => Err(format!(
-                "must be of type int, {} given",
-                val.type_name(heap)
-            )),
-            Value::Bool(b) => Ok(Value::Int(i64::from(*b))),
-            Value::Float(f) if f.is_finite() => Ok(Value::Int(*f as i64)),
-            Value::Bytes(b) => match parse_strict_numeric_string(b) {
-                Some(Number::Int(n)) => Ok(Value::Int(n)),
-                Some(Number::Float(f)) if f.is_finite() => Ok(Value::Int(f as i64)),
-                _ => Err("must be of type int, string given".to_string()),
+            Value::Int(n) => Some(Value::Int(*n)),
+            _ if strict => None,
+            Value::Bool(b) => Some(Value::Int(i64::from(*b))),
+            Value::Float(f) => float_to_int_param(*f),
+            Value::Bytes(b) => match parse_strict_numeric_string(b)? {
+                Number::Int(n) => Some(Value::Int(n)),
+                Number::Float(f) => float_to_int_param(f),
             },
-            _ => Err(format!(
-                "must be of type int, {} given",
-                val.type_name(heap)
-            )),
+            _ => None,
         },
         TypeHint::Float => match inner {
-            Value::Float(f) => Ok(Value::Float(*f)),
-            Value::Int(n) => Ok(Value::Float(*n as f64)),
-            _ if strict => Err(format!(
-                "must be of type float, {} given",
-                val.type_name(heap)
-            )),
-            Value::Bool(b) => Ok(Value::Float(if *b { 1.0 } else { 0.0 })),
-            Value::Bytes(b) => match parse_strict_numeric_string(b) {
-                Some(n) => Ok(Value::Float(n.as_f64())),
-                None => Err("must be of type float, string given".to_string()),
-            },
-            _ => Err(format!(
-                "must be of type float, {} given",
-                val.type_name(heap)
-            )),
+            Value::Float(f) => Some(Value::Float(*f)),
+            Value::Int(n) => Some(Value::Float(*n as f64)),
+            _ if strict => None,
+            Value::Bool(b) => Some(Value::Float(if *b { 1.0 } else { 0.0 })),
+            Value::Bytes(b) => parse_strict_numeric_string(b).map(|n| Value::Float(n.as_f64())),
+            _ => None,
         },
         TypeHint::String => match inner {
-            Value::Bytes(b) => Ok(Value::Bytes(b.clone())),
-            _ if strict => Err(format!(
-                "must be of type string, {} given",
-                val.type_name(heap)
-            )),
-            Value::Int(n) => Ok(Value::Bytes(n.to_string().into_bytes())),
-            Value::Float(f) => Ok(Value::Bytes(format_php_float(*f).into_bytes())),
-            Value::Bool(true) => Ok(Value::Bytes(b"1".to_vec())),
-            Value::Bool(false) => Ok(Value::Bytes(Vec::new())),
-            _ => Err(format!(
-                "must be of type string, {} given",
-                val.type_name(heap)
-            )),
+            Value::Bytes(b) => Some(Value::Bytes(b.clone())),
+            _ if strict => None,
+            Value::Int(_) | Value::Float(_) | Value::Bool(_) => {
+                Some(Value::Bytes(inner.to_echo_bytes(heap)))
+            }
+            _ => None,
         },
         TypeHint::Bool => match inner {
-            Value::Bool(b) => Ok(Value::Bool(*b)),
-            _ if strict => Err(format!(
-                "must be of type bool, {} given",
-                val.type_name(heap)
-            )),
+            Value::Bool(b) => Some(Value::Bool(*b)),
+            _ if strict => None,
             Value::Int(_) | Value::Float(_) | Value::Bytes(_) => {
-                Ok(Value::Bool(inner.to_bool(heap)))
+                Some(Value::Bool(inner.to_bool(heap)))
             }
-            _ => Err(format!(
-                "must be of type bool, {} given",
-                val.type_name(heap)
-            )),
+            _ => None,
         },
         TypeHint::Array => match inner {
-            Value::Array(id) => Ok(Value::Array(*id)),
-            _ => Err(format!(
-                "must be of type array, {} given",
-                val.type_name(heap)
-            )),
+            Value::Array(id) => Some(Value::Array(*id)),
+            _ => None,
         },
-        TypeHint::Callable => match inner {
-            Value::Closure(id) => Ok(Value::Closure(*id)),
-            Value::Bytes(b) => Ok(Value::Bytes(b.clone())),
-            Value::Array(id) => Ok(Value::Array(*id)),
-            _ => Err(format!(
-                "must be of type callable, {} given",
-                val.type_name(heap)
-            )),
-        },
-        TypeHint::Named(class_name) => match inner {
-            Value::Exception(id)
-                if crate::heap::exception_matches_catch(
-                    &heap.exception(*id).class_name,
-                    class_name,
-                ) =>
-            {
-                Ok(Value::Exception(*id))
-            }
-            Value::Object(id) => {
-                // Full inheritance/interface check is also enforced in VM; exact match fast path here.
-                let obj = heap.object(*id);
-                if crate::heap::normalize_class_name(&obj.class_name)
-                    == crate::heap::normalize_class_name(class_name)
-                {
-                    Ok(Value::Object(*id))
-                } else {
-                    // Defer full class-table check to VM caller when needed; accept Object here if caller validates.
-                    Ok(Value::Object(*id))
-                }
-            }
-            Value::Generator(_) if crate::heap::normalize_class_name(class_name) == "generator" => {
-                Ok(inner.clone())
-            }
-            _ => Err(format!(
-                "must be of type {}, {} given",
-                String::from_utf8_lossy(class_name),
-                val.type_name(heap)
-            )),
-        },
+        TypeHint::Callable => (env.is_callable)(inner).then(|| inner.clone()),
+        TypeHint::Named(class_name) => (env.instance_of)(inner, class_name).then(|| inner.clone()),
     }
+}
+
+/// Out-of-range and non-finite floats are not valid integers for a typed slot.
+fn float_to_int_param(f: f64) -> Option<Value> {
+    (f >= i64::MIN as f64 && f < i64::MAX as f64).then_some(Value::Int(f as i64))
+}
+
+/// Union resolution: exact member first, then int -> float, then weak scalar coercion in PHP's
+/// fixed preference order (int, float, string, bool).
+fn check_union(
+    val: &Value,
+    members: &[TypeHint],
+    strict: bool,
+    heap: &Heap,
+    env: &TypeEnv<'_>,
+) -> Option<Value> {
+    let is_int = matches!(val, Value::Int(_));
+    let exact = members
+        .iter()
+        .filter(|m| !(is_int && **m == TypeHint::Float))
+        .find_map(|m| check_or_coerce_type(val, m, true, heap, env));
+    if exact.is_some() {
+        return exact;
+    }
+    if is_int && members.contains(&TypeHint::Float) {
+        return check_or_coerce_type(val, &TypeHint::Float, true, heap, env);
+    }
+    if strict {
+        return None;
+    }
+    [
+        TypeHint::Int,
+        TypeHint::Float,
+        TypeHint::String,
+        TypeHint::Bool,
+    ]
+    .iter()
+    .filter(|m| members.contains(m))
+    .filter(|m| {
+        // A fractional number never silently loses precision while another member can hold it.
+        let fractional = match val {
+            Value::Float(f) => f.fract() != 0.0,
+            Value::Bytes(b) => {
+                matches!(parse_strict_numeric_string(b), Some(Number::Float(_)))
+            }
+            _ => false,
+        };
+        !(fractional && **m == TypeHint::Int)
+    })
+    .find_map(|m| check_or_coerce_type(val, m, false, heap, env))
 }

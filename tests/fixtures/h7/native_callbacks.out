@@ -1,0 +1,21 @@
+123
+2
+1none
+1121
+a1b2
+gi
+aabc
+tT2
+2
+1-5-1-2-3|4
+named(): Argument #4 must be of type int, string given, called in __FILE__ on line 11
+Named parameter $a overwrites previous argument
+call_user_func(): Argument #1 ($callback) must be a valid callback, function "nofn" not found or invalid function name
+ABC13
+dt5
+dt|t
+de
+00042|3.14|   ab|%1,234,567.89
+ValueError
+ValueError
+9223372036854775805,9223372036854775806,9223372036854775807 5,3,1

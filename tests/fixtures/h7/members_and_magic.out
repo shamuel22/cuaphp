@@ -1,0 +1,22 @@
+make:1,2 i-x:1 i-priv:0 sp:3
+zz:1yy:2
+Error:Call to private method N::p() from global scope
+Error:Call to private method N::s() from global scope
+Error:Call to protected method N::q() from global scope
+Error:Call to undefined method N::nope()
+Error:Call to undefined method N::nope()
+Error:Call to undefined function nofn()
+Error:Class "Nope" not found
+Error:Class "Nope" not found
+Error:Undefined constant N::NOPE
+Error:Access to undeclared static property N::$nope
+Error:Class "Nope" not found
+Error:Class "Nope" not found
+112Cannot access private constant P::C
+Cannot access private property P::$s
+Access to undeclared static property P::$zz
+dfltnn
+Undefined constant P::NOPE
+s1s2s1s
+str astr str
+Object of class N could not be converted to string

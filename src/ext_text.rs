@@ -398,6 +398,7 @@ impl Vm {
             }
             b"set_error_handler" => {
                 let prev = self.error_handlers.last().cloned().unwrap_or(Value::Null);
+                self.heap.retain_value(&prev);
                 if let Some(first) = spec.args.first() {
                     let cb = self.read_deref(frames, first.reg);
                     self.error_handlers.push(cb);
@@ -704,7 +705,7 @@ impl Vm {
                     self.heap.alloc_array(arr),
                 )))
             }
-            _ => Some(BuiltinOutcome::Value(Value::Null)),
+            _ => Some(BuiltinOutcome::Undefined),
         }
     }
 }

@@ -62,6 +62,8 @@ pub enum StmtKind {
     Continue(Option<u32>),
     Unset(Vec<LValue>),
     Global(Vec<Vec<u8>>),
+    /// `static $x = init, $y;` inside a function body.
+    StaticVars(Vec<(Vec<u8>, Option<Expr>)>),
     ConstDecl(Vec<(Vec<u8>, Expr)>),
     FunctionDecl {
         name: Vec<u8>,
@@ -335,6 +337,7 @@ pub enum ExprKind {
         arms: Vec<MatchArm>,
     },
     ArrowFunction {
+        is_static: bool,
         params: Vec<Param>,
         return_type: Option<TypeHint>,
         expr: Box<Expr>,
@@ -357,6 +360,7 @@ pub enum ExprKind {
         args: Vec<CallArgExpr>,
     },
     Closure {
+        is_static: bool,
         params: Vec<Param>,
         uses: Vec<ClosureUse>,
         return_type: Option<TypeHint>,

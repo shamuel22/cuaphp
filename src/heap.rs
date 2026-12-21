@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use crate::bytecode::{ClassKind, FuncRef, TypeHint, Visibility};
 use crate::value::Value;
@@ -200,11 +201,16 @@ impl PhpArray {
     }
 }
 
-/// Closure object capturing environment bindings (by value or `Value::Ref`).
+/// Closure object capturing environment bindings (by value or `Value::Ref`), the bound `$this`,
+/// the class scope it was created in, and its private `static $var` cells.
 #[derive(Debug, Clone)]
 pub struct ClosureObject {
     pub func_ref: FuncRef,
     pub captures: Vec<Value>,
+    pub bound_this: Option<ObjectId>,
+    pub called_class: Option<Vec<u8>>,
+    pub declaring_class: Option<Vec<u8>>,
+    pub statics: Vec<RefId>,
 }
 
 /// Throwable exception/error instance.
@@ -215,6 +221,8 @@ pub struct ExceptionObject {
     pub code: Vec<u8>,
     pub file: Option<PathBuf>,
     pub line: u32,
+    /// Owned handle to the `$previous` throwable, if any.
+    pub previous: Option<ExceptionId>,
 }
 
 /// Resolved runtime attribute metadata.
@@ -250,6 +258,14 @@ pub struct RuntimeMethodDef {
     pub attributes: Vec<RuntimeAttribute>,
 }
 
+/// Resolved runtime class constant (or enum case singleton).
+#[derive(Debug, Clone)]
+pub struct ClassConstant {
+    pub visibility: Visibility,
+    pub owner_class: Vec<u8>,
+    pub value: Value,
+}
+
 /// Resolved runtime class / interface / trait / enum definition.
 #[derive(Debug, Clone)]
 pub struct ClassDef {
@@ -258,11 +274,13 @@ pub struct ClassDef {
     pub is_readonly: bool,
     pub parent: Option<Vec<u8>>,
     pub interfaces: Vec<Vec<u8>>,
-    pub properties: Vec<RuntimePropDef>,
-    pub static_props: HashMap<Vec<u8>, Value>,
-    pub constants: HashMap<Vec<u8>, (Visibility, Value)>,
+    pub properties: Vec<Arc<RuntimePropDef>>,
+    /// Static property name -> shared cell. Subclasses that do not redeclare a static property
+    /// alias the *same* cell as their parent; every `ClassDef` owns one count on each cell.
+    pub static_props: HashMap<Vec<u8>, RefId>,
+    pub constants: HashMap<Vec<u8>, ClassConstant>,
     /// Lowercase method name -> resolved method entry.
-    pub methods: HashMap<Vec<u8>, RuntimeMethodDef>,
+    pub methods: HashMap<Vec<u8>, Arc<RuntimeMethodDef>>,
     pub attributes: Vec<RuntimeAttribute>,
     pub enum_backing: Option<TypeHint>,
     /// Ordered enum cases: `(case_name, optional_backing_value, singleton_object_id)`.
@@ -288,6 +306,72 @@ pub enum GeneratorStatus {
     Closed,
 }
 
+/// Active `foreach` iteration state of a call frame (or suspended generator).
+///
+/// Every variant owns one count on the handle it stores.
+#[derive(Debug)]
+pub enum ForeachTarget {
+    /// By-value iteration over an immutable snapshot of the array.
+    Array {
+        array_id: ArrayId,
+        pos: usize,
+    },
+    /// By-reference iteration: follows the variable's reference cell so writes made to the
+    /// iterated variable inside the loop body are observed and never lost.
+    RefArray {
+        ref_id: RefId,
+        pos: usize,
+    },
+    Generator {
+        gen_id: GeneratorId,
+        started: bool,
+    },
+}
+
+impl ForeachTarget {
+    /// The owned heap handle, as a `Value` suitable for releasing or GC root marking.
+    pub fn handle(&self) -> Value {
+        match self {
+            Self::Array { array_id, .. } => Value::Array(*array_id),
+            Self::RefArray { ref_id, .. } => Value::Ref(*ref_id),
+            Self::Generator { gen_id, .. } => Value::Generator(*gen_id),
+        }
+    }
+}
+
+/// What to do once the currently executing `finally` block completes.
+#[derive(Debug)]
+pub enum PendingAction {
+    /// `finally` was entered by normal control flow: just fall through.
+    Continue,
+    Return(Value),
+    Throw(ExceptionId),
+    /// `break` / `continue` leaving the protected region.
+    Jump {
+        target: u32,
+        foreach_depth: u32,
+    },
+    GeneratorClose,
+}
+
+impl PendingAction {
+    /// The owned heap handle, if any.
+    pub fn handle(&self) -> Option<Value> {
+        match self {
+            Self::Return(v) => Some(v.clone()),
+            Self::Throw(e) => Some(Value::Exception(*e)),
+            Self::Continue | Self::Jump { .. } | Self::GeneratorClose => None,
+        }
+    }
+}
+
+/// Host resource owned by a PHP object; reported back to the VM when the object is freed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeHandle {
+    PdoConnection(i64),
+    PdoStatement(i64),
+}
+
 #[derive(Debug)]
 pub struct GeneratorObject {
     pub func_ref: FuncRef,
@@ -299,6 +383,74 @@ pub struct GeneratorObject {
     pub return_val: Value,
     pub next_int_key: i64,
     pub yield_dst: Option<crate::bytecode::Reg>,
+    /// Frame state preserved across `yield` / resume.
+    pub foreach_stack: Vec<ForeachTarget>,
+    pub finally_stack: Vec<PendingAction>,
+    pub called_class: Option<Vec<u8>>,
+    pub declaring_class: Option<Vec<u8>>,
+    pub closure_statics: Vec<RefId>,
+    /// Number of `@` operators open inside the generator body at the suspension point.
+    pub suppress_extra: u32,
+}
+
+impl GeneratorObject {
+    pub fn new(func_ref: FuncRef, regs: Vec<Value>) -> Self {
+        Self {
+            func_ref,
+            regs,
+            pc: 0,
+            status: GeneratorStatus::Created,
+            current_key: Value::Null,
+            current_val: Value::Null,
+            return_val: Value::Null,
+            next_int_key: 0,
+            yield_dst: None,
+            foreach_stack: Vec::new(),
+            finally_stack: Vec::new(),
+            called_class: None,
+            declaring_class: None,
+            closure_statics: Vec::new(),
+            suppress_extra: 0,
+        }
+    }
+
+    /// Append every owned heap handle to `out`.
+    fn collect_children(&self, out: &mut Vec<Value>) {
+        out.extend(self.regs.iter().filter(|v| v.is_heap_handle()).cloned());
+        out.push(self.current_key.clone());
+        out.push(self.current_val.clone());
+        out.push(self.return_val.clone());
+        out.extend(self.foreach_stack.iter().map(ForeachTarget::handle));
+        out.extend(self.finally_stack.iter().filter_map(PendingAction::handle));
+        out.extend(self.closure_statics.iter().map(|r| Value::Ref(*r)));
+    }
+}
+
+impl ClosureObject {
+    /// Append every owned heap handle to `out`.
+    fn collect_children(&self, out: &mut Vec<Value>) {
+        out.extend(self.captures.iter().cloned());
+        out.extend(self.bound_this.map(Value::Object));
+        out.extend(self.statics.iter().map(|r| Value::Ref(*r)));
+    }
+}
+
+impl ObjectInstance {
+    /// Append every owned property handle to `out` in declaration order.
+    fn collect_children(&self, out: &mut Vec<Value>) {
+        if self.prop_order.len() != self.props.len() {
+            // Order metadata out of sync: ownership is defined by `props` alone.
+            out.extend(self.props.values().filter(|v| v.is_heap_handle()).cloned());
+            return;
+        }
+        for name in &self.prop_order {
+            if let Some(v) = self.props.get(name)
+                && v.is_heap_handle()
+            {
+                out.push(v.clone());
+            }
+        }
+    }
 }
 
 /// `WeakReference` targeting an `ObjectId` without keeping it alive.
@@ -342,6 +494,8 @@ pub struct Heap {
     weak_refs: Vec<Slot<WeakRefObject>>,
     free_weak_refs: Vec<usize>,
     pending_finalizers: Vec<FinalizeEvent>,
+    native_handles: HashMap<ObjectId, NativeHandle>,
+    released_natives: Vec<NativeHandle>,
     next_gen: u64,
 }
 
@@ -380,7 +534,44 @@ impl Heap {
     }
 
     pub fn has_pending_finalizers(&self) -> bool {
-        !self.pending_finalizers.is_empty()
+        !self.pending_finalizers.is_empty() || !self.released_natives.is_empty()
+    }
+
+    /// Put back events that were drained but not processed (a destructor threw), ahead of any
+    /// event queued in the meantime.
+    pub fn requeue_finalizers(&mut self, mut events: Vec<FinalizeEvent>) {
+        events.append(&mut self.pending_finalizers);
+        self.pending_finalizers = events;
+    }
+
+    // --- Host resources owned by objects ---
+
+    pub fn attach_native(&mut self, id: ObjectId, handle: NativeHandle) {
+        self.native_handles.insert(id, handle);
+    }
+
+    pub fn native_handle(&self, id: ObjectId) -> Option<NativeHandle> {
+        self.native_handles.get(&id).copied()
+    }
+
+    pub fn drain_released_natives(&mut self) -> Vec<NativeHandle> {
+        std::mem::take(&mut self.released_natives)
+    }
+
+    fn forget_native(&mut self, id: ObjectId) {
+        if !self.native_handles.is_empty()
+            && let Some(h) = self.native_handles.remove(&id)
+        {
+            self.released_natives.push(h);
+        }
+    }
+
+    pub fn live_closures(&self) -> usize {
+        self.closures.iter().filter(|s| s.value.is_some()).count()
+    }
+
+    pub fn live_exceptions(&self) -> usize {
+        self.exceptions.iter().filter(|s| s.value.is_some()).count()
     }
 
     // --- Arrays ---
@@ -430,25 +621,7 @@ impl Heap {
     }
 
     pub fn release_array(&mut self, id: ArrayId) {
-        let drop_entries = {
-            let slot = &mut self.arrays[id.index];
-            if slot.generation != id.generation || slot.value.is_none() || slot.refcount == 0 {
-                return;
-            }
-            slot.refcount -= 1;
-            if slot.refcount == 0 {
-                let arr = slot.value.take();
-                self.free_arrays.push(id.index);
-                arr
-            } else {
-                None
-            }
-        };
-        if let Some(arr) = drop_entries {
-            for (_, v) in arr.entries.into_iter().flatten() {
-                self.release_value(&v);
-            }
-        }
+        self.release_value(&Value::Array(id));
     }
 
     pub fn separate_array(&mut self, id: ArrayId) -> ArrayId {
@@ -495,14 +668,14 @@ impl Heap {
 
     pub fn ref_val(&self, id: RefId) -> &Value {
         let slot = &self.refs[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.value.as_ref().expect("live ref handle")
     }
 
     pub fn set_ref_val(&mut self, id: RefId, new_val: Value) {
         let old = {
             let slot = &mut self.refs[id.index];
-            debug_assert_eq!(slot.generation, id.generation);
+            assert_eq!(slot.generation, id.generation, "stale heap handle");
             let cell = slot.value.as_mut().expect("live ref handle");
             std::mem::replace(cell, new_val)
         };
@@ -511,28 +684,12 @@ impl Heap {
 
     pub fn retain_ref(&mut self, id: RefId) {
         let slot = &mut self.refs[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.refcount += 1;
     }
 
     pub fn release_ref(&mut self, id: RefId) {
-        let dropped = {
-            let slot = &mut self.refs[id.index];
-            if slot.generation != id.generation || slot.value.is_none() || slot.refcount == 0 {
-                return;
-            }
-            slot.refcount -= 1;
-            if slot.refcount == 0 {
-                let v = slot.value.take();
-                self.free_refs.push(id.index);
-                v
-            } else {
-                None
-            }
-        };
-        if let Some(v) = dropped {
-            self.release_value(&v);
-        }
+        self.release_value(&Value::Ref(id));
     }
 
     // --- Closures ---
@@ -559,36 +716,18 @@ impl Heap {
 
     pub fn closure(&self, id: ClosureId) -> &ClosureObject {
         let slot = &self.closures[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.value.as_ref().expect("live closure handle")
     }
 
     pub fn retain_closure(&mut self, id: ClosureId) {
         let slot = &mut self.closures[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.refcount += 1;
     }
 
     pub fn release_closure(&mut self, id: ClosureId) {
-        let dropped = {
-            let slot = &mut self.closures[id.index];
-            if slot.generation != id.generation || slot.value.is_none() || slot.refcount == 0 {
-                return;
-            }
-            slot.refcount -= 1;
-            if slot.refcount == 0 {
-                let c = slot.value.take();
-                self.free_closures.push(id.index);
-                c
-            } else {
-                None
-            }
-        };
-        if let Some(c) = dropped {
-            for v in c.captures {
-                self.release_value(&v);
-            }
-        }
+        self.release_value(&Value::Closure(id));
     }
 
     // --- Exceptions ---
@@ -615,26 +754,18 @@ impl Heap {
 
     pub fn exception(&self, id: ExceptionId) -> &ExceptionObject {
         let slot = &self.exceptions[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.value.as_ref().expect("live exception handle")
     }
 
     pub fn retain_exception(&mut self, id: ExceptionId) {
         let slot = &mut self.exceptions[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.refcount += 1;
     }
 
     pub fn release_exception(&mut self, id: ExceptionId) {
-        let slot = &mut self.exceptions[id.index];
-        if slot.generation != id.generation || slot.value.is_none() || slot.refcount == 0 {
-            return;
-        }
-        slot.refcount -= 1;
-        if slot.refcount == 0 {
-            slot.value = None;
-            self.free_exceptions.push(id.index);
-        }
+        self.release_value(&Value::Exception(id));
     }
 
     // --- Objects ---
@@ -687,61 +818,40 @@ impl Heap {
 
     pub fn retain_object(&mut self, id: ObjectId) {
         let slot = &mut self.objects[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.refcount += 1;
     }
 
     pub fn release_object(&mut self, id: ObjectId) {
-        let queue_dtor = {
-            let slot = &mut self.objects[id.index];
-            if slot.generation != id.generation || slot.value.is_none() || slot.refcount == 0 {
-                return;
-            }
-            slot.refcount -= 1;
-            if slot.refcount == 0 {
-                let obj = slot.value.as_mut().expect("live object");
-                if !obj.destroyed {
-                    obj.destroyed = true;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-        if queue_dtor {
-            self.pending_finalizers
-                .push(FinalizeEvent::DestroyObject(id));
-        } else if self.object_refcount(id) == 0 && self.is_object_live(id) {
-            self.free_object_storage(id);
+        self.release_value(&Value::Object(id));
+    }
+
+    /// Mark an object so its `__destruct()` never runs (its constructor did not complete).
+    pub fn suppress_destructor(&mut self, id: ObjectId) {
+        if self.is_object_live(id) {
+            self.object_mut(id).destroyed = true;
         }
     }
 
     /// Free object storage after `__destruct()` finishes (skipped if resurrected to refcount > 0!).
     pub fn free_object_storage(&mut self, id: ObjectId) {
-        let dropped = {
-            let slot = &mut self.objects[id.index];
-            if slot.generation != id.generation || slot.value.is_none() || slot.refcount > 0 {
-                return;
-            }
-            let obj = slot.value.take();
-            self.free_objects.push(id.index);
-            obj
+        let mut work = Vec::new();
+        self.free_object_into(id, &mut work);
+        self.drain_release_worklist(work);
+    }
+
+    fn free_object_into(&mut self, id: ObjectId, work: &mut Vec<Value>) {
+        let slot = &mut self.objects[id.index];
+        if slot.generation != id.generation || slot.refcount > 0 {
+            return;
+        }
+        let Some(obj) = slot.value.take() else {
+            return;
         };
-        // Invalidate any WeakReferences pointing to this object.
-        for wslot in &mut self.weak_refs {
-            if let Some(wr) = wslot.value.as_mut()
-                && wr.target == Some(id)
-            {
-                wr.target = None;
-            }
-        }
-        if let Some(obj) = dropped {
-            for (_, v) in obj.props {
-                self.release_value(&v);
-            }
-        }
+        self.free_objects.push(id.index);
+        // WeakReferences need no eager invalidation: `weak_ref_get` checks the target generation.
+        self.forget_native(id);
+        push_reversed(work, |out| obj.collect_children(out));
     }
 
     // --- Generators ---
@@ -774,62 +884,42 @@ impl Heap {
 
     pub fn generator(&self, id: GeneratorId) -> &GeneratorObject {
         let slot = &self.generators[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.value.as_ref().expect("live generator handle")
     }
 
     pub fn generator_mut(&mut self, id: GeneratorId) -> &mut GeneratorObject {
         let slot = &mut self.generators[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.value.as_mut().expect("live generator handle")
     }
 
     pub fn retain_generator(&mut self, id: GeneratorId) {
         let slot = &mut self.generators[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.refcount += 1;
     }
 
     pub fn release_generator(&mut self, id: GeneratorId) {
-        let should_close = {
-            let slot = &mut self.generators[id.index];
-            if slot.generation != id.generation || slot.value.is_none() || slot.refcount == 0 {
-                return;
-            }
-            slot.refcount -= 1;
-            if slot.refcount == 0 {
-                let g = slot.value.as_ref().expect("live generator");
-                g.status == GeneratorStatus::Suspended
-            } else {
-                false
-            }
-        };
-        if should_close {
-            self.pending_finalizers
-                .push(FinalizeEvent::CloseGenerator(id));
-        } else if self.generators[id.index].refcount == 0 && self.is_generator_live(id) {
-            self.free_generator_storage(id);
-        }
+        self.release_value(&Value::Generator(id));
     }
 
     pub fn free_generator_storage(&mut self, id: GeneratorId) {
-        let dropped = {
-            let slot = &mut self.generators[id.index];
-            if slot.generation != id.generation || slot.value.is_none() || slot.refcount > 0 {
-                return;
-            }
-            let g = slot.value.take();
-            self.free_generators.push(id.index);
-            g
-        };
-        if let Some(g) = dropped {
-            self.release_value(&g.current_key);
-            self.release_value(&g.current_val);
-            self.release_value(&g.return_val);
-            for r in g.regs {
-                self.release_value(&r);
-            }
+        let mut work = Vec::new();
+        self.free_generator_into(id, &mut work);
+        self.drain_release_worklist(work);
+    }
+
+    fn free_generator_into(&mut self, id: GeneratorId, work: &mut Vec<Value>) {
+        let slot = &mut self.generators[id.index];
+        if slot.generation != id.generation || slot.refcount > 0 {
+            return;
         }
+        let Some(g) = slot.value.take() else {
+            return;
+        };
+        self.free_generators.push(id.index);
+        push_reversed(work, |out| g.collect_children(out));
     }
 
     // --- WeakReferences ---
@@ -863,7 +953,7 @@ impl Heap {
 
     pub fn weak_ref_get(&self, id: WeakRefId) -> Option<ObjectId> {
         let slot = &self.weak_refs[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale heap handle");
         let target = slot.value.as_ref()?.target?;
         if self.is_object_live(target) {
             Some(target)
@@ -874,20 +964,12 @@ impl Heap {
 
     pub fn retain_weak_ref(&mut self, id: WeakRefId) {
         let slot = &mut self.weak_refs[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.refcount += 1;
     }
 
     pub fn release_weak_ref(&mut self, id: WeakRefId) {
-        let slot = &mut self.weak_refs[id.index];
-        if slot.generation != id.generation || slot.value.is_none() || slot.refcount == 0 {
-            return;
-        }
-        slot.refcount -= 1;
-        if slot.refcount == 0 {
-            slot.value = None;
-            self.free_weak_refs.push(id.index);
-        }
+        self.release_value(&Value::WeakRef(id));
     }
 
     // --- Value helpers ---
@@ -905,15 +987,121 @@ impl Heap {
         }
     }
 
+    /// Drop one count on `val`, freeing everything that becomes unreachable.
+    ///
+    /// Children are released through an explicit worklist, so arbitrarily deep structures
+    /// (nested arrays, linked closures, ...) never recurse on the Rust stack.
     pub fn release_value(&mut self, val: &Value) {
+        if !val.is_heap_handle() {
+            return;
+        }
+        let mut work = Vec::new();
+        self.release_one(val, &mut work);
+        self.drain_release_worklist(work);
+    }
+
+    fn drain_release_worklist(&mut self, mut work: Vec<Value>) {
+        while let Some(v) = work.pop() {
+            self.release_one(&v, &mut work);
+        }
+    }
+
+    /// Decrement a single handle; if it dies, move its children onto `work`.
+    fn release_one(&mut self, val: &Value, work: &mut Vec<Value>) {
         match val {
-            Value::Array(id) => self.release_array(*id),
-            Value::Ref(id) => self.release_ref(*id),
-            Value::Closure(id) => self.release_closure(*id),
-            Value::Exception(id) => self.release_exception(*id),
-            Value::Object(id) => self.release_object(*id),
-            Value::Generator(id) => self.release_generator(*id),
-            Value::WeakRef(id) => self.release_weak_ref(*id),
+            Value::Array(id) => {
+                if let Some(arr) = drop_count(
+                    &mut self.arrays,
+                    &mut self.free_arrays,
+                    id.index,
+                    id.generation,
+                ) {
+                    push_reversed(work, |out| {
+                        out.extend(
+                            arr.entries
+                                .into_iter()
+                                .flatten()
+                                .map(|(_, v)| v)
+                                .filter(Value::is_heap_handle),
+                        );
+                    });
+                }
+            }
+            Value::Ref(id) => {
+                if let Some(v) =
+                    drop_count(&mut self.refs, &mut self.free_refs, id.index, id.generation)
+                {
+                    work.push(v);
+                }
+            }
+            Value::Closure(id) => {
+                if let Some(c) = drop_count(
+                    &mut self.closures,
+                    &mut self.free_closures,
+                    id.index,
+                    id.generation,
+                ) {
+                    push_reversed(work, |out| c.collect_children(out));
+                }
+            }
+            Value::Exception(id) => {
+                if let Some(e) = drop_count(
+                    &mut self.exceptions,
+                    &mut self.free_exceptions,
+                    id.index,
+                    id.generation,
+                ) {
+                    work.extend(e.previous.map(Value::Exception));
+                }
+            }
+            Value::WeakRef(id) => {
+                drop_count(
+                    &mut self.weak_refs,
+                    &mut self.free_weak_refs,
+                    id.index,
+                    id.generation,
+                );
+            }
+            Value::Object(id) => {
+                let slot = &mut self.objects[id.index];
+                if slot.generation != id.generation || slot.refcount == 0 {
+                    return;
+                }
+                let Some(obj) = slot.value.as_mut() else {
+                    return;
+                };
+                slot.refcount -= 1;
+                if slot.refcount > 0 {
+                    return;
+                }
+                if obj.destroyed {
+                    self.free_object_into(*id, work);
+                } else {
+                    // Defer to the VM, which runs `__destruct()` and then frees the storage.
+                    obj.destroyed = true;
+                    self.pending_finalizers
+                        .push(FinalizeEvent::DestroyObject(*id));
+                }
+            }
+            Value::Generator(id) => {
+                let slot = &mut self.generators[id.index];
+                if slot.generation != id.generation || slot.refcount == 0 {
+                    return;
+                }
+                let Some(g) = slot.value.as_ref() else {
+                    return;
+                };
+                slot.refcount -= 1;
+                if slot.refcount > 0 {
+                    return;
+                }
+                if g.status == GeneratorStatus::Suspended {
+                    self.pending_finalizers
+                        .push(FinalizeEvent::CloseGenerator(*id));
+                } else {
+                    self.free_generator_into(*id, work);
+                }
+            }
             _ => {}
         }
     }
@@ -936,13 +1124,19 @@ impl Heap {
     /// Finds all unreachable cyclic objects/arrays/refs/closures/generators from the provided
     /// VM roots, returns unreachable `ObjectId`s (for destructor execution) and reclaims all
     /// unreachable cyclic storage, returning the count of collected cyclic nodes.
-    pub fn find_unreachable_cycles(&self, roots: &[Value]) -> CycleGarbage {
+    ///
+    /// With `keep_external`, handles whose reference count exceeds the references found in the
+    /// heap and in `roots` are treated as owned by native code and kept alive.
+    pub fn find_unreachable_cycles(&self, roots: &[Value], keep_external: bool) -> CycleGarbage {
         let mut mark_arr: HashSet<usize> = HashSet::new();
         let mut mark_ref: HashSet<usize> = HashSet::new();
         let mut mark_cls: HashSet<usize> = HashSet::new();
         let mut mark_obj: HashSet<usize> = HashSet::new();
         let mut mark_gen: HashSet<usize> = HashSet::new();
         let mut worklist: Vec<Value> = roots.to_vec();
+        if keep_external {
+            self.push_externally_owned(roots, &mut worklist);
+        }
 
         while let Some(v) = worklist.pop() {
             match v {
@@ -966,14 +1160,14 @@ impl Heap {
                     if mark_cls.insert(id.index)
                         && let Some(c) = self.closures.get(id.index).and_then(|s| s.value.as_ref())
                     {
-                        worklist.extend(c.captures.iter().cloned());
+                        c.collect_children(&mut worklist);
                     }
                 }
                 Value::Object(id) => {
                     if mark_obj.insert(id.index)
                         && let Some(o) = self.objects.get(id.index).and_then(|s| s.value.as_ref())
                     {
-                        worklist.extend(o.props.values().cloned());
+                        o.collect_children(&mut worklist);
                     }
                 }
                 Value::Generator(id) => {
@@ -981,10 +1175,7 @@ impl Heap {
                         && let Some(g) =
                             self.generators.get(id.index).and_then(|s| s.value.as_ref())
                     {
-                        worklist.push(g.current_key.clone());
-                        worklist.push(g.current_val.clone());
-                        worklist.push(g.return_val.clone());
-                        worklist.extend(g.regs.iter().cloned());
+                        g.collect_children(&mut worklist);
                     }
                 }
                 _ => {}
@@ -1034,69 +1225,174 @@ impl Heap {
         }
     }
 
+    /// Append every slot with more owners than the heap and `roots` account for, plus objects
+    /// whose destruction is already queued.
+    fn push_externally_owned(&self, roots: &[Value], out: &mut Vec<Value>) {
+        let mut edges: Vec<Value> = Vec::new();
+        for arr in self.arrays.iter().filter_map(|s| s.value.as_ref()) {
+            edges.extend(
+                arr.raw_entries()
+                    .iter()
+                    .flatten()
+                    .map(|(_, v)| v)
+                    .filter(|v| v.is_heap_handle())
+                    .cloned(),
+            );
+        }
+        edges.extend(self.refs.iter().filter_map(|s| s.value.clone()));
+        for c in self.closures.iter().filter_map(|s| s.value.as_ref()) {
+            c.collect_children(&mut edges);
+        }
+        for o in self.objects.iter().filter_map(|s| s.value.as_ref()) {
+            o.collect_children(&mut edges);
+        }
+        for g in self.generators.iter().filter_map(|s| s.value.as_ref()) {
+            g.collect_children(&mut edges);
+        }
+
+        let mut arrays = vec![0usize; self.arrays.len()];
+        let mut refs = vec![0usize; self.refs.len()];
+        let mut closures = vec![0usize; self.closures.len()];
+        let mut objects = vec![0usize; self.objects.len()];
+        let mut generators = vec![0usize; self.generators.len()];
+        for v in edges.iter().chain(roots) {
+            match v {
+                Value::Array(id) => arrays[id.index] += 1,
+                Value::Ref(id) => refs[id.index] += 1,
+                Value::Closure(id) => closures[id.index] += 1,
+                Value::Object(id) => objects[id.index] += 1,
+                Value::Generator(id) => generators[id.index] += 1,
+                _ => {}
+            }
+        }
+
+        fn extra<'a, T>(
+            slots: &'a [Slot<T>],
+            counts: &'a [usize],
+        ) -> impl Iterator<Item = (usize, u64)> + 'a {
+            slots
+                .iter()
+                .zip(counts)
+                .enumerate()
+                .filter(|(_, (s, n))| s.value.is_some() && (s.refcount > **n || s.refcount == 0))
+                .map(|(index, (s, _))| (index, s.generation))
+        }
+        out.extend(
+            extra(&self.arrays, &arrays)
+                .map(|(index, generation)| Value::Array(ArrayId { index, generation })),
+        );
+        out.extend(
+            extra(&self.refs, &refs)
+                .map(|(index, generation)| Value::Ref(RefId { index, generation })),
+        );
+        out.extend(
+            extra(&self.closures, &closures)
+                .map(|(index, generation)| Value::Closure(ClosureId { index, generation })),
+        );
+        out.extend(
+            extra(&self.objects, &objects)
+                .map(|(index, generation)| Value::Object(ObjectId { index, generation })),
+        );
+        out.extend(
+            extra(&self.generators, &generators)
+                .map(|(index, generation)| Value::Generator(GeneratorId { index, generation })),
+        );
+    }
+
     /// Reclaim cyclic garbage after destructors have run (skipping any object resurrected during dtor).
     pub fn sweep_cycles(
         &mut self,
         garbage: CycleGarbage,
         live_roots_after_dtor: &[Value],
+        keep_external: bool,
     ) -> usize {
         // Re-check reachability if any destructor could have resurrected an object.
         let final_garbage = if !garbage.dead_objects.is_empty() {
-            self.find_unreachable_cycles(live_roots_after_dtor)
+            self.find_unreachable_cycles(live_roots_after_dtor, keep_external)
         } else {
             garbage
         };
         let mut collected = 0usize;
+        // Phase 1: take every dead container out of the heap. Phase 2: release their children.
+        // Handles between two dead containers are then no-ops (the slot is already empty), while
+        // children that merely *hung off* the cycle get their count dropped and are freed (or
+        // stay alive if something reachable still owns them) instead of leaking.
+        let mut children = Vec::new();
 
         for oid in final_garbage.dead_objects {
-            if self.is_object_live(oid) {
-                self.objects[oid.index].value = None;
-                self.objects[oid.index].refcount = 0;
+            let slot = &mut self.objects[oid.index];
+            if slot.generation == oid.generation
+                && let Some(obj) = slot.value.take()
+            {
+                slot.refcount = 0;
                 self.free_objects.push(oid.index);
-                for wslot in &mut self.weak_refs {
-                    if let Some(wr) = wslot.value.as_mut()
-                        && wr.target == Some(oid)
-                    {
-                        wr.target = None;
-                    }
-                }
+                self.forget_native(oid);
+                obj.collect_children(&mut children);
                 collected += 1;
             }
         }
         for idx in final_garbage.dead_arrays {
-            if self.arrays[idx].value.is_some() {
-                self.arrays[idx].value = None;
-                self.arrays[idx].refcount = 0;
-                self.free_arrays.push(idx);
+            if let Some(arr) = take_dead(&mut self.arrays, &mut self.free_arrays, idx) {
+                children.extend(arr.entries.into_iter().flatten().map(|(_, v)| v));
                 collected += 1;
             }
         }
         for idx in final_garbage.dead_refs {
-            if self.refs[idx].value.is_some() {
-                self.refs[idx].value = None;
-                self.refs[idx].refcount = 0;
-                self.free_refs.push(idx);
+            if let Some(v) = take_dead(&mut self.refs, &mut self.free_refs, idx) {
+                children.push(v);
                 collected += 1;
             }
         }
         for idx in final_garbage.dead_closures {
-            if self.closures[idx].value.is_some() {
-                self.closures[idx].value = None;
-                self.closures[idx].refcount = 0;
-                self.free_closures.push(idx);
+            if let Some(c) = take_dead(&mut self.closures, &mut self.free_closures, idx) {
+                c.collect_children(&mut children);
                 collected += 1;
             }
         }
         for idx in final_garbage.dead_generators {
-            if self.generators[idx].value.is_some() {
-                self.generators[idx].value = None;
-                self.generators[idx].refcount = 0;
-                self.free_generators.push(idx);
+            if let Some(g) = take_dead(&mut self.generators, &mut self.free_generators, idx) {
+                g.collect_children(&mut children);
                 collected += 1;
             }
         }
+        self.drain_release_worklist(children);
         collected
     }
+}
+
+/// Decrement a slot's refcount, returning its value if the count reached zero.
+fn drop_count<T>(
+    slots: &mut [Slot<T>],
+    free: &mut Vec<usize>,
+    index: usize,
+    generation: u64,
+) -> Option<T> {
+    let slot = &mut slots[index];
+    if slot.generation != generation || slot.value.is_none() || slot.refcount == 0 {
+        return None;
+    }
+    slot.refcount -= 1;
+    if slot.refcount > 0 {
+        return None;
+    }
+    free.push(index);
+    slot.value.take()
+}
+
+/// Forcibly empty an unreachable slot during a cycle sweep.
+fn take_dead<T>(slots: &mut [Slot<T>], free: &mut Vec<usize>, index: usize) -> Option<T> {
+    let slot = &mut slots[index];
+    let value = slot.value.take()?;
+    slot.refcount = 0;
+    free.push(index);
+    Some(value)
+}
+
+/// Append children so that popping the worklist visits them in their original order.
+fn push_reversed(work: &mut Vec<Value>, fill: impl FnOnce(&mut Vec<Value>)) {
+    let start = work.len();
+    fill(work);
+    work[start..].reverse();
 }
 
 #[derive(Debug)]
@@ -1106,6 +1402,16 @@ pub struct CycleGarbage {
     pub dead_refs: Vec<usize>,
     pub dead_closures: Vec<usize>,
     pub dead_generators: Vec<usize>,
+}
+
+impl CycleGarbage {
+    pub fn is_empty(&self) -> bool {
+        self.dead_objects.is_empty()
+            && self.dead_arrays.is_empty()
+            && self.dead_refs.is_empty()
+            && self.dead_closures.is_empty()
+            && self.dead_generators.is_empty()
+    }
 }
 
 /// Built-in PHP exception/error inheritance matcher (`instanceof` for `catch` clauses).
@@ -1118,21 +1424,21 @@ pub fn exception_matches_catch(thrown_class: &[u8], catch_class: &[u8]) -> bool 
     if target == "throwable" {
         return true;
     }
-    match thrown.as_str() {
-        "typeerror" | "valueerror" | "arithmeticerror" | "unhandledmatcherror" => target == "error",
-        "argumentcounterror" => matches!(target.as_str(), "typeerror" | "error"),
-        "divisionbyzeroerror" => matches!(target.as_str(), "arithmeticerror" | "error"),
-        "invalidargumentexception" | "domainexception" | "outofboundsexception" => {
-            matches!(target.as_str(), "logicexception" | "exception")
+    builtin_exception_parents(&thrown).contains(&target.as_str())
+}
+
+/// Ancestors of a built-in throwable class (lowercase), excluding itself and `Throwable`.
+fn builtin_exception_parents(class: &str) -> &'static [&'static str] {
+    match class {
+        "typeerror" | "valueerror" | "arithmeticerror" | "unhandledmatcherror" => &["error"],
+        "argumentcounterror" => &["typeerror", "error"],
+        "divisionbyzeroerror" => &["arithmeticerror", "error"],
+        "invalidargumentexception" | "domainexception" => &["logicexception", "exception"],
+        "outofboundsexception" | "pdoexception" => &["runtimeexception", "exception"],
+        "runtimeexception" | "logicexception" | "jsonexception" | "reflectionexception" => {
+            &["exception"]
         }
-        "runtimeexception"
-        | "logicexception"
-        | "jsonexception"
-        | "reflectionexception"
-        | "pdoexception" => {
-            target == "exception" || (thrown == "pdoexception" && target == "runtimeexception")
-        }
-        _ => false,
+        _ => &[],
     }
 }
 

@@ -9,7 +9,7 @@ use crate::heap::{
 };
 use crate::host::{Diagnostic, Host};
 use crate::json::{JSON_THROW_ON_ERROR, array_is_list, json_decode, json_encode_with_classes};
-use crate::value::Value;
+use crate::value::{Value, type_hint_display};
 use crate::vm::{CallFrame, StreamEntry, Vm};
 
 /// Result of a built-in function or method call that may either return a value,
@@ -17,7 +17,12 @@ use crate::vm::{CallFrame, StreamEntry, Vm};
 pub(crate) enum BuiltinOutcome {
     Value(Value),
     Throw(ExceptionId),
+    /// No built-in function or method of that name exists.
+    Undefined,
 }
+
+/// Largest single string a built-in may produce from script-controlled sizes.
+const MAX_BUILTIN_STRING: usize = 64 * 1024 * 1024;
 
 impl Vm {
     pub(crate) fn try_construct_builtin_object(
@@ -143,8 +148,27 @@ impl Vm {
         }
     }
 
+    /// Call a method of a natively implemented class. `Ok(None)` means the class has no such
+    /// method (or is not a native class at all), which the VM reports as an `Error`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_call_builtin_object_method(
+        &mut self,
+        oid: ObjectId,
+        cname: &[u8],
+        mlower: &[u8],
+        spec: &CallSpec,
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
+        unit_id: UnitId,
+        line: Option<u32>,
+    ) -> Result<Option<BuiltinOutcome>, Diagnostic> {
+        let outcome =
+            self.dispatch_builtin_method(oid, cname, mlower, spec, frames, host, unit_id, line)?;
+        Ok(outcome.filter(|o| !matches!(o, BuiltinOutcome::Undefined)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_builtin_method(
         &mut self,
         oid: ObjectId,
         cname: &[u8],
@@ -164,14 +188,14 @@ impl Vm {
         }
         match ckey.as_str() {
             "pdo" => Ok(Some(
-                self.call_pdo_method(oid, mlower, spec, frames, unit_id, line),
+                self.call_pdo_method(oid, mlower, spec, frames, host, unit_id, line),
             )),
             "pdostatement" => Ok(Some(
-                self.call_pdo_stmt_method(oid, mlower, spec, frames, unit_id, line),
+                self.call_pdo_stmt_method(oid, mlower, spec, frames, host, unit_id, line),
             )),
             "arrayobject" => {
                 let res = self.call_array_object_method(oid, mlower, spec, frames);
-                Ok(Some(BuiltinOutcome::Value(res)))
+                Ok(Some(res))
             }
             "splstack" | "splqueue" => {
                 let res = self.call_spl_list_method(
@@ -198,15 +222,15 @@ impl Vm {
             }
             "reflectionparameter" => {
                 let res = self.call_reflection_param_method(oid, mlower, spec, frames);
-                Ok(Some(BuiltinOutcome::Value(res)))
+                Ok(Some(res))
             }
             "reflectionproperty" => {
                 let res = self.call_reflection_prop_method(oid, mlower, spec, frames);
-                Ok(Some(BuiltinOutcome::Value(res)))
+                Ok(Some(res))
             }
             "reflectionnamedtype" => {
                 let res = self.call_reflection_type_method(oid, mlower);
-                Ok(Some(BuiltinOutcome::Value(res)))
+                Ok(Some(res))
             }
             "reflectionattribute" => {
                 let res =
@@ -223,12 +247,12 @@ impl Vm {
         mlower: &[u8],
         spec: &CallSpec,
         frames: &mut [CallFrame],
-    ) -> Value {
+    ) -> BuiltinOutcome {
         let arr_id = match self.heap.object(oid).props.get(b"__items".as_slice()) {
             Some(Value::Array(id)) => *id,
-            _ => return Value::Null,
+            _ => return BuiltinOutcome::Value(Value::Null),
         };
-        match mlower {
+        let value = match mlower {
             b"count" => Value::Int(self.heap.array(arr_id).len() as i64),
             b"getarraycopy" => {
                 let copy = self.heap.array(arr_id).clone();
@@ -313,8 +337,9 @@ impl Vm {
                 }
                 Value::Null
             }
-            _ => Value::Null,
-        }
+            _ => return BuiltinOutcome::Undefined,
+        };
+        BuiltinOutcome::Value(value)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -424,7 +449,7 @@ impl Vm {
             }
             b"isempty" => BuiltinOutcome::Value(Value::Bool(self.heap.array(arr_id).is_empty())),
             b"count" => BuiltinOutcome::Value(Value::Int(self.heap.array(arr_id).len() as i64)),
-            _ => BuiltinOutcome::Value(Value::Null),
+            _ => BuiltinOutcome::Undefined,
         }
     }
 
@@ -515,7 +540,7 @@ impl Vm {
                     if matches!(p, TypeHint::Null) {
                         has_null = true;
                     }
-                    joined.extend_from_slice(&type_hint_name(p));
+                    joined.extend_from_slice(type_hint_display(p).as_bytes());
                 }
                 (joined, false, has_null)
             }
@@ -589,11 +614,15 @@ impl Vm {
             return Ok(BuiltinOutcome::Value(Value::Null));
         };
         match mlower {
-            b"getname" => Ok(BuiltinOutcome::Value(Value::Bytes(cdef.name))),
-            b"isinstantiable" => Ok(BuiltinOutcome::Value(Value::Bool(matches!(
-                cdef.kind,
-                ClassKind::Class | ClassKind::FinalClass
-            )))),
+            b"getname" => Ok(BuiltinOutcome::Value(Value::Bytes(cdef.name.clone()))),
+            b"isinstantiable" => {
+                let concrete = matches!(cdef.kind, ClassKind::Class | ClassKind::FinalClass);
+                let public_ctor = cdef
+                    .methods
+                    .get(b"__construct".as_slice())
+                    .is_none_or(|m| m.visibility == Visibility::Public);
+                Ok(BuiltinOutcome::Value(Value::Bool(concrete && public_ctor)))
+            }
             b"isenum" => Ok(BuiltinOutcome::Value(Value::Bool(
                 cdef.kind == ClassKind::Enum,
             ))),
@@ -610,7 +639,7 @@ impl Vm {
             b"getconstructor" => {
                 if cdef.methods.contains_key(b"__construct".as_slice()) {
                     Ok(BuiltinOutcome::Value(self.make_reflection_method_obj(
-                        cdef.name,
+                        cdef.name.clone(),
                         b"__construct".to_vec(),
                     )))
                 } else {
@@ -619,7 +648,16 @@ impl Vm {
             }
             b"getmethods" => {
                 let mut arr = PhpArray::new();
-                for m in cdef.methods.values() {
+                // Declaration order, own methods before inherited ones.
+                let mut methods: Vec<_> = cdef.methods.values().collect();
+                methods.sort_by_key(|m| {
+                    (
+                        m.owner_class != cdef.name,
+                        m.func_ref.unit.0,
+                        m.func_ref.func.0,
+                    )
+                });
+                for m in methods {
                     arr.push(self.make_reflection_method_obj(cdef.name.clone(), m.name.clone()));
                 }
                 Ok(BuiltinOutcome::Value(Value::Array(
@@ -636,9 +674,10 @@ impl Vm {
                     .unwrap_or_default();
                 let ml: Vec<u8> = mname.iter().map(u8::to_ascii_lowercase).collect();
                 if let Some(m) = cdef.methods.get(&ml) {
-                    Ok(BuiltinOutcome::Value(
-                        self.make_reflection_method_obj(cdef.name, m.name.clone()),
-                    ))
+                    Ok(BuiltinOutcome::Value(self.make_reflection_method_obj(
+                        cdef.name.clone(),
+                        m.name.clone(),
+                    )))
                 } else {
                     Ok(BuiltinOutcome::Throw(self.alloc_exc(
                         b"ReflectionException",
@@ -671,7 +710,7 @@ impl Vm {
                     .unwrap_or_default();
                 if cdef.properties.iter().any(|p| p.name == pname) {
                     Ok(BuiltinOutcome::Value(
-                        self.make_reflection_prop_obj(cdef.name, pname),
+                        self.make_reflection_prop_obj(cdef.name.clone(), pname),
                     ))
                 } else {
                     Ok(BuiltinOutcome::Throw(self.alloc_exc(
@@ -725,7 +764,7 @@ impl Vm {
                 let inst = self.instantiate_class_with_values(&cdef.name, args, frames, host)?;
                 Ok(BuiltinOutcome::Value(inst))
             }
-            _ => Ok(BuiltinOutcome::Value(Value::Null)),
+            _ => Ok(BuiltinOutcome::Undefined),
         }
     }
 
@@ -762,7 +801,7 @@ impl Vm {
             return Ok(BuiltinOutcome::Value(Value::Null));
         };
         match mlower {
-            b"getname" => Ok(BuiltinOutcome::Value(Value::Bytes(mdef.name))),
+            b"getname" => Ok(BuiltinOutcome::Value(Value::Bytes(mdef.name.clone()))),
             b"ispublic" => Ok(BuiltinOutcome::Value(Value::Bool(
                 mdef.visibility == Visibility::Public,
             ))),
@@ -861,7 +900,7 @@ impl Vm {
                 };
                 Ok(BuiltinOutcome::Value(res))
             }
-            _ => Ok(BuiltinOutcome::Value(Value::Null)),
+            _ => Ok(BuiltinOutcome::Undefined),
         }
     }
 
@@ -871,20 +910,20 @@ impl Vm {
         mlower: &[u8],
         spec: &CallSpec,
         frames: &[CallFrame],
-    ) -> Value {
+    ) -> BuiltinOutcome {
         let (target_class, method_name, idx) = {
             let props = &self.heap.object(oid).props;
             let c = match props.get(b"__class".as_slice()) {
                 Some(Value::Bytes(b)) => b.clone(),
-                _ => return Value::Null,
+                _ => return BuiltinOutcome::Value(Value::Null),
             };
             let m = match props.get(b"__method".as_slice()) {
                 Some(Value::Bytes(b)) => b.clone(),
-                _ => return Value::Null,
+                _ => return BuiltinOutcome::Value(Value::Null),
             };
             let i = match props.get(b"__index".as_slice()) {
                 Some(Value::Int(n)) => *n as usize,
-                _ => return Value::Null,
+                _ => return BuiltinOutcome::Value(Value::Null),
             };
             (c, m, i)
         };
@@ -895,12 +934,12 @@ impl Vm {
             .get(&ckey)
             .and_then(|c| c.methods.get(&ml).map(|m| m.func_ref))
         else {
-            return Value::Null;
+            return BuiltinOutcome::Value(Value::Null);
         };
         let Some(param) = self.chunk(fref).params.get(idx).cloned() else {
-            return Value::Null;
+            return BuiltinOutcome::Value(Value::Null);
         };
-        match mlower {
+        let value = match mlower {
             b"getname" => Value::Bytes(param.name),
             b"hastype" => Value::Bool(param.type_hint.is_some()),
             b"gettype" => param
@@ -910,9 +949,9 @@ impl Vm {
             b"isdefaultvalueavailable" | b"isoptional" => {
                 Value::Bool(param.default_const.is_some())
             }
-            b"getdefaultvalue" => param.default_const.map_or(Value::Null, |cid| {
-                self.units[fref.unit.0].constants[cid.0 as usize].to_value()
-            }),
+            b"getdefaultvalue" => param
+                .default_const
+                .map_or(Value::Null, |cid| self.const_value(fref.unit, cid)),
             b"allowsnull" => {
                 let allows = match &param.type_hint {
                     None | Some(TypeHint::Mixed | TypeHint::Null | TypeHint::Nullable(_)) => true,
@@ -927,22 +966,16 @@ impl Vm {
                 let filter = spec.args.first().map(|a| {
                     frames.last().unwrap().regs[a.reg.0 as usize].to_echo_bytes(&self.heap)
                 });
-                let runtime_attrs: Vec<crate::heap::RuntimeAttribute> = param
-                    .attributes
-                    .iter()
-                    .map(|a| crate::heap::RuntimeAttribute {
-                        name: a.name.clone(),
-                        args: a
-                            .args
-                            .iter()
-                            .map(|c| self.units[fref.unit.0].constants[c.0 as usize].to_value())
-                            .collect(),
-                    })
-                    .collect();
-                self.make_reflection_attrs_array(&runtime_attrs, filter.as_deref())
+                let runtime_attrs = self.eval_attributes(fref.unit, &param.attributes);
+                let arr = self.make_reflection_attrs_array(&runtime_attrs, filter.as_deref());
+                for v in runtime_attrs.iter().flat_map(|a| &a.args) {
+                    self.heap.release_value(v);
+                }
+                arr
             }
-            _ => Value::Null,
-        }
+            _ => return BuiltinOutcome::Undefined,
+        };
+        BuiltinOutcome::Value(value)
     }
 
     fn call_reflection_prop_method(
@@ -951,25 +984,25 @@ impl Vm {
         mlower: &[u8],
         spec: &CallSpec,
         frames: &mut [CallFrame],
-    ) -> Value {
+    ) -> BuiltinOutcome {
         let (target_class, prop_name) = {
             let props = &self.heap.object(oid).props;
             let c = match props.get(b"__class".as_slice()) {
                 Some(Value::Bytes(b)) => b.clone(),
-                _ => return Value::Null,
+                _ => return BuiltinOutcome::Value(Value::Null),
             };
             let p = match props.get(b"__prop".as_slice()) {
                 Some(Value::Bytes(b)) => b.clone(),
-                _ => return Value::Null,
+                _ => return BuiltinOutcome::Value(Value::Null),
             };
             (c, p)
         };
         let ckey = normalize_class_name(&target_class);
         let Some(pdef) = self.find_prop_def(&ckey, &prop_name) else {
-            return Value::Null;
+            return BuiltinOutcome::Value(Value::Null);
         };
-        match mlower {
-            b"getname" => Value::Bytes(pdef.name),
+        let value = match mlower {
+            b"getname" => Value::Bytes(pdef.name.clone()),
             b"hastype" => Value::Bool(pdef.type_hint.is_some()),
             b"gettype" => pdef
                 .type_hint
@@ -980,6 +1013,28 @@ impl Vm {
             b"isprivate" => Value::Bool(pdef.visibility == Visibility::Private),
             b"isreadonly" => Value::Bool(pdef.is_readonly),
             b"isstatic" => Value::Bool(pdef.is_static),
+            b"getvalue" if pdef.is_static => {
+                let cell = self
+                    .classes
+                    .get(&ckey)
+                    .and_then(|c| c.static_props.get(&prop_name).copied());
+                cell.map_or(Value::Null, |rid| {
+                    let v = self.heap.ref_val(rid).clone();
+                    self.heap.clone_deref(&v)
+                })
+            }
+            b"setvalue" if pdef.is_static => {
+                let cell = self
+                    .classes
+                    .get(&ckey)
+                    .and_then(|c| c.static_props.get(&prop_name).copied());
+                // `setValue($value)` or `setValue(null, $value)`.
+                if let (Some(rid), Some(last)) = (cell, spec.args.last()) {
+                    let val = self.read_deref(frames, last.reg);
+                    self.heap.set_ref_val(rid, val);
+                }
+                Value::Null
+            }
             b"getvalue" => {
                 if let Some(first) = spec.args.first() {
                     let obj = self.read_deref(frames, first.reg);
@@ -992,7 +1047,7 @@ impl Vm {
                             .cloned()
                             .map_or(Value::Null, |v| self.heap.clone_deref(&v));
                         self.heap.release_object(target_oid);
-                        return val;
+                        return BuiltinOutcome::Value(val);
                     }
                     self.heap.release_value(&obj);
                 }
@@ -1003,14 +1058,7 @@ impl Vm {
                     let obj = self.read_deref(frames, first.reg);
                     let val = self.read_deref(frames, second.reg);
                     if let Value::Object(target_oid) = obj {
-                        if let Some(old) = self
-                            .heap
-                            .object_mut(target_oid)
-                            .props
-                            .insert(prop_name, val)
-                        {
-                            self.heap.release_value(&old);
-                        }
+                        self.store_property(target_oid, prop_name, val);
                         self.heap.release_object(target_oid);
                     } else {
                         self.heap.release_value(&obj);
@@ -1025,13 +1073,14 @@ impl Vm {
                 });
                 self.make_reflection_attrs_array(&pdef.attributes, filter.as_deref())
             }
-            _ => Value::Null,
-        }
+            _ => return BuiltinOutcome::Undefined,
+        };
+        BuiltinOutcome::Value(value)
     }
 
-    fn call_reflection_type_method(&self, oid: ObjectId, mlower: &[u8]) -> Value {
+    fn call_reflection_type_method(&self, oid: ObjectId, mlower: &[u8]) -> BuiltinOutcome {
         let props = &self.heap.object(oid).props;
-        match mlower {
+        let value = match mlower {
             b"getname" | b"__tostring" => props
                 .get(b"__name".as_slice())
                 .cloned()
@@ -1044,8 +1093,9 @@ impl Vm {
                 .get(b"__nullable".as_slice())
                 .cloned()
                 .unwrap_or(Value::Bool(false)),
-            _ => Value::Null,
-        }
+            _ => return BuiltinOutcome::Undefined,
+        };
+        BuiltinOutcome::Value(value)
     }
 
     fn call_reflection_attr_method(
@@ -1107,7 +1157,7 @@ impl Vm {
                 let inst = self.instantiate_class_with_values(&aname, vals, frames, host)?;
                 Ok(BuiltinOutcome::Value(inst))
             }
-            _ => Ok(BuiltinOutcome::Value(Value::Null)),
+            _ => Ok(BuiltinOutcome::Undefined),
         }
     }
 
@@ -1303,14 +1353,11 @@ impl Vm {
                 let Some(entry) = self.streams.get_mut(&id) else {
                     return Ok(Some(BuiltinOutcome::Value(Value::Bool(false))));
                 };
-                let mut buf = vec![0u8; len];
-                match entry.file.read(&mut buf) {
-                    Ok(0) => {
-                        entry.eof = true;
-                        Ok(Some(BuiltinOutcome::Value(Value::Bytes(Vec::new()))))
-                    }
+                // Grow with the data actually read, never with the requested length.
+                let mut buf = Vec::new();
+                match (&mut entry.file).take(len as u64).read_to_end(&mut buf) {
                     Ok(n) => {
-                        buf.truncate(n);
+                        entry.eof = n < len;
                         Ok(Some(BuiltinOutcome::Value(Value::Bytes(buf))))
                     }
                     Err(_) => Ok(Some(BuiltinOutcome::Value(Value::Bool(false)))),
@@ -1497,7 +1544,7 @@ impl Vm {
             b"str_repeat" => {
                 let s = self.arg_bytes(spec, frames, 0);
                 let times = self.arg_int(spec, frames, 1, 0).max(0) as usize;
-                if s.len().saturating_mul(times) > 64 * 1024 * 1024 {
+                if s.len().saturating_mul(times) > MAX_BUILTIN_STRING {
                     return Ok(Some(BuiltinOutcome::Throw(self.alloc_exc(
                         b"ValueError",
                         "str_repeat(): Result exceeds maximum 64 MiB safety limit".to_string(),
@@ -1509,8 +1556,15 @@ impl Vm {
             }
             b"sprintf" => {
                 let fmt = self.arg_bytes(spec, frames, 0);
-                let out = format_sprintf(&fmt, spec, frames, &self.heap);
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(out))))
+                match format_sprintf(&fmt, spec, frames, &self.heap) {
+                    Ok(out) => Ok(Some(BuiltinOutcome::Value(Value::Bytes(out)))),
+                    Err(msg) => Ok(Some(BuiltinOutcome::Throw(self.alloc_exc(
+                        b"ValueError",
+                        msg.to_string(),
+                        unit_id,
+                        line,
+                    )))),
+                }
             }
             b"htmlspecialchars" => {
                 let s = self.arg_bytes(spec, frames, 0);
@@ -1543,9 +1597,15 @@ impl Vm {
                 let n = spec.args.first().map_or(0.0, |a| {
                     frames.last().unwrap().regs[a.reg.0 as usize].to_float(&self.heap)
                 });
-                let dec = self.arg_int(spec, frames, 1, 0).max(0) as usize;
-                let s = format!("{n:.dec$}");
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(s.into_bytes()))))
+                let dec = self
+                    .arg_int(spec, frames, 1, 0)
+                    .clamp(0, MAX_FLOAT_DECIMALS) as usize;
+                let sep = |idx: usize, default: &[u8]| match spec.args.get(idx) {
+                    Some(_) => self.arg_bytes(spec, frames, idx),
+                    None => default.to_vec(),
+                };
+                let out = number_format(n, dec, &sep(2, b"."), &sep(3, b","));
+                Ok(Some(BuiltinOutcome::Value(Value::Bytes(out))))
             }
 
             // --- Array Functions ---
@@ -1851,8 +1911,8 @@ impl Vm {
             b"range" => {
                 let start = self.arg_int(spec, frames, 0, 0);
                 let end = self.arg_int(spec, frames, 1, 0);
-                let step = self.arg_int(spec, frames, 2, 1).abs().max(1);
-                let count = ((end - start).unsigned_abs() / (step as u64)).saturating_add(1);
+                let step = self.arg_int(spec, frames, 2, 1).unsigned_abs().max(1);
+                let count = (end.abs_diff(start) / step).saturating_add(1);
                 if count > 1_000_000 {
                     return Ok(Some(BuiltinOutcome::Throw(
                         self.alloc_exc(
@@ -1865,18 +1925,14 @@ impl Vm {
                     )));
                 }
                 let mut out = PhpArray::new();
-                if start <= end {
-                    let mut cur = start;
-                    while cur <= end {
-                        out.push(Value::Int(cur));
-                        cur += step;
-                    }
-                } else {
-                    let mut cur = start;
-                    while cur >= end {
-                        out.push(Value::Int(cur));
-                        cur -= step;
-                    }
+                for i in 0..count as i64 {
+                    // `i * step` never exceeds the distance between the bounds.
+                    let offset = i.wrapping_mul(step as i64);
+                    out.push(Value::Int(if start <= end {
+                        start.wrapping_add(offset)
+                    } else {
+                        start.wrapping_sub(offset)
+                    }));
                 }
                 Ok(Some(BuiltinOutcome::Value(Value::Array(
                     self.heap.alloc_array(out),
@@ -2200,31 +2256,7 @@ impl Vm {
                 }
                 Ok(Some(BuiltinOutcome::Value(Value::Int(prev))))
             }
-            b"setcookie" => {
-                let name = self.arg_string(spec, frames, 0);
-                let val = self.arg_string(spec, frames, 1);
-                let expires = self.arg_int(spec, frames, 2, 0);
-                let path = if spec.args.len() > 3 {
-                    self.arg_string(spec, frames, 3)
-                } else {
-                    "/".to_string()
-                };
-                let httponly = spec.args.get(6).is_some_and(|a| {
-                    frames.last().unwrap().regs[a.reg.0 as usize].to_bool(&self.heap)
-                });
-                let mut cookie = format!("Set-Cookie: {name}={val}");
-                if expires > 0 {
-                    cookie.push_str(&format!("; Max-Age={expires}"));
-                }
-                if !path.is_empty() {
-                    cookie.push_str(&format!("; Path={path}"));
-                }
-                if httponly {
-                    cookie.push_str("; HttpOnly");
-                }
-                self.http.add_header(&cookie, false, None);
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(true))))
-            }
+            b"setcookie" => Ok(Some(self.set_cookie(spec, frames, host, unit_id, line))),
             b"headers_sent" => Ok(Some(BuiltinOutcome::Value(Value::Bool(
                 self.http.headers_sent,
             )))),
@@ -2239,7 +2271,9 @@ impl Vm {
             }
             b"session_start" => {
                 if !self.http.session_started {
-                    let loaded = self.http.load_session(&mut self.heap);
+                    let Some(loaded) = self.http.load_session(&mut self.heap) else {
+                        return Ok(Some(BuiltinOutcome::Value(Value::Bool(false))));
+                    };
                     self.http.session_started = true;
                     self.http.session_destroyed = false;
                     self.set_superglobal_array(b"_SESSION", loaded);
@@ -2286,6 +2320,206 @@ impl Vm {
         }
     }
 
+    /// Write a PHP warning to the host unless silenced by `@`.
+    pub(crate) fn emit_warning(
+        &self,
+        host: &mut dyn Host,
+        msg: String,
+        unit_id: UnitId,
+        line: Option<u32>,
+    ) {
+        if self.suppress_depth > 0 {
+            return;
+        }
+        let path = self
+            .units
+            .get(unit_id.0)
+            .and_then(|u| u.source_path.clone());
+        let _ = host.write_stderr(&Diagnostic::warning(msg, path, line).format_cli());
+    }
+
+    /// `setcookie($name, $value, $expires_or_options, $path, $domain, $secure, $httponly)`.
+    fn set_cookie(
+        &mut self,
+        spec: &CallSpec,
+        frames: &mut [CallFrame],
+        host: &mut dyn Host,
+        unit_id: UnitId,
+        line: Option<u32>,
+    ) -> BuiltinOutcome {
+        const PARAMS: [&[u8]; 7] = [
+            b"name",
+            b"value",
+            b"expires_or_options",
+            b"path",
+            b"domain",
+            b"secure",
+            b"httponly",
+        ];
+        let mut slots: [Option<Value>; 7] = Default::default();
+        for (i, arg) in spec.args.iter().enumerate() {
+            let idx = match arg.name {
+                Some(n) => {
+                    let name = crate::vm::unit_bytes(&self.units[unit_id.0], n);
+                    let Some(idx) = PARAMS.iter().position(|p| *p == name) else {
+                        let msg =
+                            format!("Unknown named parameter ${}", String::from_utf8_lossy(name));
+                        return BuiltinOutcome::Throw(self.alloc_exc(b"Error", msg, unit_id, line));
+                    };
+                    idx
+                }
+                None if i < PARAMS.len() => i,
+                None => break,
+            };
+            let reg = &frames.last().unwrap().regs[arg.reg.0 as usize];
+            // Borrowed: the argument registers outlive this call.
+            slots[idx] = Some(self.heap.deref_value(reg).clone());
+        }
+
+        match self.build_cookie(&slots) {
+            Ok(cookie) => {
+                if cookie.contains('\0') {
+                    let msg = "Header may not contain NUL bytes".to_string();
+                    self.emit_warning(host, msg, unit_id, line);
+                    return BuiltinOutcome::Value(Value::Bool(false));
+                }
+                if self.http.headers_sent {
+                    let msg = "Cannot modify header information - headers already sent".to_string();
+                    self.emit_warning(host, msg, unit_id, line);
+                    return BuiltinOutcome::Value(Value::Bool(false));
+                }
+                self.http
+                    .add_header(&format!("Set-Cookie: {cookie}"), false, None);
+                BuiltinOutcome::Value(Value::Bool(true))
+            }
+            Err((class, msg)) => BuiltinOutcome::Throw(self.alloc_exc(
+                class,
+                format!("setcookie(): {msg}"),
+                unit_id,
+                line,
+            )),
+        }
+    }
+
+    fn build_cookie(&self, slots: &[Option<Value>; 7]) -> Result<String, (&'static [u8], String)> {
+        const FORBIDDEN: &str =
+            r#"cannot contain ",", ";", " ", "\t", "\r", "\n", "\013", or "\014""#;
+        let is_forbidden =
+            |c: char| matches!(c, ',' | ';' | ' ' | '\t' | '\r' | '\n' | '\x0b' | '\x0c');
+        let text = |v: &Value| String::from_utf8_lossy(&v.to_echo_bytes(&self.heap)).into_owned();
+        let value_error = |msg: String| (b"ValueError".as_slice(), msg);
+
+        let name = slots[0].as_ref().map(&text).unwrap_or_default();
+        let value = slots[1].as_ref().map(&text).unwrap_or_default();
+        let mut expires = 0i64;
+        let mut path = slots[3].as_ref().map(&text).unwrap_or_default();
+        let mut domain = slots[4].as_ref().map(&text).unwrap_or_default();
+        let mut secure = slots[5].as_ref().is_some_and(|v| v.to_bool(&self.heap));
+        let mut httponly = slots[6].as_ref().is_some_and(|v| v.to_bool(&self.heap));
+        let mut samesite = String::new();
+        let mut partitioned = false;
+
+        match &slots[2] {
+            Some(Value::Array(aid)) => {
+                if slots[3..].iter().any(Option::is_some) {
+                    return Err((
+                        b"ArgumentCountError",
+                        "Expects exactly 3 arguments when argument #3 ($expires_or_options) is an array"
+                            .to_string(),
+                    ));
+                }
+                for (k, v) in self.heap.array(*aid).raw_entries().iter().flatten() {
+                    let ArrayKey::Bytes(key) = k else {
+                        return Err(value_error("option array cannot have numeric keys".into()));
+                    };
+                    let v = self.heap.deref_value(v);
+                    match key.to_ascii_lowercase().as_slice() {
+                        b"expires" => expires = v.to_int(&self.heap),
+                        b"path" => path = text(v),
+                        b"domain" => domain = text(v),
+                        b"secure" => secure = v.to_bool(&self.heap),
+                        b"httponly" => httponly = v.to_bool(&self.heap),
+                        b"samesite" => samesite = text(v),
+                        b"partitioned" => partitioned = v.to_bool(&self.heap),
+                        _ => {
+                            return Err(value_error(format!(
+                                "option \"{}\" is invalid",
+                                String::from_utf8_lossy(key)
+                            )));
+                        }
+                    }
+                }
+            }
+            Some(v) => expires = v.to_int(&self.heap),
+            None => {}
+        }
+
+        if name.is_empty() {
+            return Err(value_error("Argument #1 ($name) must not be empty".into()));
+        }
+        if name.contains(|c| c == '=' || is_forbidden(c)) {
+            return Err(value_error(
+                r#"Argument #1 ($name) cannot contain "=", ",", ";", " ", "\t", "\r", "\n", "\013", or "\014""#
+                    .into(),
+            ));
+        }
+        for (label, v) in [
+            ("\"path\" option", &path),
+            ("\"domain\" option", &domain),
+            ("\"samesite\" option", &samesite),
+        ] {
+            if v.contains(is_forbidden) {
+                return Err(value_error(format!("{label} {FORBIDDEN}")));
+            }
+        }
+        if partitioned && !secure {
+            return Err(value_error(
+                "\"partitioned\" option cannot be used without \"secure\" option".into(),
+            ));
+        }
+
+        let http_date =
+            |ts: i64| crate::ext_date::format_php_date("D, d M Y H:i:s \\G\\M\\T", ts, 0);
+        let mut cookie = format!("{name}=");
+        if value.is_empty() {
+            // An empty value deletes the cookie.
+            cookie.push_str(&format!("deleted; expires={}; Max-Age=0", http_date(1)));
+        } else {
+            cookie.push_str(&url_encode(value.as_bytes()));
+            if expires > 0 {
+                // 9999-12-31T23:59:59Z
+                if expires > 253_402_300_799 {
+                    return Err(value_error(
+                        "\"expires\" option cannot have a year greater than 9999".into(),
+                    ));
+                }
+                let max_age = (expires - crate::ext_date::now_unix_secs()).max(0);
+                cookie.push_str(&format!(
+                    "; expires={}; Max-Age={max_age}",
+                    http_date(expires)
+                ));
+            }
+        }
+        for (attr, v) in [("path", &path), ("domain", &domain)] {
+            if !v.is_empty() {
+                cookie.push_str(&format!("; {attr}={v}"));
+            }
+        }
+        if secure {
+            cookie.push_str("; secure");
+        }
+        if httponly {
+            cookie.push_str("; HttpOnly");
+        }
+        if !samesite.is_empty() {
+            cookie.push_str(&format!("; SameSite={samesite}"));
+        }
+        if partitioned {
+            cookie.push_str("; Partitioned");
+        }
+        Ok(cookie)
+    }
+
     fn arg_bytes(&self, spec: &CallSpec, frames: &[CallFrame], idx: usize) -> Vec<u8> {
         spec.args
             .get(idx)
@@ -2304,35 +2538,53 @@ impl Vm {
     }
 }
 
-fn type_hint_name(hint: &TypeHint) -> Vec<u8> {
-    match hint {
-        TypeHint::Int => b"int".to_vec(),
-        TypeHint::Float => b"float".to_vec(),
-        TypeHint::String => b"string".to_vec(),
-        TypeHint::Bool => b"bool".to_vec(),
-        TypeHint::Array => b"array".to_vec(),
-        TypeHint::Null => b"null".to_vec(),
-        TypeHint::Void => b"void".to_vec(),
-        TypeHint::Mixed => b"mixed".to_vec(),
-        TypeHint::Callable => b"callable".to_vec(),
-        TypeHint::Object => b"object".to_vec(),
-        TypeHint::Named(n) => n.clone(),
-        TypeHint::Nullable(sub) => {
-            let mut v = vec![b'?'];
-            v.extend_from_slice(&type_hint_name(sub));
-            v
-        }
-        TypeHint::Union(parts) => {
-            let mut out = Vec::new();
-            for (i, p) in parts.iter().enumerate() {
-                if i > 0 {
-                    out.push(b'|');
-                }
-                out.extend_from_slice(&type_hint_name(p));
-            }
-            out
+/// Digits after which PHP stops honouring a requested float precision.
+const MAX_FLOAT_DECIMALS: i64 = 53;
+
+/// `rawurlencode()` (RFC 3986), as applied to cookie values.
+fn url_encode(raw: &[u8]) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
         }
     }
+    out
+}
+
+/// `number_format()`: round half away from zero and group the integer digits.
+fn number_format(n: f64, dec: usize, point: &[u8], thousands: &[u8]) -> Vec<u8> {
+    let scale = 10f64.powi(dec as i32);
+    let scaled = (n * scale).round();
+    // Beyond 2^53 there is no fraction left to round.
+    let rounded = if scaled.abs() < 9_007_199_254_740_992.0 {
+        scaled / scale
+    } else {
+        n
+    };
+    let digits = format!("{:.dec$}", rounded.abs());
+    let (int, frac) = digits.split_once('.').unwrap_or((&digits, ""));
+    let mut out = Vec::with_capacity(digits.len() + digits.len() / 3 + 1);
+    if rounded < 0.0 {
+        out.push(b'-');
+    }
+    if !rounded.is_finite() {
+        out.extend_from_slice(int.to_ascii_lowercase().as_bytes());
+        return out;
+    }
+    for (i, d) in int.bytes().enumerate() {
+        if i > 0 && (int.len() - i).is_multiple_of(3) {
+            out.extend_from_slice(thousands);
+        }
+        out.push(d);
+    }
+    if !frac.is_empty() {
+        out.extend_from_slice(point);
+        out.extend_from_slice(frac.as_bytes());
+    }
+    out
 }
 
 fn format_sprintf(
@@ -2340,7 +2592,7 @@ fn format_sprintf(
     spec: &CallSpec,
     frames: &[CallFrame],
     heap: &crate::heap::Heap,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, &'static str> {
     let mut out = Vec::with_capacity(fmt.len());
     let mut i = 0;
     let mut arg_idx = 1usize;
@@ -2360,15 +2612,22 @@ fn format_sprintf(
             }
             let mut width: usize = 0;
             while i < fmt.len() && fmt[i].is_ascii_digit() {
-                width = width * 10 + (fmt[i] - b'0') as usize;
+                width = width
+                    .saturating_mul(10)
+                    .saturating_add((fmt[i] - b'0') as usize);
                 i += 1;
+            }
+            if width >= i32::MAX as usize {
+                return Err("Width must be greater than zero and less than 2147483647");
             }
             let mut prec: Option<usize> = None;
             if i < fmt.len() && fmt[i] == b'.' {
                 i += 1;
                 let mut p = 0usize;
                 while i < fmt.len() && fmt[i].is_ascii_digit() {
-                    p = p * 10 + (fmt[i] - b'0') as usize;
+                    p = p
+                        .saturating_mul(10)
+                        .saturating_add((fmt[i] - b'0') as usize);
                     i += 1;
                 }
                 prec = Some(p);
@@ -2388,13 +2647,16 @@ fn format_sprintf(
                 b'd' | b'i' => val.map_or(0, |v| v.to_int(heap)).to_string().into_bytes(),
                 b'f' | b'F' => {
                     let f = val.map_or(0.0, |v| v.to_float(heap));
-                    let p = prec.unwrap_or(6);
+                    let p = prec.unwrap_or(6).min(MAX_FLOAT_DECIMALS as usize);
                     format!("{f:.p$}").into_bytes()
                 }
                 b'x' => format!("{:x}", val.map_or(0, |v| v.to_int(heap))).into_bytes(),
                 b'X' => format!("{:X}", val.map_or(0, |v| v.to_int(heap))).into_bytes(),
                 _ => vec![b'%', conv],
             };
+            if out.len().saturating_add(width.max(formatted.len())) > MAX_BUILTIN_STRING {
+                return Err("sprintf(): Result exceeds maximum 64 MiB safety limit");
+            }
             if formatted.len() < width {
                 for _ in 0..(width - formatted.len()) {
                     out.push(pad_char);
@@ -2406,5 +2668,5 @@ fn format_sprintf(
             i += 1;
         }
     }
-    out
+    Ok(out)
 }

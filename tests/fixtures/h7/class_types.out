@@ -1,0 +1,21 @@
+A2i65nullobjintA127oxbetrstr
+a(): Argument #1 ($a) must be of type A, B given, called in __FILE__ on line 8
+i(): Argument #1 ($i) must be of type I, B given, called in __FILE__ on line 8
+c(): Argument #1 ($c) must be of type Closure, string given, called in __FILE__ on line 8
+c(): Argument #1 ($c) must be of type Closure, B given, called in __FILE__ on line 8
+n(): Argument #1 ($a) must be of type ?A, B given, called in __FILE__ on line 8
+u(): Argument #1 ($x) must be of type A|int, string given, called in __FILE__ on line 8
+it(): Argument #1 ($i) must be of type Traversable|array, int given, called in __FILE__ on line 8
+o(): Argument #1 ($o) must be of type object, int given, called in __FILE__ on line 8
+a(): Argument #1 ($a) must be of type A, null given, called in __FILE__ on line 8
+cb(): Argument #1 ($c) must be of type callable, string given, called in __FILE__ on line 8
+st(): Argument #1 ($t) must be of type Stringable, B given, called in __FILE__ on line 8
+be(): Argument #1 ($e) must be of type BackedEnum, B given, called in __FILE__ on line 8
+R::f(): Return value must be of type A, B returned
+R::g(): Return value must be of type R2, R returned
+int(5)
+NULL
+R2
+Cannot assign B to property P::$a of type A
+int(12)
+Cannot assign string to property P::$i of type int
