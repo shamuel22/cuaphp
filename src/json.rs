@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use crate::heap::{ArrayKey, Heap, ObjectInstance, PhpArray};
+use crate::bytecode::Visibility;
+use crate::heap::{ArrayKey, ClassDef, Heap, ObjectInstance, PhpArray, normalize_class_name};
 use crate::value::Value;
 
 pub const JSON_HEX_TAG: i64 = 1;
@@ -10,9 +11,20 @@ pub const JSON_UNESCAPED_UNICODE: i64 = 256;
 pub const JSON_THROW_ON_ERROR: i64 = 4_194_304;
 
 /// Encode a PHP `Value` to JSON bytes matching PHP 8.5 `json_encode()` semantics.
+/// When `classes` is supplied, only `public` (and dynamic) object properties are serialized,
+/// preventing disclosure of `private` / `protected` properties.
 pub fn json_encode(val: &Value, flags: i64, heap: &Heap) -> Result<Vec<u8>, String> {
+    json_encode_with_classes(val, flags, heap, None)
+}
+
+pub fn json_encode_with_classes(
+    val: &Value,
+    flags: i64,
+    heap: &Heap,
+    classes: Option<&HashMap<String, ClassDef>>,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    encode_value(val, flags, heap, &mut out, 0, 0)?;
+    encode_value(val, flags, heap, classes, &mut out, 0, 0)?;
     Ok(out)
 }
 
@@ -20,6 +32,7 @@ fn encode_value(
     val: &Value,
     flags: i64,
     heap: &Heap,
+    classes: Option<&HashMap<String, ClassDef>>,
     out: &mut Vec<u8>,
     depth: usize,
     indent: usize,
@@ -59,7 +72,7 @@ fn encode_value(
                         out.push(b'\n');
                         push_indent(out, indent + 4);
                     }
-                    encode_value(v, flags, heap, out, depth + 1, indent + 4)?;
+                    encode_value(v, flags, heap, classes, out, depth + 1, indent + 4)?;
                 }
                 if pretty {
                     out.push(b'\n');
@@ -88,7 +101,7 @@ fn encode_value(
                     if pretty {
                         out.push(b' ');
                     }
-                    encode_value(v, flags, heap, out, depth + 1, indent + 4)?;
+                    encode_value(v, flags, heap, classes, out, depth + 1, indent + 4)?;
                 }
                 if pretty {
                     out.push(b'\n');
@@ -99,9 +112,15 @@ fn encode_value(
         }
         Value::Object(id) => {
             let obj = heap.object(*id);
+            let cdef = classes.and_then(|map| map.get(&normalize_class_name(&obj.class_name)));
             let live: Vec<(&Vec<u8>, &Value)> = obj
                 .prop_order
                 .iter()
+                .filter(|k| {
+                    // Never leak private/protected properties into JSON!
+                    cdef.and_then(|c| c.properties.iter().find(|p| &p.name == *k))
+                        .is_none_or(|p| p.visibility == Visibility::Public)
+                })
                 .filter_map(|k| obj.props.get(k).map(|v| (k, v)))
                 .filter(|(_, v)| !matches!(v, Value::Undefined))
                 .collect();
@@ -123,7 +142,7 @@ fn encode_value(
                 if pretty {
                     out.push(b' ');
                 }
-                encode_value(v, flags, heap, out, depth + 1, indent + 4)?;
+                encode_value(v, flags, heap, classes, out, depth + 1, indent + 4)?;
             }
             if pretty {
                 out.push(b'\n');

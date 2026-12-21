@@ -67,6 +67,8 @@ pub enum TokenKind {
     Match,
     Fn,
     Const,
+    Global,
+    List,
     Clone,
     InstanceOf,
     Yield,
@@ -79,6 +81,7 @@ pub enum TokenKind {
     MagicLine,
     LogicalAndWord,
     LogicalOrWord,
+    LogicalXorWord,
     // Literals & identifiers
     Int(i64),
     Float(f64),
@@ -92,6 +95,7 @@ pub enum TokenKind {
     Arrow,            // ->
     NullsafeArrow,    // ?->
     QuestionQuestion, // ??
+    CoalesceAssign,   // ??=
     HashLBracket,     // #[
     DoubleColon,      // ::
     PlusAssign,       // +=
@@ -100,6 +104,16 @@ pub enum TokenKind {
     SlashAssign,      // /=
     PercentAssign,    // %=
     DotAssign,        // .=
+    Pow,              // **
+    PowAssign,        // **=
+    AmpAssign,        // &=
+    PipeAssign,       // |=
+    CaretAssign,      // ^=
+    ShiftLeft,        // <<
+    ShiftRight,       // >>
+    Spaceship,        // <=>
+    Caret,            // ^
+    Tilde,            // ~
     Plus,             // +
     Minus,            // -
     Star,             // *
@@ -190,6 +204,8 @@ impl TokenKind {
             Self::Match => "token \"match\"".to_string(),
             Self::Fn => "token \"fn\"".to_string(),
             Self::Const => "token \"const\"".to_string(),
+            Self::Global => "token \"global\"".to_string(),
+            Self::List => "token \"list\"".to_string(),
             Self::Clone => "token \"clone\"".to_string(),
             Self::InstanceOf => "token \"instanceof\"".to_string(),
             Self::Yield => "token \"yield\"".to_string(),
@@ -202,6 +218,7 @@ impl TokenKind {
             Self::MagicLine => "token \"__LINE__\"".to_string(),
             Self::LogicalAndWord => "token \"and\"".to_string(),
             Self::LogicalOrWord => "token \"or\"".to_string(),
+            Self::LogicalXorWord => "token \"xor\"".to_string(),
             Self::Int(n) => format!("integer \"{n}\""),
             Self::Float(f) => format!("floating-point number \"{f}\""),
             Self::Bytes(_) | Self::InterpolatedString(_) => "string literal".to_string(),
@@ -214,6 +231,7 @@ impl TokenKind {
             Self::Arrow => "token \"->\"".to_string(),
             Self::NullsafeArrow => "token \"?->\"".to_string(),
             Self::QuestionQuestion => "token \"??\"".to_string(),
+            Self::CoalesceAssign => "token \"??=\"".to_string(),
             Self::HashLBracket => "token \"#[\"".to_string(),
             Self::DoubleColon => "token \"::\"".to_string(),
             Self::PlusAssign => "token \"+=\"".to_string(),
@@ -222,6 +240,16 @@ impl TokenKind {
             Self::SlashAssign => "token \"/=\"".to_string(),
             Self::PercentAssign => "token \"%=\"".to_string(),
             Self::DotAssign => "token \".=\"".to_string(),
+            Self::Pow => "token \"**\"".to_string(),
+            Self::PowAssign => "token \"**=\"".to_string(),
+            Self::AmpAssign => "token \"&=\"".to_string(),
+            Self::PipeAssign => "token \"|=\"".to_string(),
+            Self::CaretAssign => "token \"^=\"".to_string(),
+            Self::ShiftLeft => "token \"<<\"".to_string(),
+            Self::ShiftRight => "token \">>\"".to_string(),
+            Self::Spaceship => "token \"<=>\"".to_string(),
+            Self::Caret => "token \"^\"".to_string(),
+            Self::Tilde => "token \"~\"".to_string(),
             Self::Plus => "token \"+\"".to_string(),
             Self::Minus => "token \"-\"".to_string(),
             Self::Star => "token \"*\"".to_string(),
@@ -282,6 +310,16 @@ struct Lexer<'a> {
 
 impl<'a> Lexer<'a> {
     fn lex_all(&mut self) -> Result<Vec<Token>, Diagnostic> {
+        // Strip POSIX shebang (`#!/usr/bin/env php\n`) at byte 0 just like PHP CLI.
+        if self.bytes.starts_with(b"#!") {
+            while self.pos < self.bytes.len() {
+                let ch = self.bytes[self.pos];
+                self.pos += 1;
+                if ch == b'\n' {
+                    break;
+                }
+            }
+        }
         let mut tokens = Vec::new();
         while self.pos < self.bytes.len() {
             if !self.in_php {
@@ -320,15 +358,22 @@ impl<'a> Lexer<'a> {
     fn lex_inline_html(&mut self, tokens: &mut Vec<Token>) {
         let start = self.pos;
         while self.pos < self.bytes.len() {
-            if let Some(tag_len) = self.match_open_tag() {
+            if let Some((tag_len, is_short_echo)) = self.match_open_tag() {
                 if self.pos > start {
                     tokens.push(Token {
                         kind: TokenKind::InlineHtml(self.bytes[start..self.pos].to_vec()),
                         span: Span::new(start, self.pos),
                     });
                 }
+                let tag_start = self.pos;
                 self.pos += tag_len;
                 self.in_php = true;
+                if is_short_echo {
+                    tokens.push(Token {
+                        kind: TokenKind::Echo,
+                        span: Span::new(tag_start, self.pos),
+                    });
+                }
                 return;
             }
             self.pos += 1;
@@ -341,8 +386,11 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn match_open_tag(&self) -> Option<usize> {
+    fn match_open_tag(&self) -> Option<(usize, bool)> {
         let rest = &self.bytes[self.pos..];
+        if rest.len() >= 3 && rest[0] == b'<' && rest[1] == b'?' && rest[2] == b'=' {
+            return Some((3, true));
+        }
         if rest.len() < 5 {
             return None;
         }
@@ -353,9 +401,9 @@ impl<'a> Lexer<'a> {
             && rest[4].eq_ignore_ascii_case(&b'p')
         {
             match rest.get(5) {
-                None => Some(5),
-                Some(b'\r') if rest.get(6) == Some(&b'\n') => Some(7),
-                Some(b' ' | b'\t' | b'\n' | b'\r') => Some(6),
+                None => Some((5, false)),
+                Some(b'\r') if rest.get(6) == Some(&b'\n') => Some((7, false)),
+                Some(b' ' | b'\t' | b'\n' | b'\r') => Some((6, false)),
                 _ => None,
             }
         } else {
@@ -474,7 +522,13 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'*' => {
-                if self.starts_with(b"*=") {
+                if self.starts_with(b"**=") {
+                    self.pos += 3;
+                    TokenKind::PowAssign
+                } else if self.starts_with(b"**") {
+                    self.pos += 2;
+                    TokenKind::Pow
+                } else if self.starts_with(b"*=") {
                     self.pos += 2;
                     TokenKind::StarAssign
                 } else {
@@ -513,7 +567,15 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'<' => {
-                if self.starts_with(b"<=") {
+                if self.starts_with(b"<<<") {
+                    return self.lex_heredoc_or_nowdoc();
+                } else if self.starts_with(b"<=>") {
+                    self.pos += 3;
+                    TokenKind::Spaceship
+                } else if self.starts_with(b"<<") {
+                    self.pos += 2;
+                    TokenKind::ShiftLeft
+                } else if self.starts_with(b"<=") {
                     self.pos += 2;
                     TokenKind::Lte
                 } else if self.starts_with(b"<>") {
@@ -525,7 +587,10 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'>' => {
-                if self.starts_with(b">=") {
+                if self.starts_with(b">>") {
+                    self.pos += 2;
+                    TokenKind::ShiftRight
+                } else if self.starts_with(b">=") {
                     self.pos += 2;
                     TokenKind::Gte
                 } else {
@@ -537,6 +602,9 @@ impl<'a> Lexer<'a> {
                 if self.starts_with(b"&&") {
                     self.pos += 2;
                     TokenKind::AndAnd
+                } else if self.starts_with(b"&=") {
+                    self.pos += 2;
+                    TokenKind::AmpAssign
                 } else {
                     self.pos += 1;
                     TokenKind::Amp
@@ -546,15 +614,34 @@ impl<'a> Lexer<'a> {
                 if self.starts_with(b"||") {
                     self.pos += 2;
                     TokenKind::OrOr
+                } else if self.starts_with(b"|=") {
+                    self.pos += 2;
+                    TokenKind::PipeAssign
                 } else {
                     self.pos += 1;
                     TokenKind::Pipe
                 }
             }
+            b'^' => {
+                if self.starts_with(b"^=") {
+                    self.pos += 2;
+                    TokenKind::CaretAssign
+                } else {
+                    self.pos += 1;
+                    TokenKind::Caret
+                }
+            }
+            b'~' => {
+                self.pos += 1;
+                TokenKind::Tilde
+            }
             b'?' => {
                 if self.starts_with(b"?->") {
                     self.pos += 3;
                     TokenKind::NullsafeArrow
+                } else if self.starts_with(b"??=") {
+                    self.pos += 3;
+                    TokenKind::CoalesceAssign
                 } else if self.starts_with(b"??") {
                     self.pos += 2;
                     TokenKind::QuestionQuestion
@@ -747,6 +834,10 @@ impl<'a> Lexer<'a> {
             TokenKind::Fn
         } else if slice.eq_ignore_ascii_case(b"const") {
             TokenKind::Const
+        } else if slice.eq_ignore_ascii_case(b"global") {
+            TokenKind::Global
+        } else if slice.eq_ignore_ascii_case(b"list") {
+            TokenKind::List
         } else if slice.eq_ignore_ascii_case(b"clone") {
             TokenKind::Clone
         } else if slice.eq_ignore_ascii_case(b"instanceof") {
@@ -771,6 +862,8 @@ impl<'a> Lexer<'a> {
             TokenKind::LogicalAndWord
         } else if slice.eq_ignore_ascii_case(b"or") {
             TokenKind::LogicalOrWord
+        } else if slice.eq_ignore_ascii_case(b"xor") {
+            TokenKind::LogicalXorWord
         } else {
             TokenKind::Ident(slice.to_vec())
         };
@@ -782,6 +875,40 @@ impl<'a> Lexer<'a> {
 
     fn lex_number(&mut self) -> Result<Token, Diagnostic> {
         let start = self.pos;
+        if self.bytes[start] == b'0' && self.pos + 1 < self.bytes.len() {
+            let next = self.bytes[self.pos + 1];
+            if matches!(next, b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
+                self.pos += 2;
+                let radix = match next {
+                    b'x' | b'X' => 16,
+                    b'b' | b'B' => 2,
+                    _ => 8,
+                };
+                let dstart = self.pos;
+                while matches!(
+                    self.peek(),
+                    Some(b'0'..=b'9' | b'a'..=b'f' | b'A'..=b'F' | b'_')
+                ) {
+                    self.pos += 1;
+                }
+                let cleaned: String = self.bytes[dstart..self.pos]
+                    .iter()
+                    .filter(|&&b| b != b'_')
+                    .map(|&b| b as char)
+                    .collect();
+                if let Ok(u) = u64::from_str_radix(&cleaned, radix) {
+                    let kind = if u <= i64::MAX as u64 {
+                        TokenKind::Int(u as i64)
+                    } else {
+                        TokenKind::Float(u as f64)
+                    };
+                    return Ok(Token {
+                        kind,
+                        span: Span::new(start, self.pos),
+                    });
+                }
+            }
+        }
         while matches!(self.peek(), Some(b'0'..=b'9' | b'_')) {
             self.pos += 1;
         }
@@ -793,6 +920,19 @@ impl<'a> Lexer<'a> {
                 self.pos += 1;
             }
         }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            let mut look = 1;
+            if matches!(self.peek_at(look), Some(b'+' | b'-')) {
+                look += 1;
+            }
+            if matches!(self.peek_at(look), Some(b'0'..=b'9')) {
+                is_float = true;
+                self.pos += look;
+                while matches!(self.peek(), Some(b'0'..=b'9' | b'_')) {
+                    self.pos += 1;
+                }
+            }
+        }
         let cleaned: Vec<u8> = self.bytes[start..self.pos]
             .iter()
             .copied()
@@ -800,6 +940,17 @@ impl<'a> Lexer<'a> {
             .collect();
         let text = std::str::from_utf8(&cleaned)
             .map_err(|_| self.parse_error("syntax error, invalid numeric literal", start))?;
+        if !is_float
+            && text.len() > 1
+            && text.starts_with('0')
+            && text.bytes().all(|b| (b'0'..=b'7').contains(&b))
+            && let Ok(n) = i64::from_str_radix(&text[1..], 8)
+        {
+            return Ok(Token {
+                kind: TokenKind::Int(n),
+                span: Span::new(start, self.pos),
+            });
+        }
         if !is_float && let Ok(n) = text.parse::<i64>() {
             return Ok(Token {
                 kind: TokenKind::Int(n),
@@ -811,6 +962,104 @@ impl<'a> Lexer<'a> {
             .map_err(|_| self.parse_error("syntax error, invalid numeric literal", start))?;
         Ok(Token {
             kind: TokenKind::Float(f),
+            span: Span::new(start, self.pos),
+        })
+    }
+
+    fn lex_heredoc_or_nowdoc(&mut self) -> Result<Token, Diagnostic> {
+        let start = self.pos;
+        self.pos += 3; // consume `<<<`
+        while matches!(self.peek(), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+        let quote = match self.peek() {
+            Some(b'\'') => {
+                self.pos += 1;
+                Some(b'\'')
+            }
+            Some(b'"') => {
+                self.pos += 1;
+                Some(b'"')
+            }
+            _ => None,
+        };
+        let label_start = self.pos;
+        while matches!(self.peek(), Some(c) if is_ident_continue(c)) {
+            self.pos += 1;
+        }
+        let label = self.bytes[label_start..self.pos].to_vec();
+        if label.is_empty() {
+            return Err(self.parse_error("syntax error, invalid heredoc label", start));
+        }
+        if let Some(q) = quote {
+            if self.peek() == Some(q) {
+                self.pos += 1;
+            } else {
+                return Err(self.parse_error("syntax error, unterminated heredoc label", start));
+            }
+        }
+        if self.starts_with(b"\r\n") {
+            self.pos += 2;
+        } else if self.peek() == Some(b'\n') {
+            self.pos += 1;
+        } else {
+            return Err(
+                self.parse_error("syntax error, expected newline after heredoc label", start)
+            );
+        }
+
+        let mut lines: Vec<Vec<u8>> = Vec::new();
+        let closing_indent: usize;
+        loop {
+            if self.pos >= self.bytes.len() {
+                return Err(self.parse_error("syntax error, unterminated heredoc/nowdoc", start));
+            }
+            let line_start = self.pos;
+            let mut indent = 0;
+            while matches!(self.peek(), Some(b' ' | b'\t')) {
+                self.pos += 1;
+                indent += 1;
+            }
+            if self.bytes[self.pos..].starts_with(&label) {
+                let after = self.pos + label.len();
+                let boundary = after >= self.bytes.len() || !is_ident_continue(self.bytes[after]);
+                if boundary {
+                    self.pos = after;
+                    closing_indent = indent;
+                    break;
+                }
+            }
+            // Read rest of line
+            while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                self.pos += 1;
+            }
+            let line_end = self.pos;
+            if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\n' {
+                self.pos += 1;
+            }
+            let mut line = self.bytes[line_start..line_end].to_vec();
+            if line.ends_with(b"\r") {
+                line.pop();
+            }
+            lines.push(line);
+        }
+
+        // Strip PHP 7.3+ flexible heredoc closing indentation
+        let mut content = Vec::new();
+        for (idx, line) in lines.into_iter().enumerate() {
+            if idx > 0 {
+                content.push(b'\n');
+            }
+            let strip = line
+                .iter()
+                .take(closing_indent)
+                .take_while(|&&b| b == b' ' || b == b'\t')
+                .count();
+            content.extend_from_slice(&line[strip..]);
+        }
+
+        Ok(Token {
+            kind: TokenKind::Bytes(content),
             span: Span::new(start, self.pos),
         })
     }

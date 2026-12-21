@@ -8,7 +8,7 @@ use crate::heap::{
     ArrayKey, ExceptionId, ObjectId, ObjectInstance, PhpArray, normalize_class_name,
 };
 use crate::host::{Diagnostic, Host};
-use crate::json::{JSON_THROW_ON_ERROR, array_is_list, json_decode, json_encode};
+use crate::json::{JSON_THROW_ON_ERROR, array_is_list, json_decode, json_encode_with_classes};
 use crate::value::Value;
 use crate::vm::{CallFrame, StreamEntry, Vm};
 
@@ -30,6 +30,12 @@ impl Vm {
         line: Option<u32>,
     ) -> Result<Option<BuiltinOutcome>, Diagnostic> {
         let key = normalize_class_name(class_name);
+        if let Some(res) = self.construct_date_object(&key, spec, frames, unit_id, line) {
+            return Ok(Some(res));
+        }
+        if let Some(res) = self.construct_dom_object(&key) {
+            return Ok(Some(res));
+        }
         match key.as_str() {
             "pdo" => Ok(Some(self.construct_pdo(spec, frames, unit_id, line))),
             "stdclass" => {
@@ -150,6 +156,12 @@ impl Vm {
         line: Option<u32>,
     ) -> Result<Option<BuiltinOutcome>, Diagnostic> {
         let ckey = normalize_class_name(cname);
+        if let Some(res) = self.call_date_object_method(oid, &ckey, mlower, spec, frames) {
+            return Ok(Some(res));
+        }
+        if let Some(res) = self.call_dom_object_method(oid, &ckey, mlower, spec, frames) {
+            return Ok(Some(res));
+        }
         match ckey.as_str() {
             "pdo" => Ok(Some(
                 self.call_pdo_method(oid, mlower, spec, frames, unit_id, line),
@@ -1099,7 +1111,7 @@ impl Vm {
         }
     }
 
-    /// Extended standard library builtins (JSON, Streams, FS, Strings, Arrays, Introspection).
+    /// Extended standard library builtins (JSON, PCRE, Hash, Date, Text/MB/Filter/Zlib/OB, Streams, FS, Strings, Arrays).
     pub(crate) fn try_invoke_stdlib_builtin(
         &mut self,
         lower: &[u8],
@@ -1109,16 +1121,48 @@ impl Vm {
         unit_id: UnitId,
         line: Option<u32>,
     ) -> Result<Option<BuiltinOutcome>, Diagnostic> {
+        if let Some(res) = self.try_invoke_hash_builtin(lower, spec, frames, unit_id, line) {
+            return Ok(Some(res));
+        }
+        if let Some(res) = self.try_invoke_date_builtin(lower, spec, frames) {
+            return Ok(Some(res));
+        }
+        if let Some(res) = self.try_invoke_pcre_builtin(lower, spec, frames, host)? {
+            return Ok(Some(res));
+        }
+        if let Some(res) = self.try_invoke_text_and_misc_builtin(lower, spec, frames, host)? {
+            return Ok(Some(res));
+        }
         match lower {
             b"json_encode" => {
-                let val = spec
+                let mut val = spec
                     .args
                     .first()
                     .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
+                if let Value::Object(oid) = val {
+                    let cname = self.heap.object(oid).class_name.clone();
+                    let ckey = normalize_class_name(&cname);
+                    if let Some(m) = self
+                        .classes
+                        .get(&ckey)
+                        .and_then(|c| c.methods.get(b"jsonserialize".as_slice()).cloned())
+                    {
+                        let serialized = self.invoke_method_returning_value(
+                            frames,
+                            m,
+                            Some(oid),
+                            cname,
+                            Vec::new(),
+                            host,
+                        )?;
+                        self.heap.release_object(oid);
+                        val = serialized;
+                    }
+                }
                 let flags = spec.args.get(1).map_or(0, |a| {
                     frames.last().unwrap().regs[a.reg.0 as usize].to_int(&self.heap)
                 });
-                let res = json_encode(&val, flags, &self.heap);
+                let res = json_encode_with_classes(&val, flags, &self.heap, Some(&self.classes));
                 self.heap.release_value(&val);
                 match res {
                     Ok(bytes) => {
@@ -1453,6 +1497,14 @@ impl Vm {
             b"str_repeat" => {
                 let s = self.arg_bytes(spec, frames, 0);
                 let times = self.arg_int(spec, frames, 1, 0).max(0) as usize;
+                if s.len().saturating_mul(times) > 64 * 1024 * 1024 {
+                    return Ok(Some(BuiltinOutcome::Throw(self.alloc_exc(
+                        b"ValueError",
+                        "str_repeat(): Result exceeds maximum 64 MiB safety limit".to_string(),
+                        unit_id,
+                        line,
+                    ))));
+                }
                 Ok(Some(BuiltinOutcome::Value(Value::Bytes(s.repeat(times)))))
             }
             b"sprintf" => {
@@ -1800,6 +1852,18 @@ impl Vm {
                 let start = self.arg_int(spec, frames, 0, 0);
                 let end = self.arg_int(spec, frames, 1, 0);
                 let step = self.arg_int(spec, frames, 2, 1).abs().max(1);
+                let count = ((end - start).unsigned_abs() / (step as u64)).saturating_add(1);
+                if count > 1_000_000 {
+                    return Ok(Some(BuiltinOutcome::Throw(
+                        self.alloc_exc(
+                            b"ValueError",
+                            "range(): Requested range exceeds 1,000,000 element safety limit"
+                                .to_string(),
+                            unit_id,
+                            line,
+                        ),
+                    )));
+                }
                 let mut out = PhpArray::new();
                 if start <= end {
                     let mut cur = start;
@@ -2057,7 +2121,15 @@ impl Vm {
                 let loaded = matches!(
                     ext.as_str(),
                     "core"
+                        | "ctype"
+                        | "date"
+                        | "dom"
+                        | "fileinfo"
+                        | "filter"
+                        | "hash"
                         | "json"
+                        | "mbstring"
+                        | "pcre"
                         | "pdo"
                         | "pdo_pgsql"
                         | "pdo_sqlite"
@@ -2065,6 +2137,9 @@ impl Vm {
                         | "session"
                         | "spl"
                         | "standard"
+                        | "tokenizer"
+                        | "xml"
+                        | "zlib"
                 );
                 Ok(Some(BuiltinOutcome::Value(Value::Bool(loaded))))
             }
@@ -2072,7 +2147,15 @@ impl Vm {
                 let mut arr = PhpArray::new();
                 for name in [
                     "Core",
+                    "ctype",
+                    "date",
+                    "dom",
+                    "fileinfo",
+                    "filter",
+                    "hash",
                     "json",
+                    "mbstring",
+                    "pcre",
                     "PDO",
                     "pdo_pgsql",
                     "pdo_sqlite",
@@ -2080,6 +2163,9 @@ impl Vm {
                     "session",
                     "SPL",
                     "standard",
+                    "tokenizer",
+                    "xml",
+                    "zlib",
                 ] {
                     arr.push(Value::Bytes(name.as_bytes().to_vec()));
                 }

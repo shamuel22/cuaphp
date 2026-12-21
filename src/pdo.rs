@@ -511,6 +511,11 @@ impl Vm {
                 });
                 BuiltinOutcome::Value(self.make_pdo_stmt_obj(stmt_id))
             }
+            b"quote" => {
+                let raw = self.pdo_arg_string(spec, frames, 0);
+                let escaped = raw.replace('\'', "''");
+                BuiltinOutcome::Value(Value::Bytes(format!("'{escaped}'").into_bytes()))
+            }
             b"query" => {
                 let sql = self.pdo_arg_string(spec, frames, 0);
                 let Some(conn) = self.pdo.connections.get_mut(&conn_id) else {
@@ -644,14 +649,17 @@ impl Vm {
                     return BuiltinOutcome::Value(Value::Bool(false));
                 };
 
-                let (rewritten_sql, bound_values) = rewrite_sql_placeholders(
+                let (rewritten_sql, bound_values) = match rewrite_sql_placeholders(
                     &sql,
                     is_pg,
                     pos_override.as_deref(),
                     named_override.as_ref(),
                     &pos_binds,
                     &named_binds,
-                );
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => return self.pdo_throw(e, unit_id, line),
+                };
 
                 let Some(conn) = self.pdo.connections.get_mut(&conn_id) else {
                     return BuiltinOutcome::Value(Value::Bool(false));
@@ -802,7 +810,8 @@ fn build_php_row(cols: &[String], row: &[DbValue], mode: i64) -> PhpArray {
 }
 
 /// Rewrite `?` and `:named` SQL placeholders into `?` (SQLite) or `$1, $2, ...` (PostgreSQL),
-/// skipping single-quoted literals and PostgreSQL `::type` casts.
+/// preserving UTF-8 bytes intact, skipping single/double-quoted literals, `--` and `/* */`
+/// comments, and PostgreSQL `::type` casts. Returns `SQLSTATE[HY093]` on missing bindings.
 fn rewrite_sql_placeholders(
     sql: &str,
     is_pg: bool,
@@ -810,54 +819,109 @@ fn rewrite_sql_placeholders(
     named_override: Option<&HashMap<String, DbValue>>,
     pos_binds: &HashMap<usize, DbValue>,
     named_binds: &HashMap<String, DbValue>,
-) -> (String, Vec<DbValue>) {
+) -> Result<(String, Vec<DbValue>), DbError> {
     let bytes = sql.as_bytes();
-    let mut out = String::with_capacity(sql.len() + 16);
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len() + 16);
     let mut params = Vec::new();
     let mut i = 0usize;
-    let mut in_single = false;
     let mut pos_idx = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
-        if in_single {
-            out.push(b as char);
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    out.push('\'');
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
+        if b == b'\'' {
+            out.push(b);
             i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                out.push(c);
+                i += 1;
+                if c == b'\'' {
+                    if i < bytes.len() && bytes[i] == b'\'' {
+                        out.push(b'\'');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
             continue;
         }
-        if b == b'\'' {
-            in_single = true;
-            out.push('\'');
+        if b == b'"' {
+            out.push(b);
             i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                out.push(c);
+                i += 1;
+                if c == b'"' {
+                    if i < bytes.len() && bytes[i] == b'"' {
+                        out.push(b'"');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            while i < bytes.len() {
+                let c = bytes[i];
+                out.push(c);
+                i += 1;
+                if c == b'\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            out.push(b'/');
+            out.push(b'*');
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    out.push(b'*');
+                    out.push(b'/');
+                    i += 2;
+                    break;
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
             continue;
         }
         if b == b'?' {
+            if is_pg && i + 1 < bytes.len() && bytes[i + 1] == b'?' {
+                out.push(b'?');
+                i += 2;
+                continue;
+            }
             pos_idx += 1;
             let val = if let Some(arr) = pos_override {
-                arr.get(pos_idx - 1).cloned().unwrap_or(DbValue::Null)
+                arr.get(pos_idx - 1).cloned()
             } else {
-                pos_binds.get(&pos_idx).cloned().unwrap_or(DbValue::Null)
+                pos_binds.get(&pos_idx).cloned()
             };
-            params.push(val);
+            let Some(bound) = val else {
+                return Err(DbError {
+                    sqlstate: "HY093".to_string(),
+                    message: format!(
+                        "SQLSTATE[HY093]: Invalid parameter number: missing positional parameter #{pos_idx}"
+                    ),
+                });
+            };
+            params.push(bound);
             if is_pg {
-                out.push_str(&format!("${}", params.len()));
+                out.extend_from_slice(format!("${}", params.len()).as_bytes());
             } else {
-                out.push('?');
+                out.push(b'?');
             }
             i += 1;
             continue;
         }
-        // Skip PostgreSQL `::type` cast
         if b == b':' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
-            out.push_str("::");
+            out.extend_from_slice(b"::");
             i += 2;
             continue;
         }
@@ -874,20 +938,31 @@ fn rewrite_sql_placeholders(
             let val = named_override
                 .and_then(|m| m.get(name))
                 .or_else(|| named_binds.get(name))
-                .cloned()
-                .unwrap_or(DbValue::Null);
-            params.push(val);
+                .cloned();
+            let Some(bound) = val else {
+                return Err(DbError {
+                    sqlstate: "HY093".to_string(),
+                    message: format!(
+                        "SQLSTATE[HY093]: Invalid parameter number: parameter :{name} was not defined"
+                    ),
+                });
+            };
+            params.push(bound);
             if is_pg {
-                out.push_str(&format!("${}", params.len()));
+                out.extend_from_slice(format!("${}", params.len()).as_bytes());
             } else {
-                out.push('?');
+                out.push(b'?');
             }
             i = end;
             continue;
         }
-        out.push(b as char);
+        out.push(b);
         i += 1;
     }
 
-    (out, params)
+    let rewritten = String::from_utf8(out).map_err(|_| DbError {
+        sqlstate: "HY000".to_string(),
+        message: "SQLSTATE[HY000]: SQL query contains invalid UTF-8".to_string(),
+    })?;
+    Ok((rewritten, params))
 }

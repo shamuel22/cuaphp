@@ -1,0 +1,18 @@
+[package]
+name = "phpx-pcre2"
+version = "0.1.0-alpha.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT"
+description = "Audited minimal FFI boundary to libpcre2-8 for PHPX ext-pcre"
+repository = "https://github.com/shamuel22/phpx"
+
+[lib]
+name = "phpx_pcre2"
+path = "src/lib.rs"
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }

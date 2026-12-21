@@ -359,6 +359,41 @@ pub enum Instruction {
         lhs: Reg,
         rhs: Reg,
     },
+    Pow {
+        dst: Reg,
+        lhs: Reg,
+        rhs: Reg,
+    },
+    BitAnd {
+        dst: Reg,
+        lhs: Reg,
+        rhs: Reg,
+    },
+    BitOr {
+        dst: Reg,
+        lhs: Reg,
+        rhs: Reg,
+    },
+    BitXor {
+        dst: Reg,
+        lhs: Reg,
+        rhs: Reg,
+    },
+    ShiftLeft {
+        dst: Reg,
+        lhs: Reg,
+        rhs: Reg,
+    },
+    ShiftRight {
+        dst: Reg,
+        lhs: Reg,
+        rhs: Reg,
+    },
+    Spaceship {
+        dst: Reg,
+        lhs: Reg,
+        rhs: Reg,
+    },
     Concat {
         dst: Reg,
         lhs: Reg,
@@ -375,6 +410,38 @@ pub enum Instruction {
     Not {
         dst: Reg,
         src: Reg,
+    },
+    BitNot {
+        dst: Reg,
+        src: Reg,
+    },
+    CastInt {
+        dst: Reg,
+        src: Reg,
+    },
+    CastFloat {
+        dst: Reg,
+        src: Reg,
+    },
+    CastString {
+        dst: Reg,
+        src: Reg,
+    },
+    CastBool {
+        dst: Reg,
+        src: Reg,
+    },
+    CastArray {
+        dst: Reg,
+        src: Reg,
+    },
+    CastObject {
+        dst: Reg,
+        src: Reg,
+    },
+    DefineConst {
+        name: ConstId,
+        val: Reg,
     },
     ToBool {
         dst: Reg,
@@ -1014,11 +1081,22 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                 | Instruction::Plus { dst, src }
                 | Instruction::Neg { dst, src }
                 | Instruction::Not { dst, src }
+                | Instruction::BitNot { dst, src }
+                | Instruction::CastInt { dst, src }
+                | Instruction::CastFloat { dst, src }
+                | Instruction::CastString { dst, src }
+                | Instruction::CastBool { dst, src }
+                | Instruction::CastArray { dst, src }
+                | Instruction::CastObject { dst, src }
                 | Instruction::ToBool { dst, src }
                 | Instruction::CloneObj { dst, src }
                 | Instruction::IncludeFile { dst, path: src, .. } => {
                     check_reg(pc, dst)?;
                     check_reg(pc, src)?;
+                }
+                Instruction::DefineConst { name, val } => {
+                    check_const(pc, name)?;
+                    check_reg(pc, val)?;
                 }
                 Instruction::IncVar { dst, slot, .. } | Instruction::DecVar { dst, slot, .. } => {
                     check_reg(pc, dst)?;
@@ -1029,6 +1107,13 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                 | Instruction::Mul { dst, lhs, rhs }
                 | Instruction::Div { dst, lhs, rhs }
                 | Instruction::Mod { dst, lhs, rhs }
+                | Instruction::Pow { dst, lhs, rhs }
+                | Instruction::BitAnd { dst, lhs, rhs }
+                | Instruction::BitOr { dst, lhs, rhs }
+                | Instruction::BitXor { dst, lhs, rhs }
+                | Instruction::ShiftLeft { dst, lhs, rhs }
+                | Instruction::ShiftRight { dst, lhs, rhs }
+                | Instruction::Spaceship { dst, lhs, rhs }
                 | Instruction::Concat { dst, lhs, rhs }
                 | Instruction::Eq { dst, lhs, rhs }
                 | Instruction::Neq { dst, lhs, rhs }

@@ -17,8 +17,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install SQLite development library (PDO SQLite boundary)
-        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+      - name: Install native dev libraries (SQLite, PCRE2, zlib FFI boundaries)
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev libpcre2-dev zlib1g-dev
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@master

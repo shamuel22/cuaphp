@@ -61,6 +61,8 @@ pub enum StmtKind {
     Break(Option<u32>),
     Continue(Option<u32>),
     Unset(Vec<LValue>),
+    Global(Vec<Vec<u8>>),
+    ConstDecl(Vec<(Vec<u8>, Expr)>),
     FunctionDecl {
         name: Vec<u8>,
         params: Vec<Param>,
@@ -218,7 +220,18 @@ pub struct ArrayItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CallArgExpr {
     pub name: Option<Vec<u8>>,
+    pub unpack: bool,
     pub value: Expr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CastKind {
+    Int,
+    Float,
+    String,
+    Bool,
+    Array,
+    Object,
 }
 
 /// Expression AST node with source span.
@@ -285,6 +298,10 @@ pub enum ExprKind {
         op: UnaryOp,
         expr: Box<Expr>,
     },
+    Cast {
+        kind: CastKind,
+        expr: Box<Expr>,
+    },
     Update {
         target: LValue,
         inc: bool,
@@ -308,6 +325,10 @@ pub enum ExprKind {
     Coalesce {
         lhs: Box<Expr>,
         rhs: Box<Expr>,
+    },
+    CoalesceAssign {
+        target: LValue,
+        value: Box<Expr>,
     },
     Match {
         subject: Box<Expr>,
@@ -376,12 +397,14 @@ pub enum UnaryOp {
     Plus,
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogicalOp {
     And,
     Or,
+    Xor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -391,7 +414,14 @@ pub enum BinaryOp {
     Mul,
     Div,
     Mod,
+    Pow,
     Concat,
+    BitAnd,
+    BitOr,
+    BitXor,
+    ShiftLeft,
+    ShiftRight,
+    Spaceship,
     Eq,
     Neq,
     Identical,

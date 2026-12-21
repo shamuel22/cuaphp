@@ -407,25 +407,25 @@ impl Heap {
 
     pub fn array(&self, id: ArrayId) -> &PhpArray {
         let slot = &self.arrays[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale ArrayId");
         slot.value.as_ref().expect("live array handle")
     }
 
     pub fn array_mut(&mut self, id: ArrayId) -> &mut PhpArray {
         let slot = &mut self.arrays[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale ArrayId");
         slot.value.as_mut().expect("live array handle")
     }
 
     pub fn array_refcount(&self, id: ArrayId) -> usize {
         let slot = &self.arrays[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale ArrayId");
         slot.refcount
     }
 
     pub fn retain_array(&mut self, id: ArrayId) {
         let slot = &mut self.arrays[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale ArrayId");
         slot.refcount += 1;
     }
 
@@ -455,8 +455,16 @@ impl Heap {
         if self.array_refcount(id) == 1 {
             return id;
         }
-        let cloned = self.array(id).clone();
-        for (_, v) in cloned.entries.iter().flatten() {
+        let mut cloned = self.array(id).clone();
+        for (_, v) in cloned.entries.iter_mut().flatten() {
+            if let Value::Ref(rid) = *v
+                && self.refs[rid.index].refcount <= 1
+            {
+                let inner = self.ref_val(rid).clone();
+                self.retain_value(&inner);
+                *v = inner;
+                continue;
+            }
             self.retain_value(v);
         }
         self.release_array(id);
@@ -659,13 +667,13 @@ impl Heap {
 
     pub fn object(&self, id: ObjectId) -> &ObjectInstance {
         let slot = &self.objects[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale ObjectId");
         slot.value.as_ref().expect("live object handle")
     }
 
     pub fn object_mut(&mut self, id: ObjectId) -> &mut ObjectInstance {
         let slot = &mut self.objects[id.index];
-        debug_assert_eq!(slot.generation, id.generation);
+        assert_eq!(slot.generation, id.generation, "stale ObjectId");
         slot.value.as_mut().expect("live object handle")
     }
 
@@ -1114,11 +1122,11 @@ pub fn exception_matches_catch(thrown_class: &[u8], catch_class: &[u8]) -> bool 
         "typeerror" | "valueerror" | "arithmeticerror" | "unhandledmatcherror" => target == "error",
         "argumentcounterror" => matches!(target.as_str(), "typeerror" | "error"),
         "divisionbyzeroerror" => matches!(target.as_str(), "arithmeticerror" | "error"),
+        "invalidargumentexception" | "domainexception" | "outofboundsexception" => {
+            matches!(target.as_str(), "logicexception" | "exception")
+        }
         "runtimeexception"
-        | "invalidargumentexception"
         | "logicexception"
-        | "domainexception"
-        | "outofboundsexception"
         | "jsonexception"
         | "reflectionexception"
         | "pdoexception" => {

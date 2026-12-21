@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/phpx-pdo-sqlite"]
+members = [".", "crates/phpx-pdo-sqlite", "crates/phpx-pcre2", "crates/phpx-zlib"]
 resolver = "2"
 
 [package]
@@ -21,6 +21,8 @@ path = "src/main.rs"
 
 [dependencies]
 phpx-pdo-sqlite = { path = "crates/phpx-pdo-sqlite" }
+phpx-pcre2 = { path = "crates/phpx-pcre2" }
+phpx-zlib = { path = "crates/phpx-zlib" }
 
 [lints.rust]
 unsafe_code = "forbid"

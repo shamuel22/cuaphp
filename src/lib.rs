@@ -3,6 +3,10 @@
 pub mod bytecode;
 pub mod cli;
 pub mod compiler;
+pub mod ext_date;
+pub mod ext_hash;
+pub mod ext_pcre;
+pub mod ext_text;
 pub mod heap;
 pub mod host;
 pub mod http;

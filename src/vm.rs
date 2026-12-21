@@ -7,6 +7,15 @@ use crate::bytecode::{
     CallSpec, ClassKind, Constant, FuncId, FuncRef, FunctionChunk, IncludeKind, Instruction,
     Program, Reg, UnitId, Visibility, verify_program,
 };
+use crate::ext_pcre::{
+    PREG_OFFSET_CAPTURE, PREG_PATTERN_ORDER, PREG_SET_ORDER, PREG_SPLIT_DELIM_CAPTURE,
+    PREG_SPLIT_NO_EMPTY,
+};
+use crate::ext_text::{
+    FILTER_SANITIZE_NUMBER_INT, FILTER_SANITIZE_SPECIAL_CHARS, FILTER_VALIDATE_BOOLEAN,
+    FILTER_VALIDATE_EMAIL, FILTER_VALIDATE_FLOAT, FILTER_VALIDATE_INT, FILTER_VALIDATE_IP,
+    FILTER_VALIDATE_URL,
+};
 use crate::heap::{
     ArrayId, ArrayKey, ClassDef, ClosureObject, ExceptionId, ExceptionObject, FinalizeEvent,
     GeneratorId, GeneratorObject, GeneratorStatus, Heap, ObjectId, ObjectInstance, PhpArray, RefId,
@@ -108,6 +117,12 @@ pub struct Vm {
     pub(crate) raw_request_body: Vec<u8>,
     pub(crate) pdo: PdoRegistry,
     pub(crate) http: HttpContext,
+    pub(crate) ob_stack: Vec<Vec<u8>>,
+    pub(crate) shutdown_callbacks: Vec<Value>,
+    pub(crate) error_handlers: Vec<Value>,
+    pub(crate) default_timezone: String,
+    pub(crate) last_pcre_error: i64,
+    exiting: Option<i32>,
     nested_return: Option<Value>,
     included_files: HashSet<PathBuf>,
     steps: u64,
@@ -146,6 +161,7 @@ impl Vm {
         constants.insert(b"PHP_OS_FAMILY".to_vec(), Value::Bytes(b"Linux".to_vec()));
         constants.insert(b"PHP_SHLIB_SUFFIX".to_vec(), Value::Bytes(b"so".to_vec()));
         constants.insert(b"E_ALL".to_vec(), Value::Int(30719));
+        constants.insert(b"LC_ALL".to_vec(), Value::Int(6));
         constants.insert(b"FILE_APPEND".to_vec(), Value::Int(8));
         constants.insert(b"JSON_HEX_TAG".to_vec(), Value::Int(JSON_HEX_TAG));
         constants.insert(
@@ -160,6 +176,71 @@ impl Vm {
         constants.insert(
             b"JSON_THROW_ON_ERROR".to_vec(),
             Value::Int(JSON_THROW_ON_ERROR),
+        );
+        constants.insert(
+            b"PREG_PATTERN_ORDER".to_vec(),
+            Value::Int(PREG_PATTERN_ORDER),
+        );
+        constants.insert(b"PREG_SET_ORDER".to_vec(), Value::Int(PREG_SET_ORDER));
+        constants.insert(
+            b"PREG_OFFSET_CAPTURE".to_vec(),
+            Value::Int(PREG_OFFSET_CAPTURE),
+        );
+        constants.insert(
+            b"PREG_SPLIT_NO_EMPTY".to_vec(),
+            Value::Int(PREG_SPLIT_NO_EMPTY),
+        );
+        constants.insert(
+            b"PREG_SPLIT_DELIM_CAPTURE".to_vec(),
+            Value::Int(PREG_SPLIT_DELIM_CAPTURE),
+        );
+        constants.insert(
+            b"FILTER_VALIDATE_INT".to_vec(),
+            Value::Int(FILTER_VALIDATE_INT),
+        );
+        constants.insert(
+            b"FILTER_VALIDATE_BOOLEAN".to_vec(),
+            Value::Int(FILTER_VALIDATE_BOOLEAN),
+        );
+        constants.insert(
+            b"FILTER_VALIDATE_BOOL".to_vec(),
+            Value::Int(FILTER_VALIDATE_BOOLEAN),
+        );
+        constants.insert(
+            b"FILTER_VALIDATE_FLOAT".to_vec(),
+            Value::Int(FILTER_VALIDATE_FLOAT),
+        );
+        constants.insert(
+            b"FILTER_VALIDATE_URL".to_vec(),
+            Value::Int(FILTER_VALIDATE_URL),
+        );
+        constants.insert(
+            b"FILTER_VALIDATE_EMAIL".to_vec(),
+            Value::Int(FILTER_VALIDATE_EMAIL),
+        );
+        constants.insert(
+            b"FILTER_VALIDATE_IP".to_vec(),
+            Value::Int(FILTER_VALIDATE_IP),
+        );
+        constants.insert(
+            b"FILTER_SANITIZE_SPECIAL_CHARS".to_vec(),
+            Value::Int(FILTER_SANITIZE_SPECIAL_CHARS),
+        );
+        constants.insert(
+            b"FILTER_SANITIZE_NUMBER_INT".to_vec(),
+            Value::Int(FILTER_SANITIZE_NUMBER_INT),
+        );
+        constants.insert(
+            b"DATE_ATOM".to_vec(),
+            Value::Bytes(b"Y-m-d\\TH:i:sP".to_vec()),
+        );
+        constants.insert(
+            b"DATE_RFC3339".to_vec(),
+            Value::Bytes(b"Y-m-d\\TH:i:sP".to_vec()),
+        );
+        constants.insert(
+            b"DATE_ISO8601".to_vec(),
+            Value::Bytes(b"Y-m-d\\TH:i:sO".to_vec()),
         );
         Self {
             budget,
@@ -178,10 +259,29 @@ impl Vm {
             raw_request_body: Vec::new(),
             pdo: PdoRegistry::default(),
             http: HttpContext::default(),
+            ob_stack: Vec::new(),
+            shutdown_callbacks: Vec::new(),
+            error_handlers: Vec::new(),
+            default_timezone: "UTC".to_string(),
+            last_pcre_error: 0,
+            exiting: None,
             nested_return: None,
             included_files: HashSet::new(),
             steps: 0,
             suppress_depth: 0,
+        }
+    }
+
+    pub(crate) fn write_output(
+        &mut self,
+        bytes: &[u8],
+        host: &mut dyn Host,
+    ) -> std::io::Result<()> {
+        if let Some(buf) = self.ob_stack.last_mut() {
+            buf.extend_from_slice(bytes);
+            Ok(())
+        } else {
+            host.write_stdout(bytes)
         }
     }
 
@@ -340,6 +440,23 @@ impl Vm {
 
         let result = self.run_until_depth(&mut frames, 0, host);
 
+        // Execute registered shutdown callbacks cleanly before teardown.
+        let shutdowns = std::mem::take(&mut self.shutdown_callbacks);
+        for cb in shutdowns {
+            let _ = self.invoke_callable_with_values(&mut frames, cb, Vec::new(), host);
+        }
+        // Flush any remaining active output buffers to host.
+        let leftover_obs = std::mem::take(&mut self.ob_stack);
+        for buf in leftover_obs {
+            if !buf.is_empty() {
+                let _ = host.write_stdout(&buf);
+            }
+        }
+        let err_hs = std::mem::take(&mut self.error_handlers);
+        for eh in err_hs {
+            self.heap.release_value(&eh);
+        }
+
         while let Some(frame) = frames.pop() {
             self.release_frame(frame);
             let _ = self.process_finalizers(&mut frames, host);
@@ -390,6 +507,16 @@ impl Vm {
         host: &mut dyn Host,
     ) -> Result<ExecOutcome, Diagnostic> {
         loop {
+            if let Some(code) = self.exiting {
+                while frames.len() > stop_depth {
+                    let popped = frames.pop().expect("active frame");
+                    self.release_frame(popped);
+                }
+                return Ok(ExecOutcome {
+                    exit_code: code,
+                    steps_executed: self.steps,
+                });
+            }
             if self.heap.has_pending_finalizers() {
                 self.process_finalizers(frames, host)?;
             }
@@ -601,6 +728,27 @@ impl Vm {
                                 |&ch| Value::Bytes(vec![ch]),
                             )
                         }
+                        Value::Object(oid) => {
+                            let cname = self.heap.object(*oid).class_name.clone();
+                            let ckey = normalize_class_name(&cname);
+                            if let Some(m) = self
+                                .classes
+                                .get(&ckey)
+                                .and_then(|c| c.methods.get(b"offsetget".as_slice()).cloned())
+                            {
+                                self.heap.retain_value(&key_val);
+                                self.invoke_method_returning_value(
+                                    frames,
+                                    m,
+                                    Some(*oid),
+                                    cname,
+                                    vec![key_val.clone()],
+                                    host,
+                                )?
+                            } else {
+                                Value::Null
+                            }
+                        }
                         _ => Value::Null,
                     };
                     self.heap.release_value(&arr_val);
@@ -671,6 +819,58 @@ impl Vm {
                                 gen_id: gid,
                                 started: false,
                             },
+                            Value::Object(oid) => {
+                                let cname = self.heap.object(oid).class_name.clone();
+                                let ckey = normalize_class_name(&cname);
+                                let get_iter = self.classes.get(&ckey).and_then(|c| {
+                                    c.methods.get(b"getiterator".as_slice()).cloned()
+                                });
+                                if let Some(m) = get_iter {
+                                    let it = self.invoke_method_returning_value(
+                                        frames,
+                                        m,
+                                        Some(oid),
+                                        cname,
+                                        Vec::new(),
+                                        host,
+                                    )?;
+                                    self.heap.release_object(oid);
+                                    match it {
+                                        Value::Array(aid) => ForeachTarget::Array {
+                                            array_id: aid,
+                                            pos: 0,
+                                        },
+                                        Value::Generator(gid) => ForeachTarget::Generator {
+                                            gen_id: gid,
+                                            started: false,
+                                        },
+                                        other => {
+                                            self.heap.release_value(&other);
+                                            ForeachTarget::Array {
+                                                array_id: self.heap.alloc_array(PhpArray::new()),
+                                                pos: 0,
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    // Iterate public/instance properties of the object.
+                                    let snap = self.heap.object(oid).clone();
+                                    let mut arr = PhpArray::new();
+                                    for k in &snap.prop_order {
+                                        if let Some(v) = snap.props.get(k)
+                                            && !matches!(v, Value::Undefined)
+                                        {
+                                            let cv = self.heap.clone_deref(v);
+                                            arr.insert(ArrayKey::Bytes(k.clone()), cv);
+                                        }
+                                    }
+                                    self.heap.release_object(oid);
+                                    ForeachTarget::Array {
+                                        array_id: self.heap.alloc_array(arr),
+                                        pos: 0,
+                                    }
+                                }
+                            }
                             other => {
                                 self.heap.release_value(&other);
                                 let empty = self.heap.alloc_array(PhpArray::new());
@@ -844,6 +1044,79 @@ impl Vm {
                         }
                     }
                 }
+                Instruction::Pow { dst, lhs, rhs } => {
+                    let f = frames.last().unwrap();
+                    let lv = f.regs[lhs.0 as usize].to_float(&self.heap);
+                    let rv = f.regs[rhs.0 as usize].to_float(&self.heap);
+                    let res = lv.powf(rv);
+                    let out = if res.fract() == 0.0
+                        && res >= i64::MIN as f64
+                        && res <= i64::MAX as f64
+                        && matches!(
+                            (
+                                self.heap.deref_value(&f.regs[lhs.0 as usize]),
+                                self.heap.deref_value(&f.regs[rhs.0 as usize])
+                            ),
+                            (Value::Int(_), Value::Int(e)) if *e >= 0
+                        ) {
+                        Value::Int(res as i64)
+                    } else {
+                        Value::Float(res)
+                    };
+                    self.write_temp(frames, dst, out);
+                }
+                Instruction::BitAnd { dst, lhs, rhs } => {
+                    let f = frames.last().unwrap();
+                    let l = f.regs[lhs.0 as usize].to_int(&self.heap);
+                    let r = f.regs[rhs.0 as usize].to_int(&self.heap);
+                    self.write_temp(frames, dst, Value::Int(l & r));
+                }
+                Instruction::BitOr { dst, lhs, rhs } => {
+                    let f = frames.last().unwrap();
+                    let l = f.regs[lhs.0 as usize].to_int(&self.heap);
+                    let r = f.regs[rhs.0 as usize].to_int(&self.heap);
+                    self.write_temp(frames, dst, Value::Int(l | r));
+                }
+                Instruction::BitXor { dst, lhs, rhs } => {
+                    let f = frames.last().unwrap();
+                    let l = f.regs[lhs.0 as usize].to_int(&self.heap);
+                    let r = f.regs[rhs.0 as usize].to_int(&self.heap);
+                    self.write_temp(frames, dst, Value::Int(l ^ r));
+                }
+                Instruction::ShiftLeft { dst, lhs, rhs } => {
+                    let f = frames.last().unwrap();
+                    let l = f.regs[lhs.0 as usize].to_int(&self.heap);
+                    let r = f.regs[rhs.0 as usize].to_int(&self.heap);
+                    let out = if !(0..64).contains(&r) {
+                        0
+                    } else {
+                        l.wrapping_shl(r as u32)
+                    };
+                    self.write_temp(frames, dst, Value::Int(out));
+                }
+                Instruction::ShiftRight { dst, lhs, rhs } => {
+                    let f = frames.last().unwrap();
+                    let l = f.regs[lhs.0 as usize].to_int(&self.heap);
+                    let r = f.regs[rhs.0 as usize].to_int(&self.heap);
+                    let out = if r < 0 {
+                        0
+                    } else if r >= 64 {
+                        if l < 0 { -1 } else { 0 }
+                    } else {
+                        l.wrapping_shr(r as u32)
+                    };
+                    self.write_temp(frames, dst, Value::Int(out));
+                }
+                Instruction::Spaceship { dst, lhs, rhs } => {
+                    let f = frames.last().unwrap();
+                    let ord =
+                        match f.regs[lhs.0 as usize].php_cmp(&f.regs[rhs.0 as usize], &self.heap) {
+                            Some(Ordering::Less) => -1,
+                            Some(Ordering::Greater) => 1,
+                            _ => 0,
+                        };
+                    self.write_temp(frames, dst, Value::Int(ord));
+                }
                 Instruction::Concat { dst, lhs, rhs } => {
                     let f = frames.last().unwrap();
                     let res =
@@ -863,6 +1136,137 @@ impl Vm {
                         !frames.last().unwrap().regs[src.0 as usize].to_bool(&self.heap),
                     );
                     self.write_temp(frames, dst, res);
+                }
+                Instruction::BitNot { dst, src } => {
+                    let n = frames.last().unwrap().regs[src.0 as usize].to_int(&self.heap);
+                    self.write_temp(frames, dst, Value::Int(!n));
+                }
+                Instruction::CastInt { dst, src } => {
+                    let n = frames.last().unwrap().regs[src.0 as usize].to_int(&self.heap);
+                    self.write_temp(frames, dst, Value::Int(n));
+                }
+                Instruction::CastFloat { dst, src } => {
+                    let f = frames.last().unwrap().regs[src.0 as usize].to_float(&self.heap);
+                    self.write_temp(frames, dst, Value::Float(f));
+                }
+                Instruction::CastString { dst, src } => {
+                    let raw = self.read_deref(frames, src);
+                    let b = if let Value::Object(oid) = &raw {
+                        let cname = self.heap.object(*oid).class_name.clone();
+                        let ckey = normalize_class_name(&cname);
+                        if let Some(m) = self
+                            .classes
+                            .get(&ckey)
+                            .and_then(|c| c.methods.get(b"__tostring".as_slice()).cloned())
+                        {
+                            let s = self.invoke_method_returning_value(
+                                frames,
+                                m,
+                                Some(*oid),
+                                cname,
+                                Vec::new(),
+                                host,
+                            )?;
+                            let out = s.to_echo_bytes(&self.heap);
+                            self.heap.release_value(&s);
+                            out
+                        } else {
+                            raw.to_echo_bytes(&self.heap)
+                        }
+                    } else {
+                        raw.to_echo_bytes(&self.heap)
+                    };
+                    self.heap.release_value(&raw);
+                    self.write_temp(frames, dst, Value::Bytes(b));
+                }
+                Instruction::CastBool { dst, src } => {
+                    let b = frames.last().unwrap().regs[src.0 as usize].to_bool(&self.heap);
+                    self.write_temp(frames, dst, Value::Bool(b));
+                }
+                Instruction::CastArray { dst, src } => {
+                    let v = self.read_deref(frames, src);
+                    let out = match v {
+                        Value::Array(id) => Value::Array(id),
+                        Value::Null | Value::Undefined => {
+                            Value::Array(self.heap.alloc_array(PhpArray::new()))
+                        }
+                        Value::Object(oid) => {
+                            let orig = self.heap.object(oid).clone();
+                            let mut arr = PhpArray::new();
+                            for k in &orig.prop_order {
+                                if let Some(pv) = orig.props.get(k) {
+                                    let cv = self.heap.clone_deref(pv);
+                                    arr.insert(ArrayKey::Bytes(k.clone()), cv);
+                                }
+                            }
+                            self.heap.release_object(oid);
+                            Value::Array(self.heap.alloc_array(arr))
+                        }
+                        other => {
+                            let mut arr = PhpArray::new();
+                            arr.push(other);
+                            Value::Array(self.heap.alloc_array(arr))
+                        }
+                    };
+                    self.write_temp(frames, dst, out);
+                }
+                Instruction::CastObject { dst, src } => {
+                    let v = self.read_deref(frames, src);
+                    let out = match v {
+                        Value::Object(oid) => Value::Object(oid),
+                        Value::Array(aid) => {
+                            let entries: Vec<(ArrayKey, Value)> = self
+                                .heap
+                                .array(aid)
+                                .raw_entries()
+                                .iter()
+                                .flatten()
+                                .cloned()
+                                .collect();
+                            let mut prop_order = Vec::new();
+                            let mut props = HashMap::new();
+                            for (k, ev) in entries {
+                                let pname = match k {
+                                    ArrayKey::Int(n) => n.to_string().into_bytes(),
+                                    ArrayKey::Bytes(b) => b,
+                                };
+                                let cv = self.heap.clone_deref(&ev);
+                                prop_order.push(pname.clone());
+                                props.insert(pname, cv);
+                            }
+                            self.heap.release_array(aid);
+                            let oid = self.heap.alloc_object(ObjectInstance {
+                                class_name: b"stdClass".to_vec(),
+                                prop_order,
+                                props,
+                                destroyed: false,
+                            });
+                            Value::Object(oid)
+                        }
+                        other => {
+                            let mut props = HashMap::new();
+                            let mut prop_order = Vec::new();
+                            if !matches!(other, Value::Null | Value::Undefined) {
+                                prop_order.push(b"scalar".to_vec());
+                                props.insert(b"scalar".to_vec(), other);
+                            }
+                            let oid = self.heap.alloc_object(ObjectInstance {
+                                class_name: b"stdClass".to_vec(),
+                                prop_order,
+                                props,
+                                destroyed: false,
+                            });
+                            Value::Object(oid)
+                        }
+                    };
+                    self.write_temp(frames, dst, out);
+                }
+                Instruction::DefineConst { name, val } => {
+                    let cname = self.const_bytes(unit_id, name).to_vec();
+                    let v = self.read_deref(frames, val);
+                    if let Some(old) = self.constants.insert(cname, v) {
+                        self.heap.release_value(&old);
+                    }
                 }
                 Instruction::ToBool { dst, src } => {
                     let res = Value::Bool(
@@ -1742,6 +2146,20 @@ impl Vm {
                         .get(&ckey)
                         .and_then(|c| c.methods.get(&mlower).cloned());
                     if let Some(m) = m_opt {
+                        if !self.can_access(frames, &m.owner_class, m.visibility) {
+                            let exc = self.alloc_exc(
+                                b"Error",
+                                format!(
+                                    "Call to private/protected method {}::{}()",
+                                    String::from_utf8_lossy(&m.owner_class),
+                                    String::from_utf8_lossy(&mname)
+                                ),
+                                unit_id,
+                                line,
+                            );
+                            self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                            continue;
+                        }
                         // Preserve `$this` if calling `parent::method()` inside an instance method.
                         let pass_this = if !m.is_static {
                             self.current_this_object(frames)
@@ -1969,6 +2387,43 @@ impl Vm {
                                 }
                             }
                         }
+                        Value::Object(oid) => {
+                            let cname = self.heap.object(oid).class_name.clone();
+                            let ckey = normalize_class_name(&cname);
+                            if let Some(m) = self
+                                .classes
+                                .get(&ckey)
+                                .and_then(|c| c.methods.get(b"__invoke".as_slice()).cloned())
+                            {
+                                let res = self.push_user_call(
+                                    frames,
+                                    m.func_ref,
+                                    None,
+                                    Some(oid),
+                                    Some(cname),
+                                    Some(m.owner_class),
+                                    None,
+                                    &spec,
+                                    unit_id,
+                                    dst,
+                                    strict,
+                                    line,
+                                );
+                                self.heap.release_object(oid);
+                                if let Err(exc) = res {
+                                    self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                                }
+                            } else {
+                                self.heap.release_object(oid);
+                                let exc = self.alloc_exc(
+                                    b"TypeError",
+                                    "Value is not callable".to_string(),
+                                    unit_id,
+                                    line,
+                                );
+                                self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                            }
+                        }
                         other => {
                             self.heap.release_value(&other);
                             let exc = self.alloc_exc(
@@ -2175,10 +2630,35 @@ impl Vm {
                     }
                 }
                 Instruction::Echo { src } => {
-                    let bytes =
-                        frames.last().unwrap().regs[src.0 as usize].to_echo_bytes(&self.heap);
+                    let raw = self.read_deref(frames, src);
+                    let bytes = if let Value::Object(oid) = &raw {
+                        let cname = self.heap.object(*oid).class_name.clone();
+                        let ckey = normalize_class_name(&cname);
+                        if let Some(m) = self
+                            .classes
+                            .get(&ckey)
+                            .and_then(|c| c.methods.get(b"__tostring".as_slice()).cloned())
+                        {
+                            let s = self.invoke_method_returning_value(
+                                frames,
+                                m,
+                                Some(*oid),
+                                cname,
+                                Vec::new(),
+                                host,
+                            )?;
+                            let out = s.to_echo_bytes(&self.heap);
+                            self.heap.release_value(&s);
+                            out
+                        } else {
+                            raw.to_echo_bytes(&self.heap)
+                        }
+                    } else {
+                        raw.to_echo_bytes(&self.heap)
+                    };
+                    self.heap.release_value(&raw);
                     if !bytes.is_empty()
-                        && let Err(err) = host.write_stdout(&bytes)
+                        && let Err(err) = self.write_output(&bytes, host)
                     {
                         return Err(Diagnostic::runtime_error(
                             format!("stdout write error: {err}"),
@@ -2205,6 +2685,11 @@ impl Vm {
                             }
                         },
                     };
+                    self.exiting = Some(code);
+                    while frames.len() > stop_depth {
+                        let popped = frames.pop().expect("active frame");
+                        self.release_frame(popped);
+                    }
                     return Ok(ExecOutcome {
                         exit_code: code,
                         steps_executed: self.steps,
@@ -2383,8 +2868,17 @@ impl Vm {
             }
         }
         roots.extend(self.autoloaders.iter().cloned());
+        roots.extend(self.shutdown_callbacks.iter().cloned());
+        roots.extend(self.error_handlers.iter().cloned());
+        roots.extend(self.constants.values().cloned());
+        roots.extend(self.superglobals.values().map(|&rid| Value::Ref(rid)));
+        if let Some(v) = &self.nested_return {
+            roots.push(v.clone());
+        }
         for c in self.classes.values() {
             roots.extend(c.static_props.values().cloned());
+            roots.extend(c.constants.values().map(|(_, v)| v.clone()));
+            roots.extend(c.enum_cases.iter().map(|(_, _, oid)| Value::Object(*oid)));
         }
         roots
     }
@@ -3029,6 +3523,15 @@ impl Vm {
         args: Vec<Value>,
         host: &mut dyn Host,
     ) -> Result<Value, Diagnostic> {
+        if frames.len() >= self.budget.max_call_depth {
+            for a in args {
+                self.heap.release_value(&a);
+            }
+            return Err(Diagnostic::limit_exceeded(format!(
+                "Maximum call stack depth ({}) exceeded",
+                self.budget.max_call_depth
+            )));
+        }
         let chunk = self.chunk(method.func_ref).clone();
         let mut regs = vec![Value::Undefined; chunk.register_count as usize];
         self.bind_frame_superglobals(method.func_ref, &mut regs, false);
@@ -3242,7 +3745,7 @@ impl Vm {
         self.heap.release_value(&old);
     }
 
-    fn assign_var_slot(&mut self, frames: &mut [CallFrame], slot: Reg, val: Value) {
+    pub(crate) fn assign_var_slot(&mut self, frames: &mut [CallFrame], slot: Reg, val: Value) {
         let existing_ref = match frames.last().unwrap().regs[slot.0 as usize] {
             Value::Ref(rid) => Some(rid),
             _ => None,
@@ -3851,7 +4354,7 @@ impl Vm {
                 for arg in &spec.args {
                     let val = &frames.last().unwrap().regs[arg.reg.0 as usize];
                     let bytes = val.var_dump_bytes(&self.heap);
-                    host.write_stdout(&bytes).map_err(|err| {
+                    self.write_output(&bytes, host).map_err(|err| {
                         Diagnostic::runtime_error(
                             format!("stdout write error: {err}"),
                             self.units[unit_id.0].source_path.clone(),
@@ -3871,7 +4374,7 @@ impl Vm {
                     if return_str {
                         return Ok(BuiltinOutcome::Value(Value::Bytes(bytes)));
                     }
-                    host.write_stdout(&bytes).map_err(|err| {
+                    self.write_output(&bytes, host).map_err(|err| {
                         Diagnostic::runtime_error(
                             format!("stdout write error: {err}"),
                             self.units[unit_id.0].source_path.clone(),
@@ -3912,13 +4415,36 @@ impl Vm {
             }
             b"count" => {
                 let count = if let Some(first) = spec.args.first() {
-                    match self
-                        .heap
-                        .deref_value(&frames.last().unwrap().regs[first.reg.0 as usize])
-                    {
+                    let v = self.read_deref(frames, first.reg);
+                    let c = match &v {
                         Value::Array(id) => self.heap.array(*id).len() as i64,
+                        Value::Object(oid) => {
+                            let cname = self.heap.object(*oid).class_name.clone();
+                            let ckey = normalize_class_name(&cname);
+                            if let Some(m) = self
+                                .classes
+                                .get(&ckey)
+                                .and_then(|c| c.methods.get(b"count".as_slice()).cloned())
+                            {
+                                let r = self.invoke_method_returning_value(
+                                    frames,
+                                    m,
+                                    Some(*oid),
+                                    cname,
+                                    Vec::new(),
+                                    host,
+                                )?;
+                                let n = r.to_int(&self.heap);
+                                self.heap.release_value(&r);
+                                n
+                            } else {
+                                1
+                            }
+                        }
                         _ => 1,
-                    }
+                    };
+                    self.heap.release_value(&v);
+                    c
                 } else {
                     0
                 };

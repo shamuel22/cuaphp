@@ -10,13 +10,15 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use crate::compile;
+use crate::ext_hash::{os_random_bytes, to_hex};
 use crate::heap::{ArrayKey, PhpArray};
 use crate::host::BufferHost;
 use crate::json::{json_decode, json_encode};
@@ -24,7 +26,11 @@ use crate::source::SourceFile;
 use crate::value::Value;
 use crate::vm::{ExecutionBudget, Vm};
 
-static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
+static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_HTTP_HEADER_COUNT: usize = 128;
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Per-request HTTP response state owned exclusively by one `Vm`.
 #[derive(Debug, Clone)]
@@ -54,8 +60,12 @@ impl Default for HttpContext {
 
 impl HttpContext {
     /// Add or replace an HTTP response header (preserving multiple `Set-Cookie` headers).
+    /// Rejects CR, LF, and NUL bytes to prevent HTTP response splitting.
     pub fn add_header(&mut self, raw_line: &str, replace: bool, status_override: Option<u16>) {
         if self.headers_sent {
+            return;
+        }
+        if raw_line.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
             return;
         }
         if let Some(code) = status_override
@@ -77,6 +87,9 @@ impl HttpContext {
         if let Some((name, val)) = trimmed.split_once(':') {
             let hname = name.trim().to_string();
             let hval = val.trim().to_string();
+            if hname.is_empty() {
+                return;
+            }
             let is_set_cookie = hname.eq_ignore_ascii_case("set-cookie");
             if replace && !is_set_cookie {
                 self.headers
@@ -91,14 +104,20 @@ impl HttpContext {
 
     pub fn load_session(&mut self, vm_heap: &mut crate::heap::Heap) -> PhpArray {
         let _ = fs::create_dir_all(&self.session_dir);
-        let sid = match &self.session_id {
-            Some(s) if !s.is_empty() => s.clone(),
-            _ => {
-                let ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos());
-                let seq = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let generated = format!("phpx_{ts:x}_{seq:x}");
+        let _ = fs::set_permissions(&self.session_dir, fs::Permissions::from_mode(0o700));
+        // Strict session ID validation: only reuse an existing server-created 32-char hex session
+        // file to prevent session fixation.
+        let existing_valid = self
+            .session_id
+            .as_deref()
+            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .filter(|s| session_file_path(&self.session_dir, s).is_file())
+            .map(ToOwned::to_owned);
+        let sid = match existing_valid {
+            Some(s) => s,
+            None => {
+                let rand_bytes = os_random_bytes(16).unwrap_or_else(|_| vec![0x42; 16]);
+                let generated = String::from_utf8_lossy(&to_hex(&rand_bytes)).into_owned();
                 self.session_id = Some(generated.clone());
                 self.add_header(
                     &format!("Set-Cookie: PHPXSESSID={generated}; Path=/; HttpOnly"),
@@ -139,17 +158,15 @@ impl HttpContext {
             return;
         }
         if let Some(arr) = session_arr {
-            let mut map = PhpArray::new();
-            for (k, v) in arr.raw_entries().iter().flatten() {
-                map.insert(k.clone(), heap.deref_value(v).clone());
-            }
             let _ = fs::create_dir_all(&self.session_dir);
-            // Encode flat/nested session values cleanly via a temporary heap snapshot.
+            let _ = fs::set_permissions(&self.session_dir, fs::Permissions::from_mode(0o700));
             let mut temp_heap = crate::heap::Heap::new();
             let aid = copy_array_to_heap(arr, heap, &mut temp_heap);
             if let Ok(json_bytes) = json_encode(&Value::Array(aid), 0, &temp_heap) {
-                let tmp = path.with_extension("tmp");
+                let seq = SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let tmp = self.session_dir.join(format!("sess_{sid}_{seq}.tmp"));
                 if fs::write(&tmp, &json_bytes).is_ok() {
+                    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
                     let _ = fs::rename(&tmp, &path);
                 }
             }
@@ -318,16 +335,30 @@ struct ParsedRequest {
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<ParsedRequest> {
-    let mut reader = BufReader::new(stream.try_clone().ok()?);
+enum RequestReadResult {
+    Ok(ParsedRequest),
+    Error(u16, &'static str),
+    Closed,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> RequestReadResult {
+    let Ok(cloned) = stream.try_clone() else {
+        return RequestReadResult::Closed;
+    };
+    let mut reader = BufReader::new(cloned);
     let mut request_line = String::new();
-    let n = reader.read_line(&mut request_line).ok()?;
+    let Ok(n) = reader.read_line(&mut request_line) else {
+        return RequestReadResult::Closed;
+    };
     if n == 0 {
-        return None;
+        return RequestReadResult::Closed;
+    }
+    if n > MAX_HTTP_HEADER_BYTES {
+        return RequestReadResult::Error(431, "Request Header Fields Too Large");
     }
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 {
-        return None;
+        return RequestReadResult::Error(400, "Bad Request");
     }
     let method = parts[0].to_ascii_uppercase();
     let uri = parts[1].to_string();
@@ -338,30 +369,39 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedRequest> {
 
     let mut headers = HashMap::new();
     let mut content_length = 0usize;
+    let mut total_header_bytes = n;
     loop {
         let mut line = String::new();
-        let read = reader.read_line(&mut line).ok()?;
+        let Ok(read) = reader.read_line(&mut line) else {
+            return RequestReadResult::Closed;
+        };
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        total_header_bytes += read;
+        if total_header_bytes > MAX_HTTP_HEADER_BYTES || headers.len() >= MAX_HTTP_HEADER_COUNT {
+            return RequestReadResult::Error(431, "Request Header Fields Too Large");
         }
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
-            if key == "content-length"
-                && let Ok(cl) = val.parse::<usize>()
-            {
-                content_length = cl;
+            if key == "content-length" {
+                match val.parse::<usize>() {
+                    Ok(cl) if cl <= MAX_HTTP_BODY_BYTES => content_length = cl,
+                    Ok(_) => return RequestReadResult::Error(413, "Payload Too Large"),
+                    Err(_) => return RequestReadResult::Error(400, "Invalid Content-Length"),
+                }
             }
             headers.insert(key, val);
         }
     }
 
     let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        reader.read_exact(&mut body).ok()?;
+    if content_length > 0 && reader.read_exact(&mut body).is_err() {
+        return RequestReadResult::Error(400, "Incomplete Request Body");
     }
 
-    Some(ParsedRequest {
+    RequestReadResult::Ok(ParsedRequest {
         method,
         uri,
         path,
@@ -371,25 +411,69 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedRequest> {
     })
 }
 
+fn resolve_safe_script(config: &HttpServerConfig, req_path: &str) -> Option<PathBuf> {
+    if let Some(router) = &config.router {
+        return Some(router.clone());
+    }
+    if req_path.contains('\0') {
+        return None;
+    }
+    let rel = req_path.trim_start_matches('/');
+    for seg in rel.split('/') {
+        if seg == ".." || seg.starts_with('.') {
+            return None;
+        }
+    }
+    let root_canon = fs::canonicalize(&config.doc_root).ok()?;
+    let candidate = if rel.is_empty() {
+        root_canon.join("index.php")
+    } else {
+        root_canon.join(rel)
+    };
+    let resolved = if candidate.is_file() {
+        fs::canonicalize(&candidate).ok()?
+    } else {
+        fs::canonicalize(root_canon.join("index.php")).ok()?
+    };
+    if !resolved.starts_with(&root_canon) {
+        return None;
+    }
+    if resolved
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_none_or(|ext| !ext.eq_ignore_ascii_case("php"))
+    {
+        return None;
+    }
+    Some(resolved)
+}
+
 fn handle_connection(mut stream: TcpStream, config: &HttpServerConfig) {
-    let Some(req) = read_http_request(&mut stream) else {
-        return;
+    let req = match read_http_request(&mut stream) {
+        RequestReadResult::Ok(r) => r,
+        RequestReadResult::Error(code, msg) => {
+            let _ = write_http_response(
+                &mut stream,
+                code,
+                &[("Content-Type".to_string(), "text/plain".to_string())],
+                msg.as_bytes(),
+                false,
+            );
+            return;
+        }
+        RequestReadResult::Closed => return,
     };
 
-    let script_path = if let Some(router) = &config.router {
-        router.clone()
-    } else {
-        let rel = req.path.trim_start_matches('/');
-        let candidate = if rel.is_empty() {
-            config.doc_root.join("index.php")
-        } else {
-            config.doc_root.join(rel)
-        };
-        if candidate.is_file() {
-            candidate
-        } else {
-            config.doc_root.join("index.php")
-        }
+    let is_head = req.method == "HEAD";
+    let Some(script_path) = resolve_safe_script(config, &req.path) else {
+        let _ = write_http_response(
+            &mut stream,
+            404,
+            &[("Content-Type".to_string(), "text/plain".to_string())],
+            b"Not Found",
+            is_head,
+        );
+        return;
     };
 
     let Ok(source_bytes) = fs::read(&script_path) else {
@@ -398,6 +482,7 @@ fn handle_connection(mut stream: TcpStream, config: &HttpServerConfig) {
             404,
             &[("Content-Type".to_string(), "text/plain".to_string())],
             b"Not Found",
+            is_head,
         );
         return;
     };
@@ -413,6 +498,7 @@ fn handle_connection(mut stream: TcpStream, config: &HttpServerConfig) {
                 500,
                 &[("Content-Type".to_string(), "text/plain".to_string())],
                 &body,
+                is_head,
             );
             return;
         }
@@ -532,6 +618,7 @@ fn handle_connection(mut stream: TcpStream, config: &HttpServerConfig) {
         }
     };
 
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
     if !headers
         .iter()
         .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
@@ -542,7 +629,7 @@ fn handle_connection(mut stream: TcpStream, config: &HttpServerConfig) {
         ));
     }
 
-    let _ = write_http_response(&mut stream, status, &headers, &body);
+    let _ = write_http_response(&mut stream, status, &headers, &body, is_head);
 }
 
 fn write_http_response(
@@ -550,6 +637,7 @@ fn write_http_response(
     status: u16,
     headers: &[(String, String)],
     body: &[u8],
+    is_head: bool,
 ) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
@@ -563,19 +651,23 @@ fn write_http_response(
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        413 => "Payload Too Large",
         422 => "Unprocessable Entity",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "OK",
     };
-    let mut resp = Vec::with_capacity(256 + body.len());
+    let mut resp = Vec::with_capacity(256 + if is_head { 0 } else { body.len() });
     resp.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
     for (k, v) in headers {
         resp.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
     resp.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
     resp.extend_from_slice(b"Connection: close\r\n\r\n");
-    resp.extend_from_slice(body);
+    if !is_head {
+        resp.extend_from_slice(body);
+    }
     stream.write_all(&resp)?;
     stream.flush()
 }

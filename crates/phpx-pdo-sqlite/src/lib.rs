@@ -157,15 +157,20 @@ impl SqliteConnection {
     /// Execute one or more semicolon-separated SQL statements without bound parameters.
     pub fn exec_batch(&mut self, sql: &str) -> Result<i64, SqliteError> {
         let mut rest = sql.as_bytes();
-        let mut total_changes = 0i64;
+        let mut last_changes = 0i64;
         while !rest.is_empty() {
+            let rest_len = c_int::try_from(rest.len()).map_err(|_| SqliteError {
+                sqlstate: "HY000".to_string(),
+                code: 18,
+                message: "SQL statement exceeds maximum 32-bit length".to_string(),
+            })?;
             let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
             let mut tail: *const c_char = ptr::null();
             let rc = unsafe {
                 sqlite3_prepare_v2(
                     self.db,
                     rest.as_ptr().cast::<c_char>(),
-                    rest.len() as c_int,
+                    rest_len,
                     &mut stmt,
                     &mut tail,
                 )
@@ -181,11 +186,13 @@ impl SqliteConnection {
                     }
                     break s;
                 };
-                unsafe { sqlite3_finalize(stmt) };
                 if step_rc != SQLITE_DONE {
-                    return Err(self.last_error(step_rc));
+                    let err = self.last_error(step_rc);
+                    unsafe { sqlite3_finalize(stmt) };
+                    return Err(err);
                 }
-                total_changes += i64::from(unsafe { sqlite3_changes(self.db) });
+                unsafe { sqlite3_finalize(stmt) };
+                last_changes = i64::from(unsafe { sqlite3_changes(self.db) });
             }
             if tail.is_null() {
                 break;
@@ -196,7 +203,7 @@ impl SqliteConnection {
             }
             rest = &rest[consumed..];
         }
-        Ok(total_changes)
+        Ok(last_changes)
     }
 
     /// Prepare, bind 1-based positional parameters, execute, and collect all rows.
@@ -207,11 +214,16 @@ impl SqliteConnection {
     ) -> Result<SqliteQueryResult, SqliteError> {
         let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
         let bytes = sql.as_bytes();
+        let sql_len = c_int::try_from(bytes.len()).map_err(|_| SqliteError {
+            sqlstate: "HY000".to_string(),
+            code: 18,
+            message: "SQL statement exceeds maximum 32-bit length".to_string(),
+        })?;
         let rc = unsafe {
             sqlite3_prepare_v2(
                 self.db,
                 bytes.as_ptr().cast::<c_char>(),
-                bytes.len() as c_int,
+                sql_len,
                 &mut stmt,
                 ptr::null_mut(),
             )
@@ -229,33 +241,61 @@ impl SqliteConnection {
 
         // Bind positional parameters (1-based).
         for (i, val) in params.iter().enumerate() {
-            let idx = (i + 1) as c_int;
+            let idx = c_int::try_from(i + 1).map_err(|_| {
+                unsafe { sqlite3_finalize(stmt) };
+                SqliteError {
+                    sqlstate: "HY000".to_string(),
+                    code: 25,
+                    message: "Parameter index exceeds 32-bit range".to_string(),
+                }
+            })?;
             let brc = match val {
                 SqliteValue::Null => unsafe { sqlite3_bind_null(stmt, idx) },
                 SqliteValue::Int(n) => unsafe { sqlite3_bind_int64(stmt, idx, *n) },
                 SqliteValue::Float(f) => unsafe { sqlite3_bind_double(stmt, idx, *f) },
-                SqliteValue::Text(b) => unsafe {
-                    sqlite3_bind_text(
-                        stmt,
-                        idx,
-                        b.as_ptr().cast::<c_char>(),
-                        b.len() as c_int,
-                        SQLITE_TRANSIENT,
-                    )
-                },
-                SqliteValue::Blob(b) => unsafe {
-                    sqlite3_bind_blob(
-                        stmt,
-                        idx,
-                        b.as_ptr().cast::<c_void>(),
-                        b.len() as c_int,
-                        SQLITE_TRANSIENT,
-                    )
-                },
+                SqliteValue::Text(b) => {
+                    let blen = c_int::try_from(b.len()).map_err(|_| {
+                        unsafe { sqlite3_finalize(stmt) };
+                        SqliteError {
+                            sqlstate: "HY000".to_string(),
+                            code: 18,
+                            message: "Bound text exceeds maximum 32-bit length".to_string(),
+                        }
+                    })?;
+                    unsafe {
+                        sqlite3_bind_text(
+                            stmt,
+                            idx,
+                            b.as_ptr().cast::<c_char>(),
+                            blen,
+                            SQLITE_TRANSIENT,
+                        )
+                    }
+                }
+                SqliteValue::Blob(b) => {
+                    let blen = c_int::try_from(b.len()).map_err(|_| {
+                        unsafe { sqlite3_finalize(stmt) };
+                        SqliteError {
+                            sqlstate: "HY000".to_string(),
+                            code: 18,
+                            message: "Bound blob exceeds maximum 32-bit length".to_string(),
+                        }
+                    })?;
+                    unsafe {
+                        sqlite3_bind_blob(
+                            stmt,
+                            idx,
+                            b.as_ptr().cast::<c_void>(),
+                            blen,
+                            SQLITE_TRANSIENT,
+                        )
+                    }
+                }
             };
             if brc != SQLITE_OK {
+                let err = self.last_error(brc);
                 unsafe { sqlite3_finalize(stmt) };
-                return Err(self.last_error(brc));
+                return Err(err);
             }
         }
 

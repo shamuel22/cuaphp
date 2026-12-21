@@ -9,8 +9,8 @@ use crate::bytecode::{
 use crate::host::Diagnostic;
 use crate::source::{SourceFile, Span};
 use crate::syntax::ast::{
-    self, AttributeDecl, BinaryOp, CallArgExpr, CallTarget, ClassDecl, ClosureUse, Expr, ExprKind,
-    LValue, LogicalOp, NewTarget, Param, Stmt, StmtKind, UnaryOp,
+    self, AttributeDecl, BinaryOp, CallArgExpr, CallTarget, CastKind, ClassDecl, ClosureUse, Expr,
+    ExprKind, LValue, LogicalOp, NewTarget, Param, Stmt, StmtKind, UnaryOp,
 };
 
 /// Lower an AST into an immutable, verified multi-function/class register-bytecode `Program`.
@@ -920,6 +920,24 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 }
                 Ok(())
             }
+            StmtKind::Global(_) => Ok(()),
+            StmtKind::ConstDecl(items) => {
+                let mark = self.stmt_temps.len();
+                for (name, val_expr) in items {
+                    let fqn = self.prog.qualify_decl_name(name);
+                    let cname = self.prog.add_const(Constant::Bytes(fqn));
+                    let val_r = self.compile_expr(val_expr)?;
+                    self.emit(
+                        Instruction::DefineConst {
+                            name: cname,
+                            val: val_r,
+                        },
+                        self.line(val_expr.span),
+                    );
+                }
+                self.release_temps_since(mark, line);
+                Ok(())
+            }
             StmtKind::FunctionDecl {
                 name,
                 params,
@@ -1360,6 +1378,21 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     UnaryOp::Plus => Instruction::Plus { dst, src },
                     UnaryOp::Neg => Instruction::Neg { dst, src },
                     UnaryOp::Not => Instruction::Not { dst, src },
+                    UnaryOp::BitNot => Instruction::BitNot { dst, src },
+                };
+                self.emit(instr, line);
+                Ok(dst)
+            }
+            ExprKind::Cast { kind, expr: inner } => {
+                let src = self.compile_expr(inner)?;
+                let dst = self.alloc_reg(expr.span)?;
+                let instr = match kind {
+                    CastKind::Int => Instruction::CastInt { dst, src },
+                    CastKind::Float => Instruction::CastFloat { dst, src },
+                    CastKind::String => Instruction::CastString { dst, src },
+                    CastKind::Bool => Instruction::CastBool { dst, src },
+                    CastKind::Array => Instruction::CastArray { dst, src },
+                    CastKind::Object => Instruction::CastObject { dst, src },
                 };
                 self.emit(instr, line);
                 Ok(dst)
@@ -1479,6 +1512,25 @@ impl<'p, 's> FnCompiler<'p, 's> {
             ExprKind::Logical { op, lhs, rhs } => {
                 let dst = self.alloc_reg(expr.span)?;
                 let lreg = self.compile_expr(lhs)?;
+                if *op == LogicalOp::Xor {
+                    let lb = self.alloc_reg(lhs.span)?;
+                    self.emit(Instruction::ToBool { dst: lb, src: lreg }, line);
+                    let rreg = self.compile_expr(rhs)?;
+                    let rb = self.alloc_reg(rhs.span)?;
+                    self.emit(
+                        Instruction::ToBool { dst: rb, src: rreg },
+                        self.line(rhs.span),
+                    );
+                    self.emit(
+                        Instruction::NotIdentical {
+                            dst,
+                            lhs: lb,
+                            rhs: rb,
+                        },
+                        line,
+                    );
+                    return Ok(dst);
+                }
                 self.emit(Instruction::ToBool { dst, src: lreg }, line);
                 let short_jmp = match op {
                     LogicalOp::And => self.emit_placeholder(
@@ -1495,6 +1547,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                         },
                         line,
                     ),
+                    LogicalOp::Xor => unreachable!(),
                 };
                 let rreg = self.compile_expr(rhs)?;
                 self.emit(Instruction::ToBool { dst, src: rreg }, self.line(rhs.span));
@@ -1566,6 +1619,87 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 );
                 let r_reg = self.compile_expr(rhs)?;
                 self.emit(Instruction::Move { dst, src: r_reg }, self.line(rhs.span));
+                let end = self.current_pc();
+                self.patch_jump(jmp_done, end);
+                Ok(dst)
+            }
+            ExprKind::CoalesceAssign { target, value } => {
+                // Desugar `$t ??= $v` cleanly via suppressed read + conditional assign.
+                let read_expr = match target {
+                    LValue::Var(n) => Expr {
+                        kind: ExprKind::Variable(n.clone()),
+                        span: expr.span,
+                    },
+                    LValue::Property { object, name } => Expr {
+                        kind: ExprKind::PropertyFetch {
+                            object: object.clone(),
+                            name: name.clone(),
+                        },
+                        span: expr.span,
+                    },
+                    LValue::StaticProperty { class_name, name } => Expr {
+                        kind: ExprKind::StaticPropertyFetch {
+                            class_name: class_name.clone(),
+                            name: name.clone(),
+                        },
+                        span: expr.span,
+                    },
+                    LValue::Index { base, keys, .. } => {
+                        let mut cur = Expr {
+                            kind: ExprKind::Variable(base.clone()),
+                            span: expr.span,
+                        };
+                        for k in keys {
+                            cur = Expr {
+                                kind: ExprKind::Index {
+                                    target: Box::new(cur),
+                                    key: Some(Box::new(k.clone())),
+                                },
+                                span: expr.span,
+                            };
+                        }
+                        cur
+                    }
+                };
+                let dst = self.alloc_reg(expr.span)?;
+                self.emit(Instruction::PushSuppress, line);
+                let cur_reg = self.compile_expr(&read_expr)?;
+                self.emit(Instruction::PopSuppress, line);
+                let null_c = self.prog.add_const(Constant::Null);
+                let null_r = self.alloc_reg(expr.span)?;
+                self.emit(
+                    Instruction::LoadConst {
+                        dst: null_r,
+                        constant: null_c,
+                    },
+                    line,
+                );
+                let not_null = self.alloc_reg(expr.span)?;
+                self.emit(
+                    Instruction::NotIdentical {
+                        dst: not_null,
+                        lhs: cur_reg,
+                        rhs: null_r,
+                    },
+                    line,
+                );
+                self.emit(Instruction::Move { dst, src: cur_reg }, line);
+                let jmp_done = self.emit_placeholder(
+                    Instruction::JumpIfTrue {
+                        cond: not_null,
+                        target: 0,
+                    },
+                    line,
+                );
+                let assign_expr = Expr {
+                    kind: ExprKind::Assign {
+                        target: target.clone(),
+                        value: value.clone(),
+                    },
+                    span: expr.span,
+                };
+                let assigned = self.compile_expr(&assign_expr)?;
+                self.emit(Instruction::Move { dst, src: assigned }, line);
                 let end = self.current_pc();
                 self.patch_jump(jmp_done, end);
                 Ok(dst)
@@ -2312,6 +2446,13 @@ fn binary_instr(op: BinaryOp, dst: Reg, lhs: Reg, rhs: Reg) -> Instruction {
         BinaryOp::Mul => Instruction::Mul { dst, lhs, rhs },
         BinaryOp::Div => Instruction::Div { dst, lhs, rhs },
         BinaryOp::Mod => Instruction::Mod { dst, lhs, rhs },
+        BinaryOp::Pow => Instruction::Pow { dst, lhs, rhs },
+        BinaryOp::BitAnd => Instruction::BitAnd { dst, lhs, rhs },
+        BinaryOp::BitOr => Instruction::BitOr { dst, lhs, rhs },
+        BinaryOp::BitXor => Instruction::BitXor { dst, lhs, rhs },
+        BinaryOp::ShiftLeft => Instruction::ShiftLeft { dst, lhs, rhs },
+        BinaryOp::ShiftRight => Instruction::ShiftRight { dst, lhs, rhs },
+        BinaryOp::Spaceship => Instruction::Spaceship { dst, lhs, rhs },
         BinaryOp::Concat => Instruction::Concat { dst, lhs, rhs },
         BinaryOp::Eq => Instruction::Eq { dst, lhs, rhs },
         BinaryOp::Neq => Instruction::Neq { dst, lhs, rhs },
@@ -2363,6 +2504,7 @@ fn collect_free_vars(expr: &Expr, bound: &HashSet<Vec<u8>>, out: &mut Vec<Vec<u8
         ExprKind::Clone(inner)
         | ExprKind::InstanceOf { expr: inner, .. }
         | ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Cast { expr: inner, .. }
         | ExprKind::Empty(inner)
         | ExprKind::ErrorSuppress(inner)
         | ExprKind::Include { path: inner, .. } => collect_free_vars(inner, bound, out),
@@ -2409,7 +2551,9 @@ fn collect_free_vars(expr: &Expr, bound: &HashSet<Vec<u8>>, out: &mut Vec<Vec<u8
                 collect_free_vars(&a.value, bound, out);
             }
         }
-        ExprKind::Assign { target, value } | ExprKind::CompoundAssign { target, value, .. } => {
+        ExprKind::Assign { target, value }
+        | ExprKind::CompoundAssign { target, value, .. }
+        | ExprKind::CoalesceAssign { target, value } => {
             collect_lvalue_vars(target, bound, out);
             collect_free_vars(value, bound, out);
         }

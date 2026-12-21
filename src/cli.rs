@@ -65,7 +65,7 @@ where
                 return 0;
             }
             "-m" => {
-                let mods = b"[PHP Modules]\nCore\njson\nPDO\npdo_pgsql\npdo_sqlite\nReflection\nsession\nSPL\nstandard\n\n[Zend Modules]\n\n";
+                let mods = b"[PHP Modules]\nCore\nctype\ndate\ndom\nfileinfo\nfilter\nhash\njson\nmbstring\npcre\nPDO\npdo_pgsql\npdo_sqlite\nReflection\nsession\nSPL\nstandard\ntokenizer\nxml\nzlib\n\n[Zend Modules]\n\n";
                 let _ = host.write_stdout(mods);
                 return 0;
             }
