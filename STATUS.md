@@ -2,9 +2,9 @@
 
 ## Resume Context
 
-- **Active milestone:** Claude Opus audit P0 and high-impact P1 fixes complete — next: **remaining engine contracts (user classes extending `Exception`, `include` scope sharing, destructuring) & H7**
+- **Active milestone:** All Opus audit P0/P1 & remaining engine/PDO contracts closed — ready for **H7 (Maintainable Service, Isolation, Budgets & Resilience)** and **Tier 1 Ecosystem Extensions (`ext-openssl`, `ext-curl`, `ext-phar`, `ext-zip`, `pdo_mysql`, `ext-bcmath`)**
 - **Session date:** 2026-12-21
-- **Last verified commit:** merged `main` (`phpinfo()` + Claude Opus 5.6 P0/P1 audit fixes from `2e81d73`)
+- **Last verified commit:** `main` (remaining engine & PDO contracts closed: `Exception` subclasses, shared `include` scope + `global`, destructuring, `...$args`, `$this->items[] = $x`, user `Iterator` in `foreach`, `PDOStatement::bindParam()` by-ref, PostgreSQL SCRAM-SHA-256 + TLS via `crates/phpx-openssl`)
 - **What works (with evidence):**
   - **20 honest built-in PHP modules (`phpx -m`):** `Core`, `ctype`, `date`, `dom`, `fileinfo`, `filter`, `hash`, `json`, `mbstring`, `pcre` (`libpcre2-8`), `PDO`, `pdo_pgsql` (safe-Rust wire v3.0), `pdo_sqlite` (`libsqlite3`), `Reflection`, `session`, `SPL`, `standard`, `tokenizer`, `xml`, `zlib` (`libz`).
   - **Engine hooks & modern syntax:** `static function`/`static fn`, casts `(int)`/`(float)`/`(string)`/`(bool)`/`(array)`/`(object)`, bitwise ops (`&`, `|`, `^`, `~`, `<<`, `>>`), `**`, `<=>`, `?:`, `??=`, heredoc/nowdoc, hex/bin/oct/sci numbers, shebang `#!`, `<?=`, `const`, `ob_start`/`ob_get_clean`, `ArrayAccess`, `Countable`, `__toString()`, `JsonSerializable`, `__invoke()`, `IteratorAggregate`.
@@ -17,12 +17,12 @@
     - `json_encode` visibility filtering (never leaks `private`/`protected` properties), static method visibility enforcement, array copy refcount-1 alias unwrapping, `InvalidArgumentException` -> `LogicException` hierarchy, and `str_repeat`/`range` allocation bounds.
   - **Built-in `phpinfo()`:** CLI plain-text and HTTP HTML renderer (`src/phpinfo.rs`, `examples/phpinfo/index.php`, `tests/phpinfo.rs`) with `INFO_*` constants, output buffering support, embedded PHPX logo, and strict HTML escaping on live superglobals.
   - **Opus 5.6 audit P0/P1 round:** see the `Fixed` section of `CHANGELOG.md`; 25 regression tests in `tests/h7_opus_audit_p1.rs` (zero-leak heap checks + PHP 8.5 golden outputs).
-  - **Verification:** `71/71` Rust workspace tests PASS (release), `20/20` Stage 4 differential PASS, `10/10` official `php-src/run-tests.php` PASS, `10/10` HTTP/PDO Invoice parity vs PHP `8.5.14` PASS, and all `5/5` Brief §8 Invoice scenarios PASS on SQLite & real PostgreSQL 18.
-- **Next atomic objective (Opus P1 + Composer/Laravel boot):**
-  1. Allow user classes to extend `Exception` and other built-in classes.
-  2. Share variable scope with `include`/`require`; support `global $x`, array destructuring, argument unpacking, `$this->items[] = $x`, and user `Iterator` objects in `foreach`.
-  3. Bind `PDOStatement::bindParam()` by reference; add TLS and SCRAM to the PostgreSQL driver.
-  4. Run differential + HTTP parity suites in GitHub Actions CI.
+  - **Remaining engine & PDO contracts closed (`tests/h7_remaining_contracts.rs`):** user classes extending `Exception`/`RuntimeException` (custom constructors + `parent::__construct`, `instanceof`, `previous` chaining, callbacks, `Generator::throw()`), shared variable scope in `include`/`require` (including `$this`) + `global $x`, array destructuring (`[$a, $b] = ...`, `list(...)`, keyed, skipped, nested), argument unpacking (`...$args` across functions, methods, constructors, built-ins, named keys, generators), property array append & nested writes (`$this->items[] = $x`, `$obj->map['k'][] = $v`), user `Iterator`/`IteratorAggregate` in `foreach`, `PDOStatement::bindParam()` by reference, and real PostgreSQL SCRAM-SHA-256 + TLS (`sslmode=require`/`verify-ca`/`verify-full` via audited `crates/phpx-openssl`).
+  - **Verification:** `78/78` Rust workspace tests PASS (release), `20/20` Stage 4 differential PASS, `10/10` official `php-src/run-tests.php` PASS, `10/10` HTTP/PDO Invoice parity vs PHP `8.5.14` PASS, real PostgreSQL 18 TLS + SCRAM-SHA-256 PASS, and all `5/5` Brief §8 Invoice scenarios PASS on SQLite & real PostgreSQL 18.
+- **Next atomic objective (H7 & Tier 1 ecosystem):**
+  1. Execute **H7** (supervisor + worker architecture, independent resource budgets, restricted capability profile, mandatory **A -> B -> A** cross-request isolation suite, Tokio async I/O reactor, and queue worker soak).
+  2. Expand official `php-src/run-tests.php` parity (`tests/lang/`, `ext/standard/`, `ext/spl/`) and implement Tier 1 adoption extensions (`ext-openssl`, `ext-curl`, `ext-phar`, `ext-zip`, `pdo_mysql`, `ext-bcmath`).
+  3. Run differential + HTTP parity suites in GitHub Actions CI.
 - **Exact reproduction command (from repo root):**
   ```bash
   cargo fmt --all -- --check && \

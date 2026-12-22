@@ -3,13 +3,16 @@
 //! - Real PostgreSQL (via pure safe-Rust `pdo_pgsql` v3.0 wire protocol)
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use phpx_pdo_sqlite::{SqliteConnection, SqliteError, SqliteValue};
 
 use crate::bytecode::{CallSpec, UnitId};
-use crate::heap::{ArrayKey, ExceptionObject, NativeHandle, ObjectId, ObjectInstance, PhpArray};
+use crate::heap::{
+    ArrayKey, ExceptionObject, NativeHandle, ObjectId, ObjectInstance, PhpArray, RefId,
+};
 use crate::host::Host;
-use crate::pdo_pgsql::{PgConnection, PgError, PgValue};
+use crate::pdo_pgsql::{PgConnection, PgError, PgSslMode, PgTlsOptions, PgValue};
 use crate::stdlib::BuiltinOutcome;
 use crate::value::{Value, given_type_name};
 use crate::vm::{CallFrame, Vm};
@@ -152,24 +155,6 @@ impl From<PgError> for DbError {
     }
 }
 
-/// Reject `sslmode` values that promise an encrypted connection: this client has no TLS, and
-/// connecting anyway would send credentials in cleartext.
-fn check_pg_sslmode(mode: &str) -> Result<(), DbError> {
-    match mode {
-        "disable" | "allow" | "prefer" => Ok(()),
-        "require" | "verify-ca" | "verify-full" => Err(DbError::new(
-            "08006",
-            format!(
-                "SQLSTATE[08006] [7] sslmode={mode} requires TLS, which this PostgreSQL driver does not support"
-            ),
-        )),
-        other => Err(DbError::new(
-            "08006",
-            format!("SQLSTATE[08006] [7] invalid sslmode value: \"{other}\""),
-        )),
-    }
-}
-
 pub(crate) struct QueryRows {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<DbValue>>,
@@ -301,11 +286,17 @@ impl PdoBackend {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum BoundParam {
+    Value(DbValue),
+    Ref(RefId),
+}
+
 pub(crate) struct PdoStmtState {
     pub conn_id: i64,
     pub sql: String,
-    pub positional_binds: HashMap<usize, DbValue>,
-    pub named_binds: HashMap<String, DbValue>,
+    pub positional_binds: HashMap<usize, BoundParam>,
+    pub named_binds: HashMap<String, BoundParam>,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<DbValue>>,
     pub cursor: usize,
@@ -335,9 +326,28 @@ pub(crate) struct PdoRegistry {
 }
 
 impl PdoRegistry {
-    pub fn clear(&mut self) {
+    pub fn collect_roots(&self, out: &mut Vec<Value>) {
+        for st in self.statements.values() {
+            for bp in st.positional_binds.values().chain(st.named_binds.values()) {
+                if let BoundParam::Ref(rid) = bp {
+                    out.push(Value::Ref(*rid));
+                }
+            }
+        }
+    }
+
+    pub fn clear_returning_refs(&mut self) -> Vec<RefId> {
+        let mut refs = Vec::new();
+        for st in self.statements.values() {
+            for bp in st.positional_binds.values().chain(st.named_binds.values()) {
+                if let BoundParam::Ref(rid) = bp {
+                    refs.push(*rid);
+                }
+            }
+        }
         self.statements.clear();
         self.connections.clear();
+        refs
     }
 
     fn add_conn(&mut self, conn: PdoConn) -> i64 {
@@ -372,10 +382,21 @@ impl PdoRegistry {
         }
     }
 
-    pub fn release_statement(&mut self, id: i64) {
+    pub fn release_statement_returning_refs(&mut self, id: i64) -> Vec<RefId> {
+        let mut refs = Vec::new();
         if let Some(stmt) = self.statements.remove(&id) {
+            for bp in stmt
+                .positional_binds
+                .values()
+                .chain(stmt.named_binds.values())
+            {
+                if let BoundParam::Ref(rid) = bp {
+                    refs.push(*rid);
+                }
+            }
             self.release_connection(stmt.conn_id);
         }
+        refs
     }
 }
 
@@ -708,40 +729,73 @@ impl Vm {
 
         match mlower {
             b"bindvalue" | b"bindparam" => {
+                let is_param = mlower == b"bindparam";
                 let Some(p_arg) = spec.args.first() else {
                     return BuiltinOutcome::Value(Value::Bool(false));
                 };
                 let key_val = self.read_deref(frames, p_arg.reg);
-                let val_php = spec
-                    .args
-                    .get(1)
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let db_val = DbValue::from_php(&val_php, &self.heap);
+                let bound = if is_param {
+                    let Some(src_slot) = spec.args.get(1).and_then(|a| a.ref_slot) else {
+                        self.heap.release_value(&key_val);
+                        return BuiltinOutcome::Throw(self.alloc_exc(
+                            b"Error",
+                            "PDOStatement::bindParam(): Argument #2 ($var) cannot be passed by reference"
+                                .to_string(),
+                            unit_id,
+                            line,
+                        ));
+                    };
+                    let rid = self.ensure_var_ref(frames, src_slot);
+                    self.heap.retain_ref(rid);
+                    BoundParam::Ref(rid)
+                } else {
+                    let val_php = spec
+                        .args
+                        .get(1)
+                        .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
+                    let db_val = DbValue::from_php(&val_php, &self.heap);
+                    self.heap.release_value(&val_php);
+                    BoundParam::Value(db_val)
+                };
                 let mut bad_index = false;
+                let mut replaced_ref: Option<RefId> = None;
                 if let Some(st) = self.pdo.statements.get_mut(&stmt_id) {
                     match &key_val {
                         Value::Int(n) => match usize::try_from(*n) {
                             Ok(idx) if idx > 0 => {
-                                st.positional_binds.insert(idx, db_val);
+                                if let Some(BoundParam::Ref(old_r)) =
+                                    st.positional_binds.insert(idx, bound)
+                                {
+                                    replaced_ref = Some(old_r);
+                                }
                             }
-                            _ => bad_index = true,
+                            _ => {
+                                bad_index = true;
+                                if let BoundParam::Ref(r) = bound {
+                                    replaced_ref = Some(r);
+                                }
+                            }
                         },
                         _ => {
                             let s = String::from_utf8_lossy(&key_val.to_echo_bytes(&self.heap))
                                 .into_owned();
                             let normalized = s.strip_prefix(':').unwrap_or(&s).to_string();
-                            st.named_binds.insert(normalized, db_val);
+                            if let Some(BoundParam::Ref(old_r)) =
+                                st.named_binds.insert(normalized, bound)
+                            {
+                                replaced_ref = Some(old_r);
+                            }
                         }
                     }
+                } else if let BoundParam::Ref(r) = bound {
+                    replaced_ref = Some(r);
+                }
+                if let Some(r) = replaced_ref {
+                    self.heap.release_ref(r);
                 }
                 self.heap.release_value(&key_val);
-                self.heap.release_value(&val_php);
                 if bad_index {
-                    let func = if mlower == b"bindvalue" {
-                        "bindValue"
-                    } else {
-                        "bindParam"
-                    };
+                    let func = if is_param { "bindParam" } else { "bindValue" };
                     let msg = format!(
                         "PDOStatement::{func}(): Argument #1 ($param) must be greater than or equal to 1"
                     );
@@ -762,7 +816,7 @@ impl Vm {
                         let mut positional = HashMap::new();
                         let mut named = HashMap::new();
                         for (k, v) in self.heap.array(aid).raw_entries().iter().flatten() {
-                            let bound = DbValue::from_php(v, &self.heap);
+                            let bound = BoundParam::Value(DbValue::from_php(v, &self.heap));
                             match k {
                                 ArrayKey::Bytes(b) => {
                                     let s = String::from_utf8_lossy(b);
@@ -775,9 +829,18 @@ impl Vm {
                                 }
                             }
                         }
+                        let mut old_refs = Vec::new();
                         if let Some(st) = self.pdo.statements.get_mut(&stmt_id) {
+                            for bp in st.positional_binds.values().chain(st.named_binds.values()) {
+                                if let BoundParam::Ref(r) = bp {
+                                    old_refs.push(*r);
+                                }
+                            }
                             st.positional_binds = positional;
                             st.named_binds = named;
+                        }
+                        for r in old_refs {
+                            self.heap.release_ref(r);
                         }
                     }
                     self.heap.release_value(&av);
@@ -796,8 +859,34 @@ impl Vm {
                     .get(&conn_id)
                     .is_some_and(|c| c.backend.is_postgres());
                 let st = &self.pdo.statements[&stmt_id];
+                let resolved_pos: HashMap<usize, DbValue> = st
+                    .positional_binds
+                    .iter()
+                    .map(|(&idx, bp)| {
+                        let dv = match bp {
+                            BoundParam::Value(v) => v.clone(),
+                            BoundParam::Ref(rid) => {
+                                DbValue::from_php(self.heap.ref_val(*rid), &self.heap)
+                            }
+                        };
+                        (idx, dv)
+                    })
+                    .collect();
+                let resolved_named: HashMap<String, DbValue> = st
+                    .named_binds
+                    .iter()
+                    .map(|(k, bp)| {
+                        let dv = match bp {
+                            BoundParam::Value(v) => v.clone(),
+                            BoundParam::Ref(rid) => {
+                                DbValue::from_php(self.heap.ref_val(*rid), &self.heap)
+                            }
+                        };
+                        (k.clone(), dv)
+                    })
+                    .collect();
                 let rewritten =
-                    rewrite_sql_placeholders(&st.sql, is_pg, &st.positional_binds, &st.named_binds);
+                    rewrite_sql_placeholders(&st.sql, is_pg, &resolved_pos, &resolved_named);
                 let (sql, params) = match rewritten {
                     Ok(pair) => pair,
                     Err(e) => return self.pdo_fail(&call, e, host),
@@ -1082,6 +1171,10 @@ fn open_backend(dsn: &str, user: String, pass: String) -> Result<PdoBackend, DbE
     let mut eff_pass = pass;
     // libpq's default would try TLS first; `prefer` also permits plaintext.
     let mut sslmode = std::env::var("PGSSLMODE").unwrap_or_else(|_| "prefer".to_string());
+    let mut sslrootcert: Option<PathBuf> = std::env::var("PGSSLROOTCERT")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
     // Parameters may be separated by semicolons or, as in libpq conninfo strings, by spaces.
     for part in rest.split([';', ' ']) {
         let Some((k, v)) = part.trim().split_once('=') else {
@@ -1102,14 +1195,25 @@ fn open_backend(dsn: &str, user: String, pass: String) -> Result<PdoBackend, DbE
             "user" if eff_user.is_empty() => eff_user = v.to_string(),
             "password" if eff_pass.is_empty() => eff_pass = v.to_string(),
             "sslmode" => sslmode = v.trim_matches('\'').to_ascii_lowercase(),
+            "sslrootcert" => {
+                let p = v.trim_matches('\'');
+                if !p.is_empty() {
+                    sslrootcert = Some(PathBuf::from(p));
+                }
+            }
             _ => {}
         }
     }
-    check_pg_sslmode(&sslmode)?;
+    let parsed_mode = PgSslMode::parse(&sslmode)?;
+    let tls_opts = PgTlsOptions {
+        mode: parsed_mode,
+        root_cert: sslrootcert,
+    };
     if eff_user.is_empty() {
         eff_user = std::env::var("USER").unwrap_or_else(|_| "postgres".to_string());
     }
-    let conn = PgConnection::connect(&host, port, &eff_user, &eff_pass, &dbname)?;
+    let conn =
+        PgConnection::connect_with_tls(&host, port, &eff_user, &eff_pass, &dbname, &tls_opts)?;
     Ok(PdoBackend::Postgres(conn))
 }
 

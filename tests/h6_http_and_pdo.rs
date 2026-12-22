@@ -323,9 +323,18 @@ fn pgsql_commit_drop_reports_uncertain_08006_and_never_retries() {
         // Read StartupMessage: 4-byte length + rest
         let mut len_buf = [0u8; 4];
         s.read_exact(&mut len_buf).unwrap();
-        let len = i32::from_be_bytes(len_buf) as usize;
+        let mut len = i32::from_be_bytes(len_buf) as usize;
         let mut rest = vec![0u8; len - 4];
         s.read_exact(&mut rest).unwrap();
+        // If client sent PostgreSQL SSLRequest (code 80877103), reply 'N' and read StartupMessage.
+        if len == 8 && rest == 80_877_103i32.to_be_bytes() {
+            s.write_all(b"N").unwrap();
+            s.flush().unwrap();
+            s.read_exact(&mut len_buf).unwrap();
+            len = i32::from_be_bytes(len_buf) as usize;
+            rest = vec![0u8; len - 4];
+            s.read_exact(&mut rest).unwrap();
+        }
 
         // Send AuthenticationOk ('R', len=8, 0) + ReadyForQuery ('Z', len=5, 'I')
         s.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0]).unwrap();

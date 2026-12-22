@@ -1,15 +1,97 @@
 //! Pure safe-Rust PostgreSQL v3.0 wire protocol client (`#![forbid(unsafe_code)]`).
 //!
-//! Connects directly over TCP to a real PostgreSQL server, supporting:
-//! - Startup handshake (trust & cleartext password auth)
+//! Connects directly over TCP (with optional TLS via audited `phpx-openssl`) to a real PostgreSQL
+//! server, supporting:
+//! - Startup handshake (trust, cleartext password, MD5, and pure safe-Rust SCRAM-SHA-256 auth)
+//! - TLS negotiation (`sslmode=disable|allow|prefer|require|verify-ca|verify-full`, `sslrootcert`)
 //! - Extended Query Protocol (`Parse` + `Bind` + `Describe` + `Execute` + `Sync`)
 //! - Simple Query Protocol (`BEGIN`, `COMMIT`, `ROLLBACK`, DDL batches)
 //! - Exact SQLSTATE extraction (e.g. `23505` unique violation, `40001` serialization)
 //! - Explicit uncertain-COMMIT reporting (`SQLSTATE 08006`) without automatic retry
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::path::PathBuf;
 use std::time::Duration;
+
+use phpx_openssl::{TlsStream, VerifyMode};
+
+use crate::ext_hash::{
+    base64_decode, base64_encode, hmac_algo, md5, os_random_bytes, sha256, to_hex,
+};
+
+/// PostgreSQL SSL negotiation mode (matches libpq `sslmode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PgSslMode {
+    Disable,
+    Allow,
+    Prefer,
+    Require,
+    VerifyCa,
+    VerifyFull,
+}
+
+impl PgSslMode {
+    pub fn parse(mode: &str) -> Result<Self, PgError> {
+        match mode {
+            "disable" => Ok(Self::Disable),
+            "allow" => Ok(Self::Allow),
+            "prefer" => Ok(Self::Prefer),
+            "require" => Ok(Self::Require),
+            "verify-ca" => Ok(Self::VerifyCa),
+            "verify-full" => Ok(Self::VerifyFull),
+            other => Err(PgError::new(
+                "08006",
+                format!("invalid sslmode value: \"{other}\""),
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PgTlsOptions {
+    pub mode: PgSslMode,
+    pub root_cert: Option<PathBuf>,
+}
+
+impl Default for PgTlsOptions {
+    fn default() -> Self {
+        Self {
+            mode: PgSslMode::Prefer,
+            root_cert: None,
+        }
+    }
+}
+
+enum PgStream {
+    Plain(TcpStream),
+    Tls(TlsStream),
+}
+
+impl Read for PgStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.read(buf),
+            Self::Tls(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for PgStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(s) => s.write(buf),
+            Self::Tls(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(s) => s.flush(),
+            Self::Tls(s) => s.flush(),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PgValue {
@@ -79,7 +161,7 @@ pub struct PgQueryResult {
 }
 
 pub struct PgConnection {
-    stream: TcpStream,
+    stream: PgStream,
     in_tx: bool,
     dead: bool,
 }
@@ -92,17 +174,30 @@ impl PgConnection {
         password: &str,
         dbname: &str,
     ) -> Result<Self, PgError> {
+        Self::connect_with_tls(host, port, user, password, dbname, &PgTlsOptions::default())
+    }
+
+    pub fn connect_with_tls(
+        host: &str,
+        port: u16,
+        user: &str,
+        password: &str,
+        dbname: &str,
+        tls: &PgTlsOptions,
+    ) -> Result<Self, PgError> {
         reject_nul("User name", user)?;
         reject_nul("Password", password)?;
         reject_nul("Database name", dbname)?;
         let addr = format!("{host}:{port}");
-        let mut stream = TcpStream::connect(&addr).map_err(|e| PgError {
+        let tcp = TcpStream::connect(&addr).map_err(|e| PgError {
             sqlstate: "08006".to_string(),
             message: format!("PostgreSQL connect failed ({addr}): {e}"),
             uncertain_commit: false,
         })?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
+
+        let mut stream = negotiate_pg_tls(tcp, host, tls)?;
 
         // StartupMessage: Int32(len) + Int32(196608 = v3.0) + key\0val\0... + \0
         let mut body = Vec::new();
@@ -135,6 +230,8 @@ impl PgConnection {
             dead: false,
         };
 
+        let mut scram: Option<ScramState> = None;
+
         // Authentication & startup response loop until ReadyForQuery ('Z')
         loop {
             let (tag, payload) = conn.read_message(false)?;
@@ -157,12 +254,68 @@ impl PgConnection {
                             pw.push(0);
                             conn.write_message(b'p', &pw, false)?;
                         }
+                        5 => {
+                            // AuthenticationMD5Password: 4-byte salt follows
+                            if payload.len() < 8 {
+                                return Err(PgError::new("08P01", "Malformed MD5 auth challenge"));
+                            }
+                            let salt = &payload[4..8];
+                            let mut inner_in = Vec::with_capacity(password.len() + user.len());
+                            inner_in.extend_from_slice(password.as_bytes());
+                            inner_in.extend_from_slice(user.as_bytes());
+                            let inner_hex = to_hex(&md5(&inner_in));
+                            let mut outer_in = Vec::with_capacity(inner_hex.len() + 4);
+                            outer_in.extend_from_slice(&inner_hex);
+                            outer_in.extend_from_slice(salt);
+                            let mut resp = b"md5".to_vec();
+                            resp.extend_from_slice(&to_hex(&md5(&outer_in)));
+                            resp.push(0);
+                            conn.write_message(b'p', &resp, false)?;
+                        }
+                        10 => {
+                            // AuthenticationSASL: NUL-separated list of mechanisms
+                            let mechs = &payload[4..];
+                            let supports_scram =
+                                mechs.split(|&b| b == 0).any(|m| m == b"SCRAM-SHA-256");
+                            if !supports_scram {
+                                return Err(PgError::new(
+                                    "08004",
+                                    "PostgreSQL server offered no supported SASL mechanism (SCRAM-SHA-256 required)",
+                                ));
+                            }
+                            let (state, initial_msg) = ScramState::start()?;
+                            scram = Some(state);
+                            let mut resp = Vec::new();
+                            resp.extend_from_slice(b"SCRAM-SHA-256\0");
+                            resp.extend_from_slice(&wire_i32(initial_msg.len())?);
+                            resp.extend_from_slice(&initial_msg);
+                            conn.write_message(b'p', &resp, false)?;
+                        }
+                        11 => {
+                            // AuthenticationSASLContinue
+                            let Some(st) = scram.as_mut() else {
+                                return Err(PgError::new(
+                                    "08P01",
+                                    "Unexpected AuthenticationSASLContinue",
+                                ));
+                            };
+                            let client_final = st.handle_server_first(&payload[4..], password)?;
+                            conn.write_message(b'p', &client_final, false)?;
+                        }
+                        12 => {
+                            // AuthenticationSASLFinal
+                            let Some(st) = scram.take() else {
+                                return Err(PgError::new(
+                                    "08P01",
+                                    "Unexpected AuthenticationSASLFinal",
+                                ));
+                            };
+                            st.verify_server_final(&payload[4..])?;
+                        }
                         other => {
                             return Err(PgError {
                                 sqlstate: "08004".to_string(),
-                                message: format!(
-                                    "Unsupported PostgreSQL auth method code {other} (use trust or password auth)"
-                                ),
+                                message: format!("Unsupported PostgreSQL auth method code {other}"),
                                 uncertain_commit: false,
                             });
                         }
@@ -485,6 +638,178 @@ fn push_msg(out: &mut Vec<u8>, tag: u8, payload: &[u8]) -> Result<(), PgError> {
     out.extend_from_slice(&len);
     out.extend_from_slice(payload);
     Ok(())
+}
+
+fn negotiate_pg_tls(
+    mut tcp: TcpStream,
+    host: &str,
+    tls: &PgTlsOptions,
+) -> Result<PgStream, PgError> {
+    match tls.mode {
+        PgSslMode::Disable => return Ok(PgStream::Plain(tcp)),
+        PgSslMode::Allow => return Ok(PgStream::Plain(tcp)),
+        PgSslMode::Prefer | PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull => {}
+    }
+
+    // PostgreSQL SSLRequest: Int32(8) + Int32(80877103 = 1234.5679)
+    let mut ssl_req = [0u8; 8];
+    ssl_req[0..4].copy_from_slice(&8i32.to_be_bytes());
+    ssl_req[4..8].copy_from_slice(&80_877_103i32.to_be_bytes());
+    tcp.write_all(&ssl_req)
+        .and_then(|()| tcp.flush())
+        .map_err(|e| PgError::new("08006", format!("PostgreSQL SSLRequest write failed: {e}")))?;
+
+    let mut reply = [0u8; 1];
+    tcp.read_exact(&mut reply)
+        .map_err(|e| PgError::new("08006", format!("PostgreSQL SSLRequest read failed: {e}")))?;
+
+    match reply[0] {
+        b'S' => {
+            let verify = match tls.mode {
+                PgSslMode::VerifyCa => VerifyMode::VerifyCa,
+                PgSslMode::VerifyFull => VerifyMode::VerifyFull,
+                _ => VerifyMode::None,
+            };
+            let tls_stream = TlsStream::connect(tcp, host, verify, tls.root_cert.as_deref())
+                .map_err(|e| {
+                    PgError::new("08006", format!("PostgreSQL TLS failed: {}", e.message))
+                })?;
+            Ok(PgStream::Tls(tls_stream))
+        }
+        b'N' => {
+            if matches!(tls.mode, PgSslMode::Prefer) {
+                Ok(PgStream::Plain(tcp))
+            } else {
+                Err(PgError::new(
+                    "08006",
+                    "PostgreSQL server does not support SSL, but sslmode requires TLS",
+                ))
+            }
+        }
+        other => Err(PgError::new(
+            "08P01",
+            format!("Unexpected PostgreSQL SSLRequest response byte: {other:#x}"),
+        )),
+    }
+}
+
+struct ScramState {
+    client_nonce: String,
+    client_first_bare: String,
+    expected_server_sig: Vec<u8>,
+}
+
+impl ScramState {
+    fn start() -> Result<(Self, Vec<u8>), PgError> {
+        let rand = os_random_bytes(18)
+            .map_err(|e| PgError::new("08006", format!("SCRAM CSPRNG failed: {e}")))?;
+        let client_nonce = String::from_utf8(base64_encode(&rand))
+            .map_err(|_| PgError::new("08006", "SCRAM nonce encoding failed"))?;
+        let client_first_bare = format!("n=,r={client_nonce}");
+        let client_first_msg = format!("n,,{client_first_bare}");
+        Ok((
+            Self {
+                client_nonce,
+                client_first_bare,
+                expected_server_sig: Vec::new(),
+            },
+            client_first_msg.into_bytes(),
+        ))
+    }
+
+    fn handle_server_first(
+        &mut self,
+        server_first_bytes: &[u8],
+        password: &str,
+    ) -> Result<Vec<u8>, PgError> {
+        let server_first = std::str::from_utf8(server_first_bytes)
+            .map_err(|_| PgError::new("08P01", "Invalid UTF-8 in SCRAM server-first-message"))?;
+        let mut full_nonce: Option<&str> = None;
+        let mut salt_b64: Option<&str> = None;
+        let mut iterations: Option<u32> = None;
+        for part in server_first.split(',') {
+            if let Some(v) = part.strip_prefix("r=") {
+                full_nonce = Some(v);
+            } else if let Some(v) = part.strip_prefix("s=") {
+                salt_b64 = Some(v);
+            } else if let Some(v) = part.strip_prefix("i=") {
+                iterations = v.parse::<u32>().ok();
+            }
+        }
+        let full_nonce = full_nonce
+            .filter(|n| n.starts_with(&self.client_nonce) && n.len() > self.client_nonce.len())
+            .ok_or_else(|| PgError::new("08P01", "Invalid or mismatched SCRAM server nonce"))?;
+        let salt = salt_b64
+            .and_then(|s| base64_decode(s.as_bytes()))
+            .ok_or_else(|| PgError::new("08P01", "Invalid SCRAM salt"))?;
+        let iterations = iterations
+            .filter(|&i| (1..=1_000_000).contains(&i))
+            .ok_or_else(|| PgError::new("08P01", "Invalid SCRAM iteration count"))?;
+
+        let salted_password = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iterations);
+        let client_key = hmac_sha256(&salted_password, b"Client Key");
+        let stored_key = sha256(&client_key);
+        let client_final_no_proof = format!("c=biws,r={full_nonce}");
+        let auth_message = format!(
+            "{},{},{}",
+            self.client_first_bare, server_first, client_final_no_proof
+        );
+        let client_sig = hmac_sha256(&stored_key, auth_message.as_bytes());
+        let mut client_proof = [0u8; 32];
+        for i in 0..32 {
+            client_proof[i] = client_key[i] ^ client_sig[i];
+        }
+        let server_key = hmac_sha256(&salted_password, b"Server Key");
+        self.expected_server_sig = hmac_sha256(&server_key, auth_message.as_bytes()).to_vec();
+
+        let proof_b64 = String::from_utf8(base64_encode(&client_proof))
+            .map_err(|_| PgError::new("08006", "SCRAM proof encoding failed"))?;
+        Ok(format!("{client_final_no_proof},p={proof_b64}").into_bytes())
+    }
+
+    fn verify_server_final(self, server_final_bytes: &[u8]) -> Result<(), PgError> {
+        let server_final = std::str::from_utf8(server_final_bytes)
+            .map_err(|_| PgError::new("08P01", "Invalid UTF-8 in SCRAM server-final-message"))?;
+        let sig_b64 = server_final
+            .split(',')
+            .find_map(|p| p.strip_prefix("v="))
+            .ok_or_else(|| PgError::new("08P01", "Missing SCRAM server verifier"))?;
+        let got = base64_decode(sig_b64.as_bytes())
+            .ok_or_else(|| PgError::new("08P01", "Malformed SCRAM server verifier"))?;
+        if got.len() != self.expected_server_sig.len() {
+            return Err(PgError::new("28P01", "SCRAM server signature mismatch"));
+        }
+        let mut diff = 0u8;
+        for (a, b) in got.iter().zip(self.expected_server_sig.iter()) {
+            diff |= a ^ b;
+        }
+        if diff != 0 {
+            return Err(PgError::new("28P01", "SCRAM server signature mismatch"));
+        }
+        Ok(())
+    }
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let raw = hmac_algo("sha256", key, data).expect("sha256 hmac supported");
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw);
+    out
+}
+
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+    let mut first_input = Vec::with_capacity(salt.len() + 4);
+    first_input.extend_from_slice(salt);
+    first_input.extend_from_slice(&1u32.to_be_bytes());
+    let mut u = hmac_sha256(password, &first_input);
+    let mut out = u;
+    for _ in 1..iterations {
+        u = hmac_sha256(password, &u);
+        for i in 0..32 {
+            out[i] ^= u[i];
+        }
+    }
+    out
 }
 
 fn parse_row_description(payload: &[u8]) -> (Vec<String>, Vec<u32>) {

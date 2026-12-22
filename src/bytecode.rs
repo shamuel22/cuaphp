@@ -206,12 +206,13 @@ impl ExceptionRegion {
     }
 }
 
-/// Call-site argument descriptor (positional or named, value or by-ref variable slot).
+/// Call-site argument descriptor (positional or named, value or by-ref variable slot, optional `...` unpack).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallArg {
     pub name: Option<ConstId>,
     pub reg: Reg,
     pub ref_slot: Option<Reg>,
+    pub unpack: bool,
 }
 
 /// Call-site metadata table entry inside a `FunctionChunk`.
@@ -545,6 +546,11 @@ pub enum Instruction {
         index: u32,
         target: u32,
     },
+    /// Bind local `slot` by reference to the top-level global variable `name` (`global $x;`).
+    BindGlobal {
+        slot: Reg,
+        name: ConstId,
+    },
 
     // --- Functions, Closures, Objects, Classes ---
     MakeClosure {
@@ -592,6 +598,23 @@ pub enum Instruction {
         obj: Reg,
         prop: ConstId,
         val: Reg,
+    },
+    /// Write or append into a nested array inside an object property (`$obj->prop[k0][] = val`).
+    PropPathAssign {
+        dst: Reg,
+        obj: Reg,
+        prop: ConstId,
+        key_start: Reg,
+        key_count: u32,
+        append: bool,
+        val: Reg,
+    },
+    /// `unset($obj->prop[k0]...)`.
+    PropPathUnset {
+        obj: Reg,
+        prop: ConstId,
+        key_start: Reg,
+        key_count: u32,
     },
     /// Update object property `$obj->prop++` / `--`.
     PropUpdate {
@@ -1202,6 +1225,10 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                         });
                     }
                 }
+                Instruction::BindGlobal { slot, name } => {
+                    check_reg(pc, slot)?;
+                    check_const(pc, name)?;
+                }
                 Instruction::JumpIfFalse { cond, target }
                 | Instruction::JumpIfTrue { cond, target } => {
                     check_reg(pc, cond)?;
@@ -1297,6 +1324,35 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                     check_reg(pc, obj)?;
                     check_const(pc, prop)?;
                     check_reg(pc, val)?;
+                }
+                Instruction::PropPathAssign {
+                    dst,
+                    obj,
+                    prop,
+                    key_start,
+                    key_count,
+                    val,
+                    ..
+                } => {
+                    check_reg(pc, dst)?;
+                    check_reg(pc, obj)?;
+                    check_const(pc, prop)?;
+                    for k in 0..key_count {
+                        check_reg(pc, Reg(key_start.0 + k))?;
+                    }
+                    check_reg(pc, val)?;
+                }
+                Instruction::PropPathUnset {
+                    obj,
+                    prop,
+                    key_start,
+                    key_count,
+                } => {
+                    check_reg(pc, obj)?;
+                    check_const(pc, prop)?;
+                    for k in 0..key_count {
+                        check_reg(pc, Reg(key_start.0 + k))?;
+                    }
                 }
                 Instruction::PropUnset { obj, prop } => {
                     check_reg(pc, obj)?;

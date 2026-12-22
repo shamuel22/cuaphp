@@ -3,9 +3,9 @@ use crate::host::Diagnostic;
 use crate::source::{SourceFile, Span};
 use crate::syntax::ast::{
     ArrayItem, AttributeDecl, BinaryOp, CallArgExpr, CallTarget, CastKind, CatchBlock,
-    ClassConstDecl, ClassDecl, ClosureUse, EnumCaseDecl, Expr, ExprKind, LValue, LogicalOp,
-    MatchArm, MethodDecl, NewTarget, Param, Program, PropertyDecl, Stmt, StmtKind, SwitchCase,
-    UnaryOp, UseItem,
+    ClassConstDecl, ClassDecl, ClosureUse, DestructItem, DestructTarget, EnumCaseDecl, Expr,
+    ExprKind, LValue, LogicalOp, MatchArm, MethodDecl, NewTarget, Param, Program, PropertyDecl,
+    Stmt, StmtKind, SwitchCase, UnaryOp, UseItem,
 };
 use crate::syntax::lexer::{StringPart, Token, TokenKind};
 
@@ -1550,6 +1550,20 @@ impl<'a> Parser<'a> {
                     continue;
                 }
 
+                if matches!(tok.kind, TokenKind::Assign) && matches!(lhs.kind, ExprKind::Array(_)) {
+                    let items = self.expr_to_destruct(lhs, tok.span)?;
+                    let rhs = self.parse_expr(r_bp)?;
+                    let span = lhs_span.merge(rhs.span);
+                    lhs = Expr {
+                        kind: ExprKind::DestructAssign {
+                            items,
+                            value: Box::new(rhs),
+                        },
+                        span,
+                    };
+                    continue;
+                }
+
                 let allow_append = matches!(tok.kind, TokenKind::Assign);
                 let target = self.expr_to_lvalue(lhs, allow_append, tok.span)?;
                 let rhs = self.parse_expr(r_bp)?;
@@ -1742,7 +1756,7 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::LBracket => self.parse_array_literal(TokenKind::RBracket),
-            TokenKind::Array => {
+            TokenKind::Array | TokenKind::List => {
                 let start = tok.span;
                 self.pos += 1;
                 self.expect_kind(&TokenKind::LParen)?;
@@ -2085,6 +2099,18 @@ impl<'a> Parser<'a> {
     ) -> Result<(Vec<ArrayItem>, Span), Diagnostic> {
         let mut items = Vec::new();
         while &self.peek().kind != close && !self.at_eof() {
+            if matches!(self.peek().kind, TokenKind::Comma) {
+                let sp = self.peek().span;
+                self.pos += 1;
+                items.push(ArrayItem {
+                    key: None,
+                    value: Expr {
+                        kind: ExprKind::EmptySlot,
+                        span: sp,
+                    },
+                });
+                continue;
+            }
             let first = self.parse_expr(0)?;
             if matches!(self.peek().kind, TokenKind::FatArrow) {
                 self.pos += 1;
@@ -2107,6 +2133,39 @@ impl<'a> Parser<'a> {
         }
         let end = self.expect_kind(close)?;
         Ok((items, end))
+    }
+
+    fn expr_to_destruct(
+        &self,
+        expr: Expr,
+        err_span: Span,
+    ) -> Result<Vec<Option<DestructItem>>, Diagnostic> {
+        let ExprKind::Array(raw_items) = expr.kind else {
+            return Err(self.parse_error("syntax error, invalid destructuring target", err_span));
+        };
+        let mut out = Vec::with_capacity(raw_items.len());
+        for item in raw_items {
+            if matches!(item.value.kind, ExprKind::EmptySlot) {
+                if item.key.is_some() {
+                    return Err(
+                        self.parse_error("Cannot use empty destructuring entry with key", err_span)
+                    );
+                }
+                out.push(None);
+                continue;
+            }
+            let target = match item.value.kind {
+                ExprKind::Array(_) => {
+                    DestructTarget::Nested(self.expr_to_destruct(item.value, err_span)?)
+                }
+                _ => DestructTarget::LValue(self.expr_to_lvalue(item.value, true, err_span)?),
+            };
+            out.push(Some(DestructItem {
+                key: item.key,
+                target,
+            }));
+        }
+        Ok(out)
     }
 
     fn parse_arrow_function_expr(&mut self, is_static: bool) -> Result<Expr, Diagnostic> {
@@ -2332,6 +2391,15 @@ impl<'a> Parser<'a> {
                         keys_rev.reverse();
                         Ok(LValue::Index {
                             base,
+                            keys: keys_rev,
+                            append,
+                        })
+                    }
+                    ExprKind::PropertyFetch { object, name } => {
+                        keys_rev.reverse();
+                        Ok(LValue::PropertyIndex {
+                            object,
+                            name,
                             keys: keys_rev,
                             append,
                         })

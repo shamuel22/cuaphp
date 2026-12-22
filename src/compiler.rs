@@ -9,8 +9,9 @@ use crate::bytecode::{
 use crate::host::Diagnostic;
 use crate::source::{SourceFile, Span};
 use crate::syntax::ast::{
-    self, AttributeDecl, BinaryOp, CallArgExpr, CallTarget, CastKind, ClassDecl, ClosureUse, Expr,
-    ExprKind, LValue, LogicalOp, NewTarget, Param, Stmt, StmtKind, UnaryOp,
+    self, AttributeDecl, BinaryOp, CallArgExpr, CallTarget, CastKind, ClassDecl, ClosureUse,
+    DestructItem, DestructTarget, Expr, ExprKind, LValue, LogicalOp, NewTarget, Param, Stmt,
+    StmtKind, UnaryOp,
 };
 
 /// Lower an AST into an immutable, verified multi-function/class register-bytecode `Program`.
@@ -983,6 +984,22 @@ impl<'p, 's> FnCompiler<'p, 's> {
                             let prop = self.prog.add_const(Constant::Bytes(name.clone()));
                             self.emit(Instruction::PropUnset { obj, prop }, line);
                         }
+                        LValue::PropertyIndex {
+                            object, name, keys, ..
+                        } => {
+                            let obj = self.compile_expr(object)?;
+                            let prop = self.prog.add_const(Constant::Bytes(name.clone()));
+                            let (key_start, key_count) = self.compile_key_chain(keys, stmt.span)?;
+                            self.emit(
+                                Instruction::PropPathUnset {
+                                    obj,
+                                    prop,
+                                    key_start,
+                                    key_count,
+                                },
+                                line,
+                            );
+                        }
                         LValue::StaticProperty { .. } => {
                             return Err(Diagnostic::compile_error(
                                 "Attempt to unset static property",
@@ -994,7 +1011,20 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 }
                 Ok(())
             }
-            StmtKind::Global(_) => Ok(()),
+            StmtKind::Global(vars) => {
+                for name in vars {
+                    let slot = self.var_reg(name, stmt.span)?;
+                    let name_const = self.prog.add_const(Constant::Bytes(name.clone()));
+                    self.emit(
+                        Instruction::BindGlobal {
+                            slot,
+                            name: name_const,
+                        },
+                        line,
+                    );
+                }
+                Ok(())
+            }
             StmtKind::StaticVars(vars) => {
                 for (name, init) in vars {
                     let slot = self.var_reg(name, stmt.span)?;
@@ -1614,6 +1644,61 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     );
                     Ok(dst)
                 }
+                LValue::PropertyIndex {
+                    object, name, keys, ..
+                } => {
+                    let obj = self.compile_expr(object)?;
+                    let prop = self.prog.add_const(Constant::Bytes(name.clone()));
+                    let (key_start, key_count) = self.compile_key_chain(keys, expr.span)?;
+                    let mut cur = self.alloc_reg(expr.span)?;
+                    self.emit(
+                        Instruction::PropGet {
+                            dst: cur,
+                            obj,
+                            prop,
+                            quiet: false,
+                        },
+                        line,
+                    );
+                    for i in 0..key_count {
+                        let next = self.alloc_reg(expr.span)?;
+                        self.emit(
+                            Instruction::ArrayGet {
+                                dst: next,
+                                arr: cur,
+                                key: Reg(key_start.0 + i),
+                            },
+                            line,
+                        );
+                        cur = next;
+                    }
+                    let one_c = self.prog.add_const(Constant::Int(1));
+                    let one = self.alloc_reg(expr.span)?;
+                    self.emit(
+                        Instruction::LoadConst {
+                            dst: one,
+                            constant: one_c,
+                        },
+                        line,
+                    );
+                    let next = self.alloc_reg(expr.span)?;
+                    let op = if *inc { BinaryOp::Add } else { BinaryOp::Sub };
+                    self.emit(binary_instr(op, next, cur, one), line);
+                    let stored = self.alloc_reg(expr.span)?;
+                    self.emit(
+                        Instruction::PropPathAssign {
+                            dst: stored,
+                            obj,
+                            prop,
+                            key_start,
+                            key_count,
+                            append: false,
+                            val: next,
+                        },
+                        line,
+                    );
+                    Ok(if *pre { stored } else { cur })
+                }
                 LValue::StaticProperty { class_name, name } => {
                     let resolved = self.prog.resolve_class_name(class_name);
                     let cname = self.prog.add_const(Constant::Bytes(resolved));
@@ -1802,6 +1887,27 @@ impl<'p, 's> FnCompiler<'p, 's> {
                         },
                         span: expr.span,
                     },
+                    LValue::PropertyIndex {
+                        object, name, keys, ..
+                    } => {
+                        let mut cur = Expr {
+                            kind: ExprKind::PropertyFetch {
+                                object: object.clone(),
+                                name: name.clone(),
+                            },
+                            span: expr.span,
+                        };
+                        for k in keys {
+                            cur = Expr {
+                                kind: ExprKind::Index {
+                                    target: Box::new(cur),
+                                    key: Some(Box::new(k.clone())),
+                                },
+                                span: expr.span,
+                            };
+                        }
+                        cur
+                    }
                     LValue::StaticProperty { class_name, name } => Expr {
                         kind: ExprKind::StaticPropertyFetch {
                             class_name: class_name.clone(),
@@ -1938,6 +2044,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                             name: None,
                             reg: msg_r,
                             ref_slot: None,
+                            unpack: false,
                         }],
                     });
                     let exc_name = self
@@ -2020,70 +2127,18 @@ impl<'p, 's> FnCompiler<'p, 's> {
             }
             ExprKind::Assign { target, value } => {
                 let val_reg = self.compile_expr(value)?;
-                match target {
-                    LValue::Var(name) => {
-                        let slot = self.var_reg(name, expr.span)?;
-                        let dst = self.alloc_reg(expr.span)?;
-                        self.emit(
-                            Instruction::AssignVar {
-                                dst,
-                                slot,
-                                src: val_reg,
-                            },
-                            line,
-                        );
-                        Ok(dst)
-                    }
-                    LValue::Index { base, keys, append } => {
-                        let base_slot = self.var_reg(base, expr.span)?;
-                        let (key_start, key_count) = self.compile_key_chain(keys, expr.span)?;
-                        let dst = self.alloc_reg(expr.span)?;
-                        self.emit(
-                            Instruction::ArrayPathAssign {
-                                dst,
-                                base_slot,
-                                key_start,
-                                key_count,
-                                append: *append,
-                                val: val_reg,
-                            },
-                            line,
-                        );
-                        Ok(dst)
-                    }
-                    LValue::Property { object, name } => {
-                        let obj = self.compile_expr(object)?;
-                        let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                        let dst = self.alloc_reg(expr.span)?;
-                        self.emit(
-                            Instruction::PropSet {
-                                dst,
-                                obj,
-                                prop,
-                                val: val_reg,
-                            },
-                            line,
-                        );
-                        Ok(dst)
-                    }
-                    LValue::StaticProperty { class_name, name } => {
-                        let resolved = self.prog.resolve_class_name(class_name);
-                        let cname = self.prog.add_const(Constant::Bytes(resolved));
-                        let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                        let dst = self.alloc_reg(expr.span)?;
-                        self.emit(
-                            Instruction::StaticPropSet {
-                                dst,
-                                class_name: cname,
-                                prop,
-                                val: val_reg,
-                            },
-                            line,
-                        );
-                        Ok(dst)
-                    }
-                }
+                self.compile_lvalue_assign(target, val_reg, expr.span)
             }
+            ExprKind::DestructAssign { items, value } => {
+                let src_reg = self.compile_expr(value)?;
+                self.compile_destruct_assign(items, src_reg, expr.span)?;
+                Ok(src_reg)
+            }
+            ExprKind::EmptySlot => Err(Diagnostic::parse_error(
+                "Cannot use empty array elements in arrays",
+                self.prog.source.path().to_path_buf(),
+                self.prog.source.line_col(expr.span.start),
+            )),
             ExprKind::AssignRef { target, source } => {
                 let dst_slot = self.var_reg(target, expr.span)?;
                 match source {
@@ -2215,6 +2270,52 @@ impl<'p, 's> FnCompiler<'p, 's> {
                             dst,
                             obj,
                             prop,
+                            val: res,
+                        },
+                        line,
+                    );
+                    Ok(dst)
+                }
+                LValue::PropertyIndex {
+                    object, name, keys, ..
+                } => {
+                    let obj = self.compile_expr(object)?;
+                    let prop = self.prog.add_const(Constant::Bytes(name.clone()));
+                    let (key_start, key_count) = self.compile_key_chain(keys, expr.span)?;
+                    let mut cur = self.alloc_reg(expr.span)?;
+                    self.emit(
+                        Instruction::PropGet {
+                            dst: cur,
+                            obj,
+                            prop,
+                            quiet: false,
+                        },
+                        line,
+                    );
+                    for i in 0..key_count {
+                        let next = self.alloc_reg(expr.span)?;
+                        self.emit(
+                            Instruction::ArrayGet {
+                                dst: next,
+                                arr: cur,
+                                key: Reg(key_start.0 + i),
+                            },
+                            line,
+                        );
+                        cur = next;
+                    }
+                    let rhs = self.compile_expr(value)?;
+                    let res = self.alloc_reg(expr.span)?;
+                    self.emit(binary_instr(*op, res, cur, rhs), line);
+                    let dst = self.alloc_reg(expr.span)?;
+                    self.emit(
+                        Instruction::PropPathAssign {
+                            dst,
+                            obj,
+                            prop,
+                            key_start,
+                            key_count,
+                            append: false,
                             val: res,
                         },
                         line,
@@ -2433,6 +2534,54 @@ impl<'p, 's> FnCompiler<'p, 's> {
                                 line,
                             );
                         }
+                        LValue::PropertyIndex {
+                            object, name, keys, ..
+                        } => {
+                            self.emit(Instruction::PushSuppress, line);
+                            let obj = self.compile_quiet(object)?;
+                            let prop = self.prog.add_const(Constant::Bytes(name.clone()));
+                            let mut val = self.alloc_reg(expr.span)?;
+                            self.emit(
+                                Instruction::PropGet {
+                                    dst: val,
+                                    obj,
+                                    prop,
+                                    quiet: true,
+                                },
+                                line,
+                            );
+                            for k in keys {
+                                let kr = self.compile_quiet(k)?;
+                                let next = self.alloc_reg(expr.span)?;
+                                self.emit(
+                                    Instruction::ArrayGet {
+                                        dst: next,
+                                        arr: val,
+                                        key: kr,
+                                    },
+                                    line,
+                                );
+                                val = next;
+                            }
+                            self.emit(Instruction::PopSuppress, line);
+                            let null_c = self.prog.add_const(Constant::Null);
+                            let null_r = self.alloc_reg(expr.span)?;
+                            self.emit(
+                                Instruction::LoadConst {
+                                    dst: null_r,
+                                    constant: null_c,
+                                },
+                                line,
+                            );
+                            self.emit(
+                                Instruction::NotIdentical {
+                                    dst: cur,
+                                    lhs: val,
+                                    rhs: null_r,
+                                },
+                                line,
+                            );
+                        }
                         LValue::StaticProperty { class_name, name } => {
                             let resolved = self.prog.resolve_class_name(class_name);
                             let cname = self.prog.add_const(Constant::Bytes(resolved));
@@ -2528,12 +2677,159 @@ impl<'p, 's> FnCompiler<'p, 's> {
         Ok((start, keys.len() as u32))
     }
 
+    fn compile_lvalue_assign(
+        &mut self,
+        target: &LValue,
+        val_reg: Reg,
+        span: Span,
+    ) -> Result<Reg, Diagnostic> {
+        let line = self.line(span);
+        match target {
+            LValue::Var(name) => {
+                let slot = self.var_reg(name, span)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(
+                    Instruction::AssignVar {
+                        dst,
+                        slot,
+                        src: val_reg,
+                    },
+                    line,
+                );
+                Ok(dst)
+            }
+            LValue::Index { base, keys, append } => {
+                let base_slot = self.var_reg(base, span)?;
+                let (key_start, key_count) = self.compile_key_chain(keys, span)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(
+                    Instruction::ArrayPathAssign {
+                        dst,
+                        base_slot,
+                        key_start,
+                        key_count,
+                        append: *append,
+                        val: val_reg,
+                    },
+                    line,
+                );
+                Ok(dst)
+            }
+            LValue::Property { object, name } => {
+                let obj = self.compile_expr(object)?;
+                let prop = self.prog.add_const(Constant::Bytes(name.clone()));
+                let dst = self.alloc_reg(span)?;
+                self.emit(
+                    Instruction::PropSet {
+                        dst,
+                        obj,
+                        prop,
+                        val: val_reg,
+                    },
+                    line,
+                );
+                Ok(dst)
+            }
+            LValue::PropertyIndex {
+                object,
+                name,
+                keys,
+                append,
+            } => {
+                let obj = self.compile_expr(object)?;
+                let prop = self.prog.add_const(Constant::Bytes(name.clone()));
+                let (key_start, key_count) = self.compile_key_chain(keys, span)?;
+                let dst = self.alloc_reg(span)?;
+                self.emit(
+                    Instruction::PropPathAssign {
+                        dst,
+                        obj,
+                        prop,
+                        key_start,
+                        key_count,
+                        append: *append,
+                        val: val_reg,
+                    },
+                    line,
+                );
+                Ok(dst)
+            }
+            LValue::StaticProperty { class_name, name } => {
+                let resolved = self.prog.resolve_class_name(class_name);
+                let cname = self.prog.add_const(Constant::Bytes(resolved));
+                let prop = self.prog.add_const(Constant::Bytes(name.clone()));
+                let dst = self.alloc_reg(span)?;
+                self.emit(
+                    Instruction::StaticPropSet {
+                        dst,
+                        class_name: cname,
+                        prop,
+                        val: val_reg,
+                    },
+                    line,
+                );
+                Ok(dst)
+            }
+        }
+    }
+
+    fn compile_destruct_assign(
+        &mut self,
+        items: &[Option<DestructItem>],
+        src_reg: Reg,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let line = self.line(span);
+        for (idx, item) in items.iter().enumerate() {
+            let Some(item) = item else {
+                continue;
+            };
+            let key_reg = match &item.key {
+                Some(kexpr) => self.compile_expr(kexpr)?,
+                None => {
+                    let kc = self.prog.add_const(Constant::Int(idx as i64));
+                    let kr = self.alloc_reg(span)?;
+                    self.emit(
+                        Instruction::LoadConst {
+                            dst: kr,
+                            constant: kc,
+                        },
+                        line,
+                    );
+                    kr
+                }
+            };
+            let elem_reg = self.alloc_reg(span)?;
+            self.emit(
+                Instruction::ArrayGet {
+                    dst: elem_reg,
+                    arr: src_reg,
+                    key: key_reg,
+                },
+                line,
+            );
+            match &item.target {
+                DestructTarget::LValue(lv) => {
+                    let _ = self.compile_lvalue_assign(lv, elem_reg, span)?;
+                }
+                DestructTarget::Nested(sub) => {
+                    self.compile_destruct_assign(sub, elem_reg, span)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn compile_call_spec(&mut self, args: &[CallArgExpr]) -> Result<u32, Diagnostic> {
         let mut compiled = Vec::with_capacity(args.len());
         for a in args {
-            let ref_slot = match &a.value.kind {
-                ExprKind::Variable(v) => Some(self.var_reg(v, a.value.span)?),
-                _ => None,
+            let ref_slot = if a.unpack {
+                None
+            } else {
+                match &a.value.kind {
+                    ExprKind::Variable(v) => Some(self.var_reg(v, a.value.span)?),
+                    _ => None,
+                }
             };
             let reg = self.compile_expr(&a.value)?;
             let name = a
@@ -2544,6 +2840,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 name,
                 reg,
                 ref_slot,
+                unpack: a.unpack,
             });
         }
         let idx = self.call_specs.len() as u32;
@@ -2738,6 +3035,10 @@ fn collect_free_vars(expr: &Expr, bound: &HashSet<Vec<u8>>, out: &mut Vec<Vec<u8
             collect_lvalue_vars(target, bound, out);
             collect_free_vars(value, bound, out);
         }
+        ExprKind::DestructAssign { items, value } => {
+            collect_destruct_vars(items, bound, out);
+            collect_free_vars(value, bound, out);
+        }
         ExprKind::Update { target, .. } => collect_lvalue_vars(target, bound, out),
         ExprKind::Isset(targets) => {
             for t in targets {
@@ -2771,6 +3072,28 @@ fn collect_lvalue_vars(lv: &LValue, bound: &HashSet<Vec<u8>>, out: &mut Vec<Vec<
             }
         }
         LValue::Property { object, .. } => collect_free_vars(object, bound, out),
+        LValue::PropertyIndex { object, keys, .. } => {
+            collect_free_vars(object, bound, out);
+            for k in keys {
+                collect_free_vars(k, bound, out);
+            }
+        }
         LValue::StaticProperty { .. } => {}
+    }
+}
+
+fn collect_destruct_vars(
+    items: &[Option<DestructItem>],
+    bound: &HashSet<Vec<u8>>,
+    out: &mut Vec<Vec<u8>>,
+) {
+    for item in items.iter().flatten() {
+        if let Some(k) = &item.key {
+            collect_free_vars(k, bound, out);
+        }
+        match &item.target {
+            DestructTarget::LValue(lv) => collect_lvalue_vars(lv, bound, out),
+            DestructTarget::Nested(sub) => collect_destruct_vars(sub, bound, out),
+        }
     }
 }

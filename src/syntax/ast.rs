@@ -207,10 +207,28 @@ pub enum LValue {
         object: Box<Expr>,
         name: Vec<u8>,
     },
+    PropertyIndex {
+        object: Box<Expr>,
+        name: Vec<u8>,
+        keys: Vec<Expr>,
+        append: bool,
+    },
     StaticProperty {
         class_name: Vec<u8>,
         name: Vec<u8>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DestructItem {
+    pub key: Option<Expr>,
+    pub target: DestructTarget,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DestructTarget {
+    LValue(LValue),
+    Nested(Vec<Option<DestructItem>>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -346,6 +364,12 @@ pub enum ExprKind {
         target: LValue,
         value: Box<Expr>,
     },
+    DestructAssign {
+        items: Vec<Option<DestructItem>>,
+        value: Box<Expr>,
+    },
+    /// Empty slot inside `[, $b]` or `list(, $b)` destructuring targets.
+    EmptySlot,
     AssignRef {
         target: Vec<u8>,
         source: LValue,

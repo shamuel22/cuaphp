@@ -224,20 +224,55 @@ fn pdo_error_modes_and_error_info() {
 
 #[test]
 fn pgsql_refuses_tls_modes_before_sending_anything() {
+    // Invalid sslmode values must be rejected before touching the network.
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
-    for mode in ["require", "verify-ca", "verify-full", "REQUIRE", "bogus"] {
+    let (_, stdout, _) = run_php(&format!(
+        "<?php try {{ new PDO('pgsql:host=127.0.0.1;port={port};sslmode=bogus', 'u', 'secret'); }}
+        catch (PDOException $e) {{ echo $e->getCode(), ' ', $e->getMessage(); }}"
+    ));
+    assert!(
+        stdout.starts_with("08006 ") && stdout.contains("sslmode"),
+        "bogus: {stdout}"
+    );
+    assert!(listener.accept().is_err(), "bogus: driver connected");
+
+    // TLS-requiring modes must send SSLRequest first, never credentials, and fail if server
+    // refuses SSL ('N').
+    let tls_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_port = tls_listener.local_addr().unwrap().port();
+    let modes = ["require", "verify-ca", "verify-full", "REQUIRE"];
+    let count = modes.len();
+    let srv = std::thread::spawn(move || {
+        for _ in 0..count {
+            let (mut s, _) = tls_listener.accept().unwrap();
+            let mut req = [0u8; 8];
+            s.read_exact(&mut req).unwrap();
+            assert_eq!(&req[0..4], &8i32.to_be_bytes());
+            assert_eq!(&req[4..8], &80_877_103i32.to_be_bytes());
+            s.write_all(b"N").unwrap();
+            s.flush().unwrap();
+            // Client must close without sending startup credentials.
+            let mut extra = Vec::new();
+            let _ = s.read_to_end(&mut extra);
+            assert!(
+                extra.is_empty(),
+                "client sent plaintext bytes after SSL refusal: {extra:?}"
+            );
+        }
+    });
+    for mode in modes {
         let (_, stdout, _) = run_php(&format!(
-            "<?php try {{ new PDO('pgsql:host=127.0.0.1;port={port};sslmode={mode}', 'u', 'secret'); }}
+            "<?php try {{ new PDO('pgsql:host=127.0.0.1;port={tls_port};sslmode={mode}', 'u', 'secret'); }}
             catch (PDOException $e) {{ echo $e->getCode(), ' ', $e->getMessage(); }}"
         ));
         assert!(
-            stdout.starts_with("08006 ") && stdout.contains("sslmode"),
+            stdout.starts_with("08006 ") && stdout.contains("SSL"),
             "{mode}: {stdout}"
         );
-        assert!(listener.accept().is_err(), "{mode}: driver connected");
     }
+    srv.join().unwrap();
 }
 
 fn serve(script: &str) -> (RunningHttpServer, TempDir) {

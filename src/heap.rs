@@ -221,8 +221,8 @@ pub struct ExceptionObject {
     pub code: Vec<u8>,
     pub file: Option<PathBuf>,
     pub line: u32,
-    /// Owned handle to the `$previous` throwable, if any.
-    pub previous: Option<ExceptionId>,
+    /// Owned handle to the `$previous` throwable (`Value::Exception` or user throwable `Value::Object`).
+    pub previous: Option<Box<Value>>,
 }
 
 /// Resolved runtime attribute metadata.
@@ -326,6 +326,10 @@ pub enum ForeachTarget {
         gen_id: GeneratorId,
         started: bool,
     },
+    UserIterator {
+        oid: ObjectId,
+        started: bool,
+    },
 }
 
 impl ForeachTarget {
@@ -335,6 +339,7 @@ impl ForeachTarget {
             Self::Array { array_id, .. } => Value::Array(*array_id),
             Self::RefArray { ref_id, .. } => Value::Ref(*ref_id),
             Self::Generator { gen_id, .. } => Value::Generator(*gen_id),
+            Self::UserIterator { oid, .. } => Value::Object(*oid),
         }
     }
 }
@@ -345,7 +350,7 @@ pub enum PendingAction {
     /// `finally` was entered by normal control flow: just fall through.
     Continue,
     Return(Value),
-    Throw(ExceptionId),
+    Throw(Value),
     /// `break` / `continue` leaving the protected region.
     Jump {
         target: u32,
@@ -358,8 +363,7 @@ impl PendingAction {
     /// The owned heap handle, if any.
     pub fn handle(&self) -> Option<Value> {
         match self {
-            Self::Return(v) => Some(v.clone()),
-            Self::Throw(e) => Some(Value::Exception(*e)),
+            Self::Return(v) | Self::Throw(v) => Some(v.clone()),
             Self::Continue | Self::Jump { .. } | Self::GeneratorClose => None,
         }
     }
@@ -1051,7 +1055,7 @@ impl Heap {
                     id.index,
                     id.generation,
                 ) {
-                    work.extend(e.previous.map(Value::Exception));
+                    work.extend(e.previous.map(|b| *b));
                 }
             }
             Value::WeakRef(id) => {
@@ -1178,6 +1182,13 @@ impl Heap {
                         g.collect_children(&mut worklist);
                     }
                 }
+                Value::Exception(id) => {
+                    if let Some(e) = self.exceptions.get(id.index).and_then(|s| s.value.as_ref())
+                        && let Some(prev) = &e.previous
+                    {
+                        worklist.push((**prev).clone());
+                    }
+                }
                 _ => {}
             }
         }
@@ -1248,6 +1259,11 @@ impl Heap {
         }
         for g in self.generators.iter().filter_map(|s| s.value.as_ref()) {
             g.collect_children(&mut edges);
+        }
+        for e in self.exceptions.iter().filter_map(|s| s.value.as_ref()) {
+            if let Some(prev) = &e.previous {
+                edges.push((**prev).clone());
+            }
         }
 
         let mut arrays = vec![0usize; self.arrays.len()];

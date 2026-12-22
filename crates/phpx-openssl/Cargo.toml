@@ -1,0 +1,9 @@
+[package]
+name = "phpx-openssl"
+version = "0.1.0-alpha.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT"
+description = "Minimal audited OpenSSL TLS client FFI boundary for PHPX"
+
+[dependencies]
