@@ -28,14 +28,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Restricted capability profile (`--profile=restricted`, `--allow-read`, `--allow-write`, `--allow-net`, `--allow-env`).
 - Working `ini_set()`/`-d` directives, `set_error_handler()`, `set_exception_handler()`, `set_time_limit()`, `eval()`, `ignore_user_abort()`, `connection_aborted()`, automatic cycle collection, and signature-checked built-in functions (`src/native.rs`).
 - Expressions in strings and heredocs (`"{$a->b['c']}"`, `"$a[0]"`, `"${x}"`), `\u{...}` escapes, and nested query variables (`a[b][]=1`).
+- Language: alternative control-structure syntax, `declare` blocks, `use function`/`use const` and grouped imports, trait conflict rules and aliases, dynamic member names, writes and references through any mix of variables, properties, static properties and elements, first-class callables, the pipe operator, `throw` and `print` as expressions, anonymous classes, `clone` with properties, `yield from`, asymmetric visibility, and constant expressions evaluated on first use.
+- `Throwable` classes are ordinary PHP classes with real properties, `getTrace()`, `getTraceAsString()`, and chained output in uncaught errors. `debug_backtrace()`, `debug_print_backtrace()`, and `func_get_args()` are available. Built-in interfaces and exceptions are written in PHP (`src/prelude/`) and compiled on first use.
+- All built-in functions check their arguments against PHP's signatures, with the same `TypeError`, `ArgumentCountError`, and deprecation messages. All constants of the implemented extensions are predefined.
+- A frozen corpus of 14,069 official PHPT tests with a pass baseline (`tools/compat/phpt_corpus.py`, counts in `COMPATIBILITY.md`), and recorded-output language tests (`tests/language_fixtures.rs`).
 - A→B→A isolation tests on one reused worker process (`tests/h7_service.rs`), budget and queue-worker tests (`tests/h7_budgets.rs`), and a CI job comparing PHPX with PHP 8.5.14 built from source.
 
 ### Changed
+- Objects without `ArrayAccess` can no longer be used as arrays, and a parent's private property reads as undefined from outside, as in PHP.
 - `phpx serve` hides error messages from clients and logs them. Use `--display-errors` or `phpx -S` during development.
 - Unknown command-line options are errors.
 - Scripts have no instruction limit by default. Previously they stopped after 10,000,000 instructions.
 
 ### Fixed
+- `yield` outside a function and in the `finally` block of a destroyed generator crashed the process. `foreach` by reference over an iterator never ended.
 - **Host memory exhaustion:** `var_dump()`, `print_r()`, and `var_export()` of objects or arrays that contain themselves recursed without end and grew their output far beyond `memory_limit`. They now print `*RECURSION*`, stop at the memory limit, and match PHP's visibility labels. As a second line of defence, the allocator refuses to grow past twice the memory limit plus 64 MiB. Cyclic interface declarations and comparisons of cyclic values also end with an error instead of looping (`tests/rc_memory_safety.rs`).
 - A SQLite lock wait could end up to a millisecond before the elapsed-time deadline and throw a catchable `database is locked` exception instead of the time-limit error.
 - Object handles (`#1`) are reused as in PHP, and closures are named `{closure:function():line}`.

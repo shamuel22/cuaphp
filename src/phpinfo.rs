@@ -145,7 +145,6 @@ fn format_value_preview(val: &Value, heap: &Heap) -> String {
             format!("Object ({name})")
         }
         Value::Closure(_) => "Closure".to_string(),
-        Value::Exception(_) => "Throwable".to_string(),
         Value::Generator(_) => "Generator".to_string(),
         Value::WeakRef(_) => "WeakReference".to_string(),
         Value::Ref(_) => unreachable!(),

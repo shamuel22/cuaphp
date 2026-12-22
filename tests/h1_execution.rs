@@ -17,9 +17,14 @@ fn single_fn_program(
     register_count: u32,
 ) -> Program {
     Program {
+        halt_offset: None,
+        hoisted_classes: Vec::new(),
+        hoisted_functions: Vec::new(),
         source_path: None,
         constants,
         functions: vec![FunctionChunk {
+            fn_names: Vec::new(),
+            keeps_extra_args: false,
             name: b"__main".to_vec(),
             params: vec![],
             captures: vec![],

@@ -110,6 +110,10 @@ pub enum TokenKind {
     AmpAssign,        // &=
     PipeAssign,       // |=
     CaretAssign,      // ^=
+    ShiftLeftAssign,  // <<=
+    ShiftRightAssign, // >>=
+    PipeArrow,        // |>
+    Dollar,           // $ (dynamic variable name)
     ShiftLeft,        // <<
     ShiftRight,       // >>
     Spaceship,        // <=>
@@ -246,6 +250,10 @@ impl TokenKind {
             Self::AmpAssign => "token \"&=\"".to_string(),
             Self::PipeAssign => "token \"|=\"".to_string(),
             Self::CaretAssign => "token \"^=\"".to_string(),
+            Self::ShiftLeftAssign => "token \"<<=\"".to_string(),
+            Self::ShiftRightAssign => "token \">>=\"".to_string(),
+            Self::PipeArrow => "token \"|>\"".to_string(),
+            Self::Dollar => "token \"$\"".to_string(),
             Self::ShiftLeft => "token \"<<\"".to_string(),
             Self::ShiftRight => "token \">>\"".to_string(),
             Self::Spaceship => "token \"<=>\"".to_string(),
@@ -383,7 +391,14 @@ impl<'a> Lexer<'a> {
                     continue;
                 }
                 let tok = self.lex_php_token()?;
+                let halt = matches!(&tok.kind, TokenKind::Ident(n)
+                    if n.eq_ignore_ascii_case(b"__halt_compiler"));
                 tokens.push(tok);
+                if halt {
+                    // Everything after `__halt_compiler();` is data.
+                    self.lex_halt(&mut tokens)?;
+                    break;
+                }
             }
         }
         tokens.push(Token {
@@ -391,6 +406,31 @@ impl<'a> Lexer<'a> {
             span: Span::new(self.bytes.len(), self.bytes.len()),
         });
         Ok(tokens)
+    }
+
+    /// `();` or `()?>` after `__halt_compiler`. The closing token's end is the data offset.
+    fn lex_halt(&mut self, tokens: &mut Vec<Token>) -> Result<(), Diagnostic> {
+        for expected in [b"(".as_slice(), b")", b";"] {
+            self.skip_ws_and_comments()?;
+            if !self.starts_with(expected) && !(expected == b";" && self.starts_with(b"?>")) {
+                return Err(self.parse_error(
+                    "syntax error, unexpected token after __halt_compiler",
+                    self.pos,
+                ));
+            }
+            let start = self.pos;
+            self.pos += if self.starts_with(b"?>") { 2 } else { 1 };
+            if expected == b";" {
+                if self.bytes[start] == b'?' && self.peek() == Some(b'\n') {
+                    self.pos += 1;
+                }
+                tokens.push(Token {
+                    kind: TokenKind::Semicolon,
+                    span: Span::new(start, self.pos),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn lex_inline_html(&mut self, tokens: &mut Vec<Token>) {
@@ -592,6 +632,7 @@ impl<'a> Lexer<'a> {
                     TokenKind::Percent
                 }
             }
+            b'.' if matches!(self.peek_at(1), Some(b'0'..=b'9')) => return self.lex_number(),
             b'.' => {
                 if self.starts_with(b"...") {
                     self.pos += 3;
@@ -610,6 +651,9 @@ impl<'a> Lexer<'a> {
                 } else if self.starts_with(b"<=>") {
                     self.pos += 3;
                     TokenKind::Spaceship
+                } else if self.starts_with(b"<<=") {
+                    self.pos += 3;
+                    TokenKind::ShiftLeftAssign
                 } else if self.starts_with(b"<<") {
                     self.pos += 2;
                     TokenKind::ShiftLeft
@@ -625,7 +669,10 @@ impl<'a> Lexer<'a> {
                 }
             }
             b'>' => {
-                if self.starts_with(b">>") {
+                if self.starts_with(b">>=") {
+                    self.pos += 3;
+                    TokenKind::ShiftRightAssign
+                } else if self.starts_with(b">>") {
                     self.pos += 2;
                     TokenKind::ShiftRight
                 } else if self.starts_with(b">=") {
@@ -652,6 +699,9 @@ impl<'a> Lexer<'a> {
                 if self.starts_with(b"||") {
                     self.pos += 2;
                     TokenKind::OrOr
+                } else if self.starts_with(b"|>") {
+                    self.pos += 2;
+                    TokenKind::PipeArrow
                 } else if self.starts_with(b"|=") {
                     self.pos += 2;
                     TokenKind::PipeAssign
@@ -765,7 +815,10 @@ impl<'a> Lexer<'a> {
                     span: Span::new(start, self.pos),
                 })
             }
-            _ => Err(self.parse_error("syntax error, unexpected token \"$\"", start)),
+            _ => Ok(Token {
+                kind: TokenKind::Dollar,
+                span: Span::new(start, self.pos),
+            }),
         }
     }
 
@@ -951,7 +1004,11 @@ impl<'a> Lexer<'a> {
             self.pos += 1;
         }
         let mut is_float = false;
-        if self.peek() == Some(b'.') && matches!(self.peek_at(1), Some(b'0'..=b'9')) {
+        // `1.5` and `1.`, but not the start of `1...$x` or `1 . $x`.
+        if self.peek() == Some(b'.')
+            && self.peek_at(1) != Some(b'.')
+            && self.peek_at(1) != Some(b'=')
+        {
             is_float = true;
             self.pos += 1;
             while matches!(self.peek(), Some(b'0'..=b'9' | b'_')) {
@@ -1368,7 +1425,27 @@ impl<'a> Lexer<'a> {
         }
         let name = self.bytes[start..self.pos].to_vec();
         if name.is_empty() || !matches!(self.peek(), Some(b'}' | b'[')) {
-            return Err(self.parse_error("syntax error, unsupported ${expression}", start));
+            // `${expr}`: a variable whose name is computed.
+            self.pos = start;
+            let span = Span::new(start, start);
+            let mut tokens = vec![
+                Token {
+                    kind: TokenKind::Dollar,
+                    span,
+                },
+                Token {
+                    kind: TokenKind::LBrace,
+                    span,
+                },
+            ];
+            self.lex_until_brace(&mut tokens)?;
+            let eof = tokens.pop().expect("terminated token list");
+            tokens.push(Token {
+                kind: TokenKind::RBrace,
+                span: eof.span,
+            });
+            tokens.push(eof);
+            return Ok(tokens);
         }
         let mut tokens = vec![Token {
             kind: TokenKind::Variable(name),

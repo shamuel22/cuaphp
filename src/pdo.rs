@@ -10,9 +10,7 @@ use phpx_pdo_sqlite::{SqliteConnection, SqliteError, SqliteValue};
 
 use crate::bytecode::{CallSpec, UnitId};
 use crate::capability::Capabilities;
-use crate::heap::{
-    ArrayKey, ExceptionObject, NativeHandle, ObjectId, ObjectInstance, PhpArray, RefId,
-};
+use crate::heap::{ArrayKey, NativeHandle, ObjectId, ObjectInstance, PhpArray, RefId};
 use crate::host::Host;
 use crate::pdo_pgsql::{PgConnection, PgError, PgSslMode, PgTlsOptions, PgValue};
 use crate::stdlib::BuiltinOutcome;
@@ -1139,14 +1137,12 @@ impl Vm {
     }
 
     fn pdo_throw(&mut self, err: &DbError, unit_id: UnitId, line: Option<u32>) -> BuiltinOutcome {
-        let eid = self.heap.alloc_exception(ExceptionObject {
-            class_name: b"PDOException".to_vec(),
-            message: err.message.clone().into_bytes(),
-            code: err.sqlstate.clone().into_bytes(),
-            file: self.units[unit_id.0].source_path.clone(),
-            line: line.unwrap_or(0),
-            previous: None,
-        });
+        let eid = self.alloc_exc(b"PDOException", err.message.clone(), unit_id, line);
+        let code = match err.sqlstate.as_str() {
+            "0" => Value::Int(0),
+            state => Value::Bytes(state.as_bytes().to_vec()),
+        };
+        self.store_property(eid, b"code".to_vec(), code);
         BuiltinOutcome::Throw(eid)
     }
 

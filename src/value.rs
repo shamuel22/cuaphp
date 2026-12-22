@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 
 use crate::bytecode::TypeHint;
-use crate::heap::{ArrayId, ClosureId, ExceptionId, GeneratorId, Heap, ObjectId, RefId, WeakRefId};
+use crate::heap::{ArrayId, ClosureId, GeneratorId, Heap, ObjectId, RefId, WeakRefId};
 
 /// Core PHP runtime value representation.
 #[derive(Debug, Clone, PartialEq)]
@@ -15,7 +15,6 @@ pub enum Value {
     Array(ArrayId),
     Ref(RefId),
     Closure(ClosureId),
-    Exception(ExceptionId),
     Object(ObjectId),
     Generator(GeneratorId),
     WeakRef(WeakRefId),
@@ -53,7 +52,6 @@ impl Value {
             Self::Bytes(b) => !b.is_empty() && b != b"0",
             Self::Array(id) => !heap.array(*id).is_empty(),
             Self::Closure(_)
-            | Self::Exception(_)
             | Self::Object(_)
             | Self::Generator(_)
             | Self::Resource(_)
@@ -80,11 +78,7 @@ impl Value {
                 None => 0,
             },
             Self::Array(id) => i64::from(!heap.array(*id).is_empty()),
-            Self::Closure(_)
-            | Self::Exception(_)
-            | Self::Object(_)
-            | Self::Generator(_)
-            | Self::WeakRef(_) => 1,
+            Self::Closure(_) | Self::Object(_) | Self::Generator(_) | Self::WeakRef(_) => 1,
             Self::Ref(_) => unreachable!(),
         }
     }
@@ -107,11 +101,7 @@ impl Value {
                     1.0
                 }
             }
-            Self::Closure(_)
-            | Self::Exception(_)
-            | Self::Object(_)
-            | Self::Generator(_)
-            | Self::WeakRef(_) => 1.0,
+            Self::Closure(_) | Self::Object(_) | Self::Generator(_) | Self::WeakRef(_) => 1.0,
             Self::Ref(_) => unreachable!(),
         }
     }
@@ -126,7 +116,6 @@ impl Value {
             Self::Bytes(b) => b.clone(),
             Self::Array(_) => b"Array".to_vec(),
             Self::Closure(_) => b"Closure".to_vec(),
-            Self::Exception(id) => heap.exception(*id).message.clone(),
             Self::Object(id) => heap.object(*id).class_name.clone(),
             Self::Generator(_) => b"Generator".to_vec(),
             Self::WeakRef(_) => b"WeakReference".to_vec(),
@@ -302,7 +291,6 @@ impl Value {
             (Self::Closure(a), Self::Closure(b)) => a == b,
             (Self::Generator(a), Self::Generator(b)) => a == b,
             (Self::WeakRef(a), Self::WeakRef(b)) => a == b,
-            (Self::Exception(a), Self::Exception(b)) => a == b,
             _ => false,
         }
     }
@@ -382,7 +370,6 @@ impl Value {
             (Self::Closure(a), Self::Closure(b)) => a == b,
             (Self::Generator(a), Self::Generator(b)) => a == b,
             (Self::WeakRef(a), Self::WeakRef(b)) => a == b,
-            (Self::Exception(a), Self::Exception(b)) => a == b,
             _ => false,
         }
     }
@@ -490,7 +477,6 @@ impl Value {
             Self::Object(_) => "object",
             Self::Generator(_) => "Generator",
             Self::WeakRef(_) => "WeakReference",
-            Self::Exception(_) => "object",
             Self::Resource(_) => "resource",
             Self::Ref(_) => unreachable!(),
         }
@@ -505,13 +491,13 @@ impl Value {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Number {
+pub enum Number {
     Int(i64),
     Float(f64),
 }
 
 impl Number {
-    fn as_f64(self) -> f64 {
+    pub fn as_f64(self) -> f64 {
         match self {
             Self::Int(n) => n as f64,
             Self::Float(f) => f,
@@ -526,7 +512,7 @@ fn compare_numbers(a: Number, b: Number) -> Option<Ordering> {
     }
 }
 
-fn parse_strict_numeric_string(bytes: &[u8]) -> Option<Number> {
+pub fn parse_strict_numeric_string(bytes: &[u8]) -> Option<Number> {
     let trimmed = trim_php_ascii_ws(bytes);
     if trimmed.is_empty() {
         return None;
@@ -728,6 +714,13 @@ pub fn type_hint_display(hint: &TypeHint) -> String {
         TypeHint::Mixed => "mixed".to_string(),
         TypeHint::Callable => "callable".to_string(),
         TypeHint::Object => "object".to_string(),
+        TypeHint::False => "false".to_string(),
+        TypeHint::True => "true".to_string(),
+        TypeHint::Never => "never".to_string(),
+        TypeHint::Intersection(parts) => {
+            let names: Vec<String> = parts.iter().map(type_hint_display).collect();
+            names.join("&")
+        }
         TypeHint::Named(n) => String::from_utf8_lossy(n).into_owned(),
         TypeHint::Nullable(sub) => match &**sub {
             TypeHint::Union(_) => format!("{}|null", type_hint_display(sub)),
@@ -752,9 +745,6 @@ pub fn type_hint_display(hint: &TypeHint) -> String {
 pub fn given_type_name(val: &Value, heap: &Heap) -> String {
     match heap.deref_value(val) {
         Value::Object(id) => String::from_utf8_lossy(&heap.object(*id).class_name).into_owned(),
-        Value::Exception(id) => {
-            String::from_utf8_lossy(&heap.exception(*id).class_name).into_owned()
-        }
         other => other.type_name(heap).to_string(),
     }
 }
@@ -774,14 +764,17 @@ pub fn check_or_coerce_type(
     let is_null = matches!(inner, Value::Null | Value::Undefined);
     match hint {
         TypeHint::Mixed => Some(if is_null { Value::Null } else { inner.clone() }),
+        TypeHint::Never => None,
+        TypeHint::False => matches!(inner, Value::Bool(false)).then_some(Value::Bool(false)),
+        TypeHint::True => matches!(inner, Value::Bool(true)).then_some(Value::Bool(true)),
+        TypeHint::Intersection(parts) => parts
+            .iter()
+            .all(|p| check_or_coerce_type(inner, p, strict, heap, env).is_some())
+            .then(|| inner.clone()),
         TypeHint::Null | TypeHint::Void => is_null.then_some(Value::Null),
         TypeHint::Object => matches!(
             inner,
-            Value::Object(_)
-                | Value::Closure(_)
-                | Value::Generator(_)
-                | Value::WeakRef(_)
-                | Value::Exception(_)
+            Value::Object(_) | Value::Closure(_) | Value::Generator(_) | Value::WeakRef(_)
         )
         .then(|| inner.clone()),
         TypeHint::Nullable(_) if is_null => Some(Value::Null),

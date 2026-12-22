@@ -59,10 +59,9 @@ fn run_php(code: &str) -> (i32, String, String) {
             heap.live_objects(),
             heap.live_closures(),
             heap.live_generators(),
-            heap.live_exceptions(),
         ),
-        (0, 0, 0, 0, 0, 0),
-        "leaked (arrays, refs, objects, closures, generators, exceptions)"
+        (0, 0, 0, 0, 0),
+        "leaked (arrays, refs, objects, closures, generators)"
     );
     (
         exit_code,

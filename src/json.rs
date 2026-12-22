@@ -120,7 +120,7 @@ fn encode_value(
                 .iter()
                 .filter(|k| {
                     // Never leak private/protected properties into JSON!
-                    cdef.and_then(|c| c.properties.iter().find(|p| &p.name == *k))
+                    cdef.and_then(|c| c.properties.iter().find(|p| &p.key == *k))
                         .is_none_or(|p| p.visibility == Visibility::Public)
                 })
                 .filter_map(|k| obj.props.get(k).map(|v| (k, v)))
@@ -152,7 +152,7 @@ fn encode_value(
             }
             out.push(b'}');
         }
-        Value::Closure(_) | Value::Generator(_) | Value::WeakRef(_) | Value::Exception(_) => {
+        Value::Closure(_) | Value::Generator(_) | Value::WeakRef(_) => {
             out.extend_from_slice(b"{}");
         }
         Value::Ref(_) => unreachable!(),

@@ -1,6 +1,13 @@
 use crate::bytecode::{ClassKind, IncludeKind, TypeHint, Visibility};
 use crate::source::Span;
 
+/// Name of a class, member or variable: written out, or computed at run time.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Name {
+    Static(Vec<u8>),
+    Dynamic(Box<Expr>),
+}
+
 /// Top-level parsed PHP script.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
@@ -48,7 +55,6 @@ pub enum StmtKind {
     },
     Foreach {
         iterable: Expr,
-        iterable_var: Option<Vec<u8>>,
         key_var: Option<Vec<u8>>,
         val_var: Vec<u8>,
         by_ref: bool,
@@ -61,7 +67,7 @@ pub enum StmtKind {
     Break(Option<u32>),
     Continue(Option<u32>),
     Unset(Vec<LValue>),
-    Global(Vec<Vec<u8>>),
+    Global(Vec<Name>),
     /// `static $x = init, $y;` inside a function body.
     StaticVars(Vec<(Vec<u8>, Option<Expr>)>),
     ConstDecl(Vec<(Vec<u8>, Expr)>),
@@ -73,7 +79,8 @@ pub enum StmtKind {
         body: Vec<Stmt>,
     },
     Return(Option<Expr>),
-    Throw(Expr),
+    /// `__halt_compiler();` with the offset of the data after it.
+    HaltCompiler(usize),
     Try {
         body: Vec<Stmt>,
         catches: Vec<CatchBlock>,
@@ -82,8 +89,17 @@ pub enum StmtKind {
     Nop,
 }
 
+/// What a `use` declaration imports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UseKind {
+    Class,
+    Function,
+    Const,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UseItem {
+    pub kind: UseKind,
     pub fqn: Vec<u8>,
     pub alias: Vec<u8>,
 }
@@ -91,7 +107,7 @@ pub struct UseItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AttributeDecl {
     pub name: Vec<u8>,
-    pub args: Vec<Expr>,
+    pub args: Vec<CallArgExpr>,
     pub span: Span,
 }
 
@@ -110,6 +126,7 @@ pub struct ClassDecl {
     pub parent: Option<Vec<u8>>,
     pub interfaces: Vec<Vec<u8>>,
     pub traits: Vec<Vec<u8>>,
+    pub trait_rules: Vec<TraitRule>,
     pub properties: Vec<PropertyDecl>,
     pub constants: Vec<ClassConstDecl>,
     pub methods: Vec<MethodDecl>,
@@ -119,10 +136,28 @@ pub struct ClassDecl {
     pub span: Span,
 }
 
+/// `{ A::m insteadof B; m as protected alias; }` after `use A, B`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TraitRule {
+    InsteadOf {
+        winner: Vec<u8>,
+        method: Vec<u8>,
+        losers: Vec<Vec<u8>>,
+    },
+    Alias {
+        origin: Option<Vec<u8>>,
+        method: Vec<u8>,
+        alias: Option<Vec<u8>>,
+        visibility: Option<Visibility>,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PropertyDecl {
     pub name: Vec<u8>,
     pub visibility: Visibility,
+    /// `private(set)` and the like.
+    pub set_visibility: Option<Visibility>,
     pub is_static: bool,
     pub is_readonly: bool,
     pub type_hint: Option<TypeHint>,
@@ -173,6 +208,7 @@ pub struct Param {
     pub name: Vec<u8>,
     pub type_hint: Option<TypeHint>,
     pub visibility: Option<Visibility>,
+    pub set_visibility: Option<Visibility>,
     pub is_readonly: bool,
     pub by_ref: bool,
     pub variadic: bool,
@@ -198,25 +234,23 @@ pub struct ClosureUse {
 #[derive(Debug, Clone, PartialEq)]
 pub enum LValue {
     Var(Vec<u8>),
-    Index {
-        base: Vec<u8>,
-        keys: Vec<Expr>,
-        append: bool,
-    },
+    /// `$$name`, `${expr}`.
+    DynVar(Box<Expr>),
     Property {
         object: Box<Expr>,
-        name: Vec<u8>,
+        name: Name,
     },
-    PropertyIndex {
-        object: Box<Expr>,
-        name: Vec<u8>,
+    StaticProperty {
+        class: Name,
+        name: Name,
+    },
+    Index {
+        base: Box<LValue>,
         keys: Vec<Expr>,
         append: bool,
     },
-    StaticProperty {
-        class_name: Vec<u8>,
-        name: Vec<u8>,
-    },
+    /// Value being indexed that is not itself writable (`f()['x'] = 1`).
+    Temp(Box<Expr>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -228,6 +262,8 @@ pub struct DestructItem {
 #[derive(Debug, Clone, PartialEq)]
 pub enum DestructTarget {
     LValue(LValue),
+    /// `[&$x] = $array`.
+    Ref(LValue),
     Nested(Vec<Option<DestructItem>>),
 }
 
@@ -235,6 +271,9 @@ pub enum DestructTarget {
 pub struct ArrayItem {
     pub key: Option<Expr>,
     pub value: Expr,
+    pub by_ref: bool,
+    /// `...$array`.
+    pub unpack: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -252,6 +291,8 @@ pub enum CastKind {
     Bool,
     Array,
     Object,
+    /// `(void)`, which discards the value.
+    Void,
 }
 
 /// Expression AST node with source span.
@@ -278,41 +319,57 @@ pub enum ExprKind {
         target: Box<Expr>,
         key: Option<Box<Expr>>,
     },
+    /// Parenthesized constant name.
+    Paren(Box<Expr>),
+    /// `$$name`, `${expr}`.
+    DynVariable(Box<Expr>),
     PropertyFetch {
         object: Box<Expr>,
-        name: Vec<u8>,
+        name: Name,
     },
     NullsafePropertyFetch {
         object: Box<Expr>,
-        name: Vec<u8>,
+        name: Name,
     },
     MethodCall {
         object: Box<Expr>,
-        name: Vec<u8>,
+        name: Name,
         args: Vec<CallArgExpr>,
     },
     NullsafeMethodCall {
         object: Box<Expr>,
-        name: Vec<u8>,
+        name: Name,
         args: Vec<CallArgExpr>,
     },
     StaticPropertyFetch {
-        class_name: Vec<u8>,
-        name: Vec<u8>,
+        class: Name,
+        name: Name,
     },
     StaticMethodCall {
-        class_name: Vec<u8>,
-        name: Vec<u8>,
+        class: Name,
+        name: Name,
         args: Vec<CallArgExpr>,
     },
     ClassConstFetch {
-        class_name: Vec<u8>,
-        name: Vec<u8>,
+        class: Name,
+        name: Name,
     },
+    /// `f(...)`: the call with its arguments left out.
+    FirstClassCallable(Box<Expr>),
+    /// `value |> callable`.
+    Pipe {
+        value: Box<Expr>,
+        callee: Box<Expr>,
+    },
+    Throw(Box<Expr>),
+    Print(Box<Expr>),
+    YieldFrom(Box<Expr>),
+    /// `clone($object, [...])`.
+    CloneWith(Vec<CallArgExpr>),
     Clone(Box<Expr>),
     InstanceOf {
         expr: Box<Expr>,
-        class_name: Vec<u8>,
+        class: Name,
     },
     Unary {
         op: UnaryOp,
@@ -339,7 +396,8 @@ pub enum ExprKind {
     },
     Ternary {
         cond: Box<Expr>,
-        then_expr: Box<Expr>,
+        /// Absent in `cond ?: else`.
+        then_expr: Option<Box<Expr>>,
         else_expr: Box<Expr>,
     },
     Coalesce {
@@ -371,7 +429,7 @@ pub enum ExprKind {
     /// Empty slot inside `[, $b]` or `list(, $b)` destructuring targets.
     EmptySlot,
     AssignRef {
-        target: Vec<u8>,
+        target: LValue,
         source: LValue,
     },
     CompoundAssign {
@@ -402,7 +460,7 @@ pub enum ExprKind {
         kind: IncludeKind,
         path: Box<Expr>,
     },
-    Isset(Vec<LValue>),
+    Isset(Vec<Expr>),
     Empty(Box<Expr>),
     Exit(Option<Box<Expr>>),
     ErrorSuppress(Box<Expr>),
@@ -412,6 +470,7 @@ pub enum ExprKind {
 pub enum NewTarget {
     Named(Vec<u8>),
     Expr(Box<Expr>),
+    Class(Box<ClassDecl>),
 }
 
 #[derive(Debug, Clone, PartialEq)]

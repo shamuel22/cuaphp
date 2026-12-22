@@ -1,0 +1,73 @@
+
+Warning: Undefined property: stdClass::$list2 in %DIR%/values.php on line 3
+simple str 3 arr 2  str A😀A$
+heredoc 5 and 1
+  indented "quotes" \ |
+raw $x {$y}
+13
+6 15 
+31
+1,9
+bool(false)
+bool(true)
+bool(true)
+string(4) "dflt"
+bool(false)
+{"a":{"b":{"c":[1]}},"n":7}
+26
+1,50
+[1,{"0":1,"k":16},[]][1,2,{"0":3,"z":4}][6,5,[]][1,2,{"x":3}]
+1056 1 -1 0.5 1 22
+int(-1)
+bool(false)
+int(5)
+bool(true)
+bool(false)
+bool(false)
+float(0.30000000000000004)
+float(1.0E+100)
+int(12)
+float(7)
+float(-0)
+float(9.223372036854776E+18)
+k1
+got S
+0=>10
+1=>20
+fin
+ret
+f1 f2 r2
+cleanup
+RuntimeException
+nullsafe
+medium
+Unhandled match case 5
+175
+151anon
+30values.php
+array(2) {
+  ["a"]=>
+  array(0) {
+  }
+  ["n"]=>
+  int(7)
+}
+object(stdClass)#1 (1) {
+  ["odd key"]=>
+  int(5)
+}
+22-23f
+aXc  YY
+3
+a112.5
+object(stdClass)#7 (1) {
+  ["a"]=>
+  int(1)
+}
+array(1) {
+  [0]=>
+  string(1) "x"
+}
+bool(false)
+string(1) "1"
+float(1500)

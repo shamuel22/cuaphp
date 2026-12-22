@@ -1,9 +1,8 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use crate::bytecode::{ClassKind, FuncRef, TypeHint, Visibility};
+use crate::bytecode::{ClassKind, ConstId, FuncRef, TypeHint, UnitId, Visibility};
 use crate::value::Value;
 
 /// Generational handle to a copy-on-write PHP ordered array on the VM heap.
@@ -23,13 +22,6 @@ pub struct RefId {
 /// Generational handle to a closure instance with captured variables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClosureId {
-    pub index: usize,
-    pub generation: u64,
-}
-
-/// Generational handle to a throwable exception/error object.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ExceptionId {
     pub index: usize,
     pub generation: u64,
 }
@@ -135,7 +127,7 @@ impl PhpArray {
         Self {
             entries: Vec::new(),
             index: HashMap::new(),
-            next_int_key: 0,
+            next_int_key: i64::MIN,
             len: 0,
         }
     }
@@ -188,8 +180,16 @@ impl PhpArray {
         }
     }
 
+    /// Whether `push` has a key left to use.
+    pub fn can_push(&self) -> bool {
+        self.next_int_key != i64::MAX || !self.index.contains_key(&ArrayKey::Int(i64::MAX))
+    }
+
     pub fn push(&mut self, val: Value) -> ArrayKey {
-        let key = ArrayKey::Int(self.next_int_key);
+        let key = ArrayKey::Int(match self.next_int_key {
+            i64::MIN => 0,
+            n => n,
+        });
         self.insert(key.clone(), val);
         key
     }
@@ -212,37 +212,43 @@ pub struct ClosureObject {
     pub called_class: Option<Vec<u8>>,
     pub declaring_class: Option<Vec<u8>>,
     pub statics: Vec<RefId>,
+    /// Set for `strlen(...)` and other callables that are not user functions; `func_ref` is then
+    /// meaningless.
+    pub native: Option<NativeCallable>,
 }
 
-/// Throwable exception/error instance.
+/// Target of a closure without a function of its own.
 #[derive(Debug, Clone)]
-pub struct ExceptionObject {
-    pub class_name: Vec<u8>,
-    pub message: Vec<u8>,
-    pub code: Vec<u8>,
-    pub file: Option<PathBuf>,
-    pub line: u32,
-    /// Owned handle to the `$previous` throwable (`Value::Exception` or user throwable `Value::Object`).
-    pub previous: Option<Box<Value>>,
+pub enum NativeCallable {
+    Function(Vec<u8>),
+    /// Method name to pass to `__call()` or `__callStatic()`.
+    Magic(Vec<u8>),
 }
 
 /// Resolved runtime attribute metadata.
 #[derive(Debug, Clone)]
 pub struct RuntimeAttribute {
     pub name: Vec<u8>,
-    pub args: Vec<Value>,
+    /// `(name of a named argument, constant)`, evaluated when asked for.
+    pub args: Vec<(Option<Vec<u8>>, UnitId, ConstId)>,
 }
 
 /// Resolved runtime class property metadata.
 #[derive(Debug, Clone)]
 pub struct RuntimePropDef {
     pub name: Vec<u8>,
+    /// Name the property is stored under in an object. Private properties of an ancestor get one
+    /// of their own, as subclasses can have a property of the same name.
+    pub key: Vec<u8>,
     pub owner_class: Vec<u8>,
     pub visibility: Visibility,
     pub is_static: bool,
     pub is_readonly: bool,
     pub type_hint: Option<TypeHint>,
+    pub set_visibility: Option<Visibility>,
+    /// With a `thunk`, a reference cell that is undefined until the thunk has run.
     pub default_value: Value,
+    pub thunk: Option<FuncRef>,
     pub attributes: Vec<RuntimeAttribute>,
 }
 
@@ -264,7 +270,9 @@ pub struct RuntimeMethodDef {
 pub struct ClassConstant {
     pub visibility: Visibility,
     pub owner_class: Vec<u8>,
+    /// With a `thunk`, a reference cell that is undefined until the thunk has run.
     pub value: Value,
+    pub thunk: Option<FuncRef>,
 }
 
 /// Resolved runtime class / interface / trait / enum definition.
@@ -273,6 +281,10 @@ pub struct ClassDef {
     pub name: Vec<u8>,
     pub kind: ClassKind,
     pub is_readonly: bool,
+    /// Some property default is an expression evaluated on first use.
+    pub has_thunks: bool,
+    /// Implements `Throwable`.
+    pub is_throwable: bool,
     pub parent: Option<Vec<u8>>,
     pub interfaces: Vec<Vec<u8>>,
     pub properties: Vec<Arc<RuntimePropDef>>,
@@ -492,8 +504,6 @@ pub struct Heap {
     free_refs: Vec<usize>,
     closures: Vec<Slot<ClosureObject>>,
     free_closures: Vec<usize>,
-    exceptions: Vec<Slot<ExceptionObject>>,
-    free_exceptions: Vec<usize>,
     objects: Vec<Slot<ObjectInstance>>,
     free_objects: Vec<usize>,
     generators: Vec<Slot<GeneratorObject>>,
@@ -574,7 +584,6 @@ impl Heap {
         match self.deref_value(val) {
             Value::Object(id) => self.objects[id.index].handle,
             Value::Closure(id) => self.closures[id.index].handle,
-            Value::Exception(id) => self.exceptions[id.index].handle,
             Value::Generator(id) => self.generators[id.index].handle,
             Value::WeakRef(id) => self.weak_refs[id.index].handle,
             _ => 0,
@@ -669,10 +678,6 @@ impl Heap {
         self.closures.iter().filter(|s| s.value.is_some()).count()
     }
 
-    pub fn live_exceptions(&self) -> usize {
-        self.exceptions.iter().filter(|s| s.value.is_some()).count()
-    }
-
     // --- Arrays ---
 
     pub fn alloc_array(&mut self, array: PhpArray) -> ArrayId {
@@ -754,6 +759,16 @@ impl Heap {
         self.refs[id.index].refcount
     }
 
+    /// Take the value out of a cell, to be put back with `set_ref_val`.
+    pub fn take_ref_val(&mut self, id: RefId) -> Value {
+        let slot = &mut self.refs[id.index];
+        assert_eq!(slot.generation, id.generation, "stale heap handle");
+        std::mem::replace(
+            slot.value.as_mut().expect("live ref handle"),
+            Value::Undefined,
+        )
+    }
+
     pub fn set_ref_val(&mut self, id: RefId, new_val: Value) {
         let old = {
             let slot = &mut self.refs[id.index];
@@ -803,43 +818,6 @@ impl Heap {
 
     pub fn release_closure(&mut self, id: ClosureId) {
         self.release_value(&Value::Closure(id));
-    }
-
-    // --- Exceptions ---
-
-    pub fn alloc_exception(&mut self, exc: ExceptionObject) -> ExceptionId {
-        let generation = self.alloc_gen();
-        let handle = self.take_handle();
-        let index = place(
-            &mut self.exceptions,
-            &mut self.free_exceptions,
-            generation,
-            handle,
-            exc,
-        );
-        ExceptionId { index, generation }
-    }
-
-    pub fn exception(&self, id: ExceptionId) -> &ExceptionObject {
-        let slot = &self.exceptions[id.index];
-        assert_eq!(slot.generation, id.generation, "stale heap handle");
-        slot.value.as_ref().expect("live exception handle")
-    }
-
-    pub fn exception_mut(&mut self, id: ExceptionId) -> &mut ExceptionObject {
-        let slot = &mut self.exceptions[id.index];
-        assert_eq!(slot.generation, id.generation, "stale ExceptionId");
-        slot.value.as_mut().expect("live exception handle")
-    }
-
-    pub fn retain_exception(&mut self, id: ExceptionId) {
-        let slot = &mut self.exceptions[id.index];
-        assert_eq!(slot.generation, id.generation, "stale heap handle");
-        slot.refcount += 1;
-    }
-
-    pub fn release_exception(&mut self, id: ExceptionId) {
-        self.release_value(&Value::Exception(id));
     }
 
     // --- Objects ---
@@ -1036,7 +1014,6 @@ impl Heap {
             Value::Array(id) => self.retain_array(*id),
             Value::Ref(id) => self.retain_ref(*id),
             Value::Closure(id) => self.retain_closure(*id),
-            Value::Exception(id) => self.retain_exception(*id),
             Value::Object(id) => self.retain_object(*id),
             Value::Generator(id) => self.retain_generator(*id),
             Value::WeakRef(id) => self.retain_weak_ref(*id),
@@ -1100,17 +1077,6 @@ impl Heap {
                 ) {
                     self.free_handle(self.closures[id.index].handle);
                     push_reversed(work, |out| c.collect_children(out));
-                }
-            }
-            Value::Exception(id) => {
-                if let Some(e) = drop_count(
-                    &mut self.exceptions,
-                    &mut self.free_exceptions,
-                    id.index,
-                    id.generation,
-                ) {
-                    self.free_handle(self.exceptions[id.index].handle);
-                    work.extend(e.previous.map(|b| *b));
                 }
             }
             Value::WeakRef(id) => {
@@ -1240,13 +1206,6 @@ impl Heap {
                         g.collect_children(&mut worklist);
                     }
                 }
-                Value::Exception(id) => {
-                    if let Some(e) = self.exceptions.get(id.index).and_then(|s| s.value.as_ref())
-                        && let Some(prev) = &e.previous
-                    {
-                        worklist.push((**prev).clone());
-                    }
-                }
                 _ => {}
             }
         }
@@ -1317,11 +1276,6 @@ impl Heap {
         }
         for g in self.generators.iter().filter_map(|s| s.value.as_ref()) {
             g.collect_children(&mut edges);
-        }
-        for e in self.exceptions.iter().filter_map(|s| s.value.as_ref()) {
-            if let Some(prev) = &e.previous {
-                edges.push((**prev).clone());
-            }
         }
 
         let mut arrays = vec![0usize; self.arrays.len()];
@@ -1489,34 +1443,6 @@ impl CycleGarbage {
             && self.dead_refs.is_empty()
             && self.dead_closures.is_empty()
             && self.dead_generators.is_empty()
-    }
-}
-
-/// Built-in PHP exception/error inheritance matcher (`instanceof` for `catch` clauses).
-pub fn exception_matches_catch(thrown_class: &[u8], catch_class: &[u8]) -> bool {
-    let thrown = normalize_class_name(thrown_class);
-    let target = normalize_class_name(catch_class);
-    if thrown == target {
-        return true;
-    }
-    if target == "throwable" {
-        return true;
-    }
-    builtin_exception_parents(&thrown).contains(&target.as_str())
-}
-
-/// Ancestors of a built-in throwable class (lowercase), excluding itself and `Throwable`.
-fn builtin_exception_parents(class: &str) -> &'static [&'static str] {
-    match class {
-        "typeerror" | "valueerror" | "arithmeticerror" | "unhandledmatcherror" => &["error"],
-        "argumentcounterror" => &["typeerror", "error"],
-        "divisionbyzeroerror" => &["arithmeticerror", "error"],
-        "invalidargumentexception" | "domainexception" => &["logicexception", "exception"],
-        "outofboundsexception" | "pdoexception" => &["runtimeexception", "exception"],
-        "runtimeexception" | "logicexception" | "jsonexception" | "reflectionexception" => {
-            &["exception"]
-        }
-        _ => &[],
     }
 }
 

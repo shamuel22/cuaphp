@@ -36,6 +36,48 @@ The initial 20 differential cases are rapid milestone smoke checks (Stages 1–4
 | H6 Suite | H6 · Classic HTTP, PDO (SQLite & PostgreSQL), Invoice App | 10 HTTP/PDO diff checks + 5 Brief §8 scenarios | **10 of 10** HTTP/PDO parity vs PHP `8.5.14` (`reports/h6-invoice-parity.json`) + all **5 of 5** transactional Invoice scenarios on SQLite & real PostgreSQL 18 (`docs/H6_HTTP_PDO_AND_LARAVEL_STATUS.md`) |
 | H7 Suite | H7 · Supervised service, isolation, budgets | 11 service tests + 4 budget tests | A→B→A on one worker process after normal end, `exit`, exception, fatal error, recursion, timeout, and client abort; under concurrency, disconnects, and reloads. **10 of 10** HTTP/PDO parity also through `phpx serve` (`tests/h7_service.rs`, `tests/h7_budgets.rs`) |
 
+## Official PHPT Corpus
+
+The corpus is frozen: every `.phpt` file of php-src `190cfe45` (tag `php-8.5.14`) below `Zend/tests`, `tests`, and the `ext/` directories of the extensions listed here, whether or not PHPX implements what a test covers. Corpus: 14069 tests, SHA-256 `a56fb183035ce517cea72c0f517ebae4e214606df7d330ec73873998f0550db7`.
+
+Results on Linux x86_64, run with the official `run-tests.php`, each engine process limited to 512 MiB of address space, 20 s of CPU time, and 16 MiB of output:
+
+| Area | PASSED | FAILED | SKIPPED | BORKED | XFAILED | NOT RUN |
+|---|---:|---:|---:|---:|---:|---:|
+| `Zend` | 2155 | 3144 | 140 | 0 | 1 | 0 |
+| `ext/bcmath` | 0 | 1 | 169 | 0 | 0 | 0 |
+| `ext/ctype` | 30 | 18 | 1 | 0 | 0 | 0 |
+| `ext/date` | 31 | 658 | 16 | 5 | 0 | 0 |
+| `ext/filter` | 23 | 103 | 1 | 0 | 3 | 0 |
+| `ext/hash` | 5 | 73 | 8 | 0 | 0 | 0 |
+| `ext/json` | 35 | 59 | 3 | 0 | 0 | 0 |
+| `ext/mbstring` | 36 | 282 | 135 | 0 | 0 | 0 |
+| `ext/pcre` | 59 | 98 | 12 | 6 | 0 | 0 |
+| `ext/pdo` | 1 | 6 | 128 | 0 | 0 | 0 |
+| `ext/pdo_sqlite` | 9 | 79 | 7 | 1 | 0 | 1 |
+| `ext/reflection` | 17 | 516 | 11 | 0 | 0 | 0 |
+| `ext/session` | 10 | 265 | 0 | 1 | 1 | 0 |
+| `ext/spl` | 25 | 769 | 8 | 0 | 1 | 0 |
+| `ext/standard` | 344 | 2909 | 622 | 76 | 0 | 0 |
+| `ext/tokenizer` | 2 | 52 | 0 | 0 | 0 | 0 |
+| `tests` | 402 | 438 | 56 | 1 | 1 | 0 |
+| **Total** | **3184** | **9470** | **1317** | **90** | **7** | **1** |
+
+`FAILED` includes tests for functions, classes, and syntax PHPX does not have yet; they are not hidden as skips. `BORKED` tests need files from other extensions' test directories or are malformed for the harness. One test is not run because it is a redirect the harness does not report.
+
+`tools/compat/phpt-passing.txt` lists the passing tests. This command repeats the run and fails if any of them regressed:
+
+```bash
+python3 tools/compat/phpt_corpus.py --php .local/php-8.5.14/bin/php --engine target/release/phpx --src <php-src>
+```
+
+### Known language gaps
+
+- Property hooks, `goto`, fibers, and lazy objects are not implemented and end with an error.
+- Functions declared with `&` return a copy: `$x = &f()` does not alias.
+- `"${var}"` works but does not report PHP 8.2's deprecation.
+- `Reflection`, `SPL`, `date`, and `standard` are partial, as the counts show.
+
 ## Non-Goals for Initial Profiles
 
 - Binary compatibility with Zend C extensions (`.so` compiled against Zend Engine headers).

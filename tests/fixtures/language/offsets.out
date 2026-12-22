@@ -1,0 +1,198 @@
+TypeError: Cannot access offset of type string on string
+
+Warning: Illegal string offset "1x" in %DIR%/offsets.php on line 3
+string(1) "b"
+
+Warning: String offset cast occurred in %DIR%/offsets.php on line 3
+string(1) "b"
+
+Warning: String offset cast occurred in %DIR%/offsets.php on line 3
+string(1) "b"
+
+Warning: String offset cast occurred in %DIR%/offsets.php on line 3
+string(1) "a"
+TypeError: Cannot access offset of type array on string
+
+Warning: Uninitialized string offset 10 in %DIR%/offsets.php on line 3
+string(0) ""
+
+Warning: Uninitialized string offset -10 in %DIR%/offsets.php on line 3
+string(0) ""
+
+Warning: Trying to access array offset on null in %DIR%/offsets.php on line 4
+NULL
+
+Warning: Trying to access array offset on false in %DIR%/offsets.php on line 4
+NULL
+
+Warning: Trying to access array offset on int in %DIR%/offsets.php on line 4
+NULL
+TypeError: Cannot access offset of type array on array
+TypeError: Cannot access offset of type stdClass on array
+
+Deprecated: Implicit conversion from float 1.5 to int loses precision in %DIR%/offsets.php on line 5
+
+Warning: Undefined array key 1 in %DIR%/offsets.php on line 5
+NULL
+
+Warning: Undefined array key "a" in %DIR%/offsets.php on line 5
+NULL
+
+Warning: Undefined array key 7 in %DIR%/offsets.php on line 5
+NULL
+
+Deprecated: Using null as an array offset is deprecated, use an empty string instead in %DIR%/offsets.php on line 5
+
+Warning: Undefined array key "" in %DIR%/offsets.php on line 5
+NULL
+TypeError: Cannot access offset of type array in isset or empty
+bool(false)
+bool(true)
+
+Deprecated: Implicit conversion from float 1.2 to int loses precision in %DIR%/offsets.php on line 6
+bool(true)
+bool(false)
+string(2) "dd"
+Error: Cannot use object of type stdClass as array
+Error: Cannot use object of type stdClass as array
+Error: Cannot use object of type stdClass as array
+Error: Cannot use object of type stdClass as array
+Error: Cannot use object of type stdClass as array
+
+Warning: Only the first byte will be assigned to the string offset in %DIR%/offsets.php on line 8
+string(6) "abc  x"
+Error: [] operator not supported for strings
+TypeError: Cannot access offset of type string on string
+Error: Cannot assign an empty string to a string offset
+
+Warning: Illegal string offset -9 in %DIR%/offsets.php on line 8
+string(3) "abc"
+Error: Cannot use string offset as an array
+Error: Cannot unset string offsets
+Error: Cannot use assign-op operators with string offsets
+Error: Cannot increment/decrement string offsets
+Error: Cannot create references to/from string offsets
+Error: Cannot use a scalar value as an array
+Error: Cannot use a scalar value as an array
+
+Deprecated: Automatic conversion of false to array is deprecated in %DIR%/offsets.php on line 10
+array(1) {
+  [0]=>
+  int(1)
+}
+Error: Cannot unset offset in a non-array variable
+Error: Cannot use a scalar value as an array
+string(4) "   a"
+TypeError: Cannot access offset of type string on string
+TypeError: Cannot access offset of type array on array
+
+Warning: Undefined array key "q" in %DIR%/offsets.php on line 11
+array(1) {
+  ["q"]=>
+  int(1)
+}
+
+Warning: Undefined array key "q" in %DIR%/offsets.php on line 11
+array(1) {
+  ["q"]=>
+  string(1) "x"
+}
+
+Deprecated: Implicit conversion from float 1.5 to int loses precision in %DIR%/offsets.php on line 11
+array(1) {
+  [1]=>
+  int(1)
+}
+Error: Cannot add element to the array as the next element is already occupied
+TypeError: Cannot unset offset of type array on array
+Error: Typed property M::$t must not be accessed before initialization
+Error: Cannot access private property M::$p
+
+Warning: Undefined property: M::$zz in %DIR%/offsets.php on line 13
+NULL
+
+Warning: Attempt to read property "zz" on null in %DIR%/offsets.php on line 13
+NULL
+
+Warning: Attempt to read property "zz" on int in %DIR%/offsets.php on line 13
+NULL
+Error: Cannot modify readonly property M::$r
+
+Deprecated: Creation of dynamic property M::$zz is deprecated in %DIR%/offsets.php on line 13
+int(5)
+Error: Cannot access private property M::$p
+Error: Cannot access private property M::$p
+Error: Cannot unset readonly property M::$r
+TypeError: Cannot assign string to property M::$t of type int
+Error: Attempt to assign property "t" on null
+Error: Attempt to modify property "t" on null
+Error: Attempt to increment/decrement property "t" on null
+Error: Cannot modify readonly property M::$r
+Error: Cannot indirectly modify readonly property M::$r
+Error: Attempt to modify property "r" on null
+TypeError: Cannot auto-initialize an array inside property M::$t of type int
+NULL
+
+Deprecated: Creation of dynamic property M::$nn is deprecated in %DIR%/offsets.php on line 13
+
+Warning: Undefined property: M::$nn in %DIR%/offsets.php on line 13
+object(M)#1 (5) {
+  ["t"]=>
+  uninitialized(int)
+  ["p":"M":private]=>
+  int(1)
+  ["q":protected]=>
+  int(2)
+  ["r"]=>
+  int(1)
+  ["zz"]=>
+  int(5)
+  ["nn"]=>
+  int(1)
+}
+Error: Call to a member function foo() on null
+
+Warning: Undefined property: C::$x in %DIR%/offsets.php on line 14
+NULL
+
+Warning: Undefined property: C::$x in %DIR%/offsets.php on line 14
+NULL
+
+Deprecated: Creation of dynamic property C::$x is deprecated in %DIR%/offsets.php on line 14
+object(C)#3 (2) {
+  ["x":"P":private]=>
+  int(1)
+  ["x"]=>
+  int(5)
+}
+Error: Access to undeclared static property C::$nope
+Error: Undefined constant C::NOPE
+Error: Class "Nope" not found
+Error: Call to undefined method C::nope()
+Error: Class "Nope" not found
+Error: Call to undefined function nope()
+Error: Undefined constant "NOPE"
+
+Warning: Undefined variable $undef in %DIR%/offsets.php on line 15
+NULL
+
+Warning: Undefined variable $undef in %DIR%/offsets.php on line 15
+
+Warning: Trying to access array offset on null in %DIR%/offsets.php on line 15
+NULL
+
+Warning: Undefined variable $undef in %DIR%/offsets.php on line 15
+
+Warning: Attempt to read property "x" on null in %DIR%/offsets.php on line 15
+NULL
+
+Warning: Undefined variable $u in %DIR%/offsets.php on line 15
+int(1)
+
+Warning: Undefined variable $u in %DIR%/offsets.php on line 15
+string(1) "x"
+
+Warning: Undefined variable $u in %DIR%/offsets.php on line 15
+
+Warning: Decrement on type null has no effect, this will change in the next major version of PHP in %DIR%/offsets.php on line 15
+NULL

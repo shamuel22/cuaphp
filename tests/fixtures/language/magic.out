@@ -1,0 +1,50 @@
+set b
+get b
+2
+isset zz
+isset a
+isset a
+get a
+get hidden
+bool(false)
+bool(true)
+bool(false)
+NULL
+unset b
+get a
+set a
+foo(1,2)static bar(3)5magic!
+0=>pushed,k=>v,2Yno none
+2,36
+Ctor::__construct|cloned
+destroy ok
+destroy ok
+after
+Sq=9
+Cannot instantiate abstract class Shape
+p1p2c1c2S1
+chg
+object(P2)#3 (2) {
+  ["v":"P1":private]=>
+  string(2) "p1"
+  ["v":"P2":private]=>
+  string(2) "p2"
+}
+P2 Object
+(
+    [v:P1:private] => p1
+    [v:P2:private] => p2
+)
+bool(false)
+p1p2
+end
+Cannot assign array to property T::$u of type string|int
+{closure:%DIR%/magic.php:10}(): Argument #2 must be of type int, string given, 
+p2p1c2x
+bool(true)
+bool(true)
+bool(true)
+bool(false)
+2
+late
+Call to undefined function undefined_fn()

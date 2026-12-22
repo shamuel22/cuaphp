@@ -108,9 +108,14 @@ fn division_by_zero_produces_runtime_error() {
 #[test]
 fn verifier_rejects_out_of_bounds_jump_target() {
     let bad = Program {
+        halt_offset: None,
+        hoisted_classes: Vec::new(),
+        hoisted_functions: Vec::new(),
         source_path: None,
         constants: vec![],
         functions: vec![FunctionChunk {
+            fn_names: Vec::new(),
+            keeps_extra_args: false,
             name: b"__main".to_vec(),
             params: vec![],
             captures: vec![],

@@ -49,10 +49,12 @@ $b = $a;
 $c = clone $a;
 var_dump($a === $b, $a === $c, $a instanceof Named, $a instanceof Base, $a instanceof Child);
 echo $a->tag(), $a->label(), "|", $c->bumped(), "|", Child::who(), "|";
+// A private property of the parent does not exist for the child.
+echo @$a->secret ?? "undefined", "\n";
 try {
-    echo $a->secret;
+    echo (new Base(1))->secret;
 } catch (Error $e) {
-    echo "vis_blocked\n";
+    echo $e->getMessage(), "\n";
 }
 "#;
     let src = source_from_bytes("oop.php", code.to_vec());
@@ -60,7 +62,7 @@ try {
     execute_source(&src, &mut host, ExecutionBudget::default()).unwrap();
     assert_eq!(
         String::from_utf8(host.stdout).unwrap(),
-        "bool(true)\nbool(false)\nbool(true)\nbool(true)\nbool(true)\n[T]child:5:7|106|child|vis_blocked\n"
+        "bool(true)\nbool(false)\nbool(true)\nbool(true)\nbool(true)\n[T]child:5:7|106|child|undefined\nCannot access private property Base::$secret\n"
     );
 }
 

@@ -60,9 +60,8 @@ fn run_clean(code: &str) -> String {
             h.live_objects(),
             h.live_closures(),
             h.live_generators(),
-            h.live_exceptions(),
         ),
-        (0, 0, 0, 0, 0, 0),
+        (0, 0, 0, 0, 0),
         "heap leaked live values after VM shutdown"
     );
     String::from_utf8_lossy(&host.stdout).into_owned()

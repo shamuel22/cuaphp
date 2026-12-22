@@ -1,17 +1,17 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::bytecode::{
-    AttributeSpec, CallArg, CallSpec, CaptureBinding, CaptureSpec, CatchClause, ClassBlueprint,
-    ClassConstSpec, ConstId, Constant, EnumCaseSpec, ExceptionRegion, FuncId, FunctionChunk,
-    IncludeKind, Instruction, MethodSpec, ParamSpec, Program, PropertySpec, Reg, TypeHint,
-    Visibility, verify_program,
+    AttributeSpec, CallArg, CallSpec, CalleeRef, CaptureBinding, CaptureSpec, CatchClause,
+    ClassBlueprint, ClassConstSpec, ClassKind, ConstId, Constant, EnumCaseSpec, ExceptionRegion,
+    FetchMode, FnName, FuncId, FunctionChunk, IncludeKind, Instruction, MethodSpec, NameRef,
+    ParamSpec, Program, PropertySpec, Reg, TypeHint, Visibility, verify_program,
 };
 use crate::host::Diagnostic;
 use crate::source::{SourceFile, Span};
 use crate::syntax::ast::{
     self, AttributeDecl, BinaryOp, CallArgExpr, CallTarget, CastKind, ClassDecl, ClosureUse,
-    DestructItem, DestructTarget, Expr, ExprKind, LValue, LogicalOp, NewTarget, Param, Stmt,
-    StmtKind, UnaryOp,
+    DestructItem, DestructTarget, Expr, ExprKind, LValue, LogicalOp, Name, NewTarget, Param, Stmt,
+    StmtKind, TraitRule, UnaryOp, UseKind,
 };
 
 /// Lower an AST into an immutable, verified multi-function/class register-bytecode `Program`.
@@ -24,7 +24,13 @@ pub fn compile(source: &SourceFile, ast: &ast::Program) -> Result<Program, Diagn
         strict_types: ast.strict_types,
         current_namespace: None,
         use_aliases: HashMap::new(),
+        fn_aliases: HashMap::new(),
+        const_aliases: HashMap::new(),
         fn_scope: Vec::new(),
+        class_scope: Vec::new(),
+        hoisted_functions: Vec::new(),
+        hoisted_classes: Vec::new(),
+        halt_offset: None,
     };
 
     state
@@ -32,6 +38,7 @@ pub fn compile(source: &SourceFile, ast: &ast::Program) -> Result<Program, Diagn
         .push(empty_chunk(b"__main".to_vec(), None, ast.strict_types));
 
     let mut main_fn = FnCompiler::new(&mut state, b"__main".to_vec(), None, false);
+    main_fn.is_main = true;
     for stmt in &ast.statements {
         main_fn.compile_stmt(stmt)?;
     }
@@ -45,6 +52,9 @@ pub fn compile(source: &SourceFile, ast: &ast::Program) -> Result<Program, Diagn
         constants: state.constants,
         functions: state.functions,
         classes: state.classes,
+        hoisted_functions: state.hoisted_functions,
+        hoisted_classes: state.hoisted_classes,
+        halt_offset: state.halt_offset,
     };
     verify_program(&program).map_err(|err| {
         Diagnostic::internal_error(format!("bytecode verification failed: {err}"))
@@ -66,15 +76,26 @@ fn empty_chunk(name: Vec<u8>, return_type: Option<TypeHint>, strict_types: bool)
         line_map: Vec::new(),
         register_count: 0,
         call_specs: Vec::new(),
+        fn_names: Vec::new(),
         capture_bindings: Vec::new(),
         exception_regions: Vec::new(),
         static_count: 0,
         line: 0,
+        keeps_extra_args: false,
     }
 }
 
 /// Name given to anonymous functions until [`ProgramCompiler::closure_name`] locates them.
 const CLOSURE: &[u8] = b"{closure}";
+
+/// Name of the function holding a constant expression.
+const CONST_EXPR: &[u8] = b"[constant expression]";
+
+/// Class whose members are being compiled.
+struct ClassScope {
+    name: Vec<u8>,
+    is_trait: bool,
+}
 
 struct ProgramCompiler<'a> {
     source: &'a SourceFile,
@@ -84,6 +105,12 @@ struct ProgramCompiler<'a> {
     strict_types: bool,
     current_namespace: Option<Vec<u8>>,
     use_aliases: HashMap<Vec<u8>, Vec<u8>>,
+    fn_aliases: HashMap<Vec<u8>, Vec<u8>>,
+    const_aliases: HashMap<Vec<u8>, Vec<u8>>,
+    class_scope: Vec<ClassScope>,
+    hoisted_functions: Vec<FuncId>,
+    hoisted_classes: Vec<u32>,
+    halt_offset: Option<usize>,
     /// Names of the functions being compiled, outermost first.
     fn_scope: Vec<Vec<u8>>,
 }
@@ -124,42 +151,131 @@ impl<'a> ProgramCompiler<'a> {
         }
     }
 
+    fn in_namespace(&self, raw: &[u8]) -> Vec<u8> {
+        match &self.current_namespace {
+            Some(ns) if !ns.is_empty() => [ns.as_slice(), b"\\", raw].concat(),
+            _ => raw.to_vec(),
+        }
+    }
+
+    /// Resolve an absolute, namespace-relative or qualified name; `None` if unqualified.
+    fn resolve_qualified(&self, raw: &[u8]) -> Option<Vec<u8>> {
+        if let Some(abs) = raw.strip_prefix(b"\\") {
+            return Some(abs.to_vec());
+        }
+        let pos = raw.iter().position(|&b| b == b'\\')?;
+        if raw[..pos].eq_ignore_ascii_case(b"namespace") {
+            return Some(self.in_namespace(&raw[pos + 1..]));
+        }
+        Some(
+            match self.use_aliases.get(&raw[..pos].to_ascii_lowercase()) {
+                Some(target) => [target.as_slice(), &raw[pos..]].concat(),
+                None => self.in_namespace(raw),
+            },
+        )
+    }
+
     fn resolve_class_name(&self, raw: &[u8]) -> Vec<u8> {
         if raw.eq_ignore_ascii_case(b"self")
             || raw.eq_ignore_ascii_case(b"parent")
             || raw.eq_ignore_ascii_case(b"static")
-            || raw.eq_ignore_ascii_case(b"never")
         {
             return raw.to_vec();
         }
-        if let Some(abs) = raw.strip_prefix(b"\\") {
-            return abs.to_vec();
+        if let Some(name) = self.resolve_qualified(raw) {
+            return name;
         }
-        let first_sep = raw.iter().position(|&b| b == b'\\');
-        let head = match first_sep {
-            Some(pos) => &raw[..pos],
-            None => raw,
-        };
-        let head_lower: Vec<u8> = head.iter().map(u8::to_ascii_lowercase).collect();
-        if let Some(target) = self.use_aliases.get(&head_lower) {
-            return match first_sep {
-                Some(pos) => {
-                    let mut out = target.clone();
-                    out.extend_from_slice(&raw[pos..]);
-                    out
+        match self.use_aliases.get(&raw.to_ascii_lowercase()) {
+            Some(target) => target.clone(),
+            None => self.in_namespace(raw),
+        }
+    }
+
+    /// Fully qualified function name, plus the global one an unqualified name may also mean.
+    fn resolve_fn_name(&self, raw: &[u8]) -> FnName {
+        let lower = raw.to_ascii_lowercase();
+        let (full, fallback) = match self.resolve_qualified(raw) {
+            Some(name) => (name, None),
+            None => match self.fn_aliases.get(&lower) {
+                Some(target) => (target.clone(), None),
+                None => {
+                    let full = self.in_namespace(raw);
+                    let fallback = (full.len() != raw.len()).then_some(lower);
+                    (full, fallback)
                 }
-                None => target.clone(),
-            };
+            },
+        };
+        FnName {
+            lower: full.to_ascii_lowercase(),
+            display: full,
+            fallback,
         }
-        match &self.current_namespace {
-            Some(ns) if !ns.is_empty() => {
-                let mut out = ns.clone();
-                out.push(b'\\');
-                out.extend_from_slice(raw);
-                out
+    }
+
+    fn resolve_const_name(&self, raw: &[u8]) -> (Vec<u8>, Option<Vec<u8>>) {
+        if let Some(name) = self.resolve_qualified(raw) {
+            return (name, None);
+        }
+        if let Some(target) = self.const_aliases.get(raw) {
+            return (target.clone(), None);
+        }
+        let full = self.in_namespace(raw);
+        let fallback = (full.len() != raw.len()).then(|| raw.to_vec());
+        (full, fallback)
+    }
+
+    /// `__CLASS__` and friends. `None` if `name` is an ordinary constant, or `__CLASS__` inside
+    /// a trait, which is only known at run time.
+    fn magic_constant(&self, name: &[u8]) -> Option<Constant> {
+        let class = self.class_scope.last();
+        let text = match name.to_ascii_uppercase().as_slice() {
+            b"__CLASS__" => match class {
+                Some(c) if c.is_trait => return None,
+                Some(c) => c.name.clone(),
+                None => Vec::new(),
+            },
+            b"__TRAIT__" => class
+                .filter(|c| c.is_trait)
+                .map(|c| c.name.clone())
+                .unwrap_or_default(),
+            b"__NAMESPACE__" => self.current_namespace.clone().unwrap_or_default(),
+            b"__METHOD__" => self.fn_scope.last().cloned().unwrap_or_default(),
+            b"__FUNCTION__" => {
+                let full = self.fn_scope.last().map_or(b"".as_slice(), Vec::as_slice);
+                let is_method = !full.starts_with(b"{closure");
+                match full
+                    .windows(2)
+                    .position(|w| w == b"::")
+                    .filter(|_| is_method)
+                {
+                    Some(pos) => full[pos + 2..].to_vec(),
+                    None => full.to_vec(),
+                }
             }
-            _ => raw.to_vec(),
-        }
+            b"__COMPILER_HALT_OFFSET__" => {
+                return self.halt_offset.map(|n| Constant::Int(n as i64));
+            }
+            _ => return None,
+        };
+        Some(Constant::Bytes(text))
+    }
+
+    fn file_name(&self) -> Vec<u8> {
+        self.source.path().as_os_str().as_encoded_bytes().to_vec()
+    }
+
+    fn dir_name(&self) -> Vec<u8> {
+        let dir = self.source.path().parent();
+        dir.map(|p| p.as_os_str().as_encoded_bytes().to_vec())
+            .unwrap_or_default()
+    }
+
+    fn compile_error(&self, message: impl Into<String>, span: Span) -> Diagnostic {
+        Diagnostic::compile_error(
+            message,
+            self.source.path().to_path_buf(),
+            self.source.line_col(span.start),
+        )
     }
 
     fn resolve_type_hint(&self, hint: &TypeHint) -> TypeHint {
@@ -168,6 +284,9 @@ impl<'a> ProgramCompiler<'a> {
             TypeHint::Nullable(sub) => TypeHint::Nullable(Box::new(self.resolve_type_hint(sub))),
             TypeHint::Union(parts) => {
                 TypeHint::Union(parts.iter().map(|p| self.resolve_type_hint(p)).collect())
+            }
+            TypeHint::Intersection(parts) => {
+                TypeHint::Intersection(parts.iter().map(|p| self.resolve_type_hint(p)).collect())
             }
             other => other.clone(),
         }
@@ -182,30 +301,62 @@ impl<'a> ProgramCompiler<'a> {
             let name = self.resolve_class_name(&a.name);
             let mut args = Vec::with_capacity(a.args.len());
             for arg in &a.args {
-                args.push(self.eval_const_expr(arg)?);
+                args.push((arg.name.clone(), self.eval_const_expr(&arg.value)?));
             }
             out.push(AttributeSpec { name, args });
         }
         Ok(out)
     }
 
+    /// Constant-pool entry for an expression: its value if it is known now, else a function
+    /// computing it.
     fn eval_const_expr(&mut self, expr: &Expr) -> Result<ConstId, Diagnostic> {
-        let c = self.fold_const_expr(expr)?;
+        let c = match self.fold_const_expr(expr) {
+            Some(c) => c,
+            None => {
+                let body = [Stmt {
+                    kind: StmtKind::Return(Some(expr.clone())),
+                    span: expr.span,
+                }];
+                // `__FUNCTION__` and closure names refer to the enclosing scope.
+                let func = self.compile_function(
+                    CONST_EXPR.to_vec(),
+                    &[],
+                    &[],
+                    None,
+                    &body,
+                    false,
+                    expr.span,
+                )?;
+                Constant::Thunk(func)
+            }
+        };
         Ok(self.add_const(c))
     }
 
-    fn fold_const_expr(&self, expr: &Expr) -> Result<Constant, Diagnostic> {
-        Ok(match &expr.kind {
+    fn fold_const_expr(&self, expr: &Expr) -> Option<Constant> {
+        Some(match &expr.kind {
             ExprKind::Null => Constant::Null,
             ExprKind::Bool(b) => Constant::Bool(*b),
             ExprKind::Int(n) => Constant::Int(*n),
             ExprKind::Float(f) => Constant::Float(*f),
             ExprKind::Bytes(b) => Constant::Bytes(b.clone()),
+            ExprKind::MagicDir => Constant::Bytes(self.dir_name()),
+            ExprKind::MagicFile => Constant::Bytes(self.file_name()),
+            ExprKind::MagicLine(n) => Constant::Int(i64::from(*n)),
+            ExprKind::ConstFetch(name) => self.magic_constant(name)?,
             ExprKind::Array(items) => {
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
+                    if item.by_ref || item.unpack {
+                        return None;
+                    }
                     let key = match &item.key {
-                        Some(k) => Some(self.fold_const_expr(k)?),
+                        Some(k) => match self.fold_const_expr(k)? {
+                            // Anything else needs a check or a deprecation at run time.
+                            k @ (Constant::Int(_) | Constant::Bytes(_)) => Some(k),
+                            _ => return None,
+                        },
                         None => None,
                     };
                     out.push((key, self.fold_const_expr(&item.value)?));
@@ -216,23 +367,12 @@ impl<'a> ProgramCompiler<'a> {
                 op: UnaryOp::Neg,
                 expr: inner,
             } => match inner.kind {
-                ExprKind::Int(n) => Constant::Int(n.wrapping_neg()),
+                ExprKind::Int(n) => Constant::Int(n.checked_neg()?),
+                ExprKind::Float(9_223_372_036_854_775_808.0) => return None,
                 ExprKind::Float(f) => Constant::Float(-f),
-                _ => {
-                    return Err(Diagnostic::compile_error(
-                        "Unsupported constant expression",
-                        self.source.path().to_path_buf(),
-                        self.source.line_col(expr.span.start),
-                    ));
-                }
+                _ => return None,
             },
-            _ => {
-                return Err(Diagnostic::compile_error(
-                    "Unsupported constant expression",
-                    self.source.path().to_path_buf(),
-                    self.source.line_col(expr.span.start),
-                ));
-            }
+            _ => return None,
         })
     }
 
@@ -254,7 +394,10 @@ impl<'a> ProgramCompiler<'a> {
         } else {
             name
         };
-        self.fn_scope.push(name.clone());
+        let is_const_expr = name == CONST_EXPR;
+        if !is_const_expr {
+            self.fn_scope.push(name.clone());
+        }
         let resolved_ret = return_type.as_ref().map(|h| self.resolve_type_hint(h));
         self.functions.push(empty_chunk(
             name.clone(),
@@ -266,12 +409,31 @@ impl<'a> ProgramCompiler<'a> {
         let mut capture_specs = Vec::with_capacity(uses.len());
         let mut fn_c = FnCompiler::new(self, name, resolved_ret, has_this);
 
+        // Slots first: defaults may refer to earlier parameters' names only by accident.
         for p in params {
+            fn_c.var_reg(&p.name, p.span)?;
+        }
+        let has_default = |p: &Param| p.default_expr.is_some() || p.variadic;
+        for (index, p) in params.iter().enumerate() {
             let slot = fn_c.var_reg(&p.name, p.span)?;
             let default_const = match &p.default_expr {
                 Some(e) => Some(fn_c.prog.eval_const_expr(e)?),
                 None => None,
             };
+            if let (Some(id), Some(e)) = (default_const, &p.default_expr)
+                && let Constant::Thunk(_) = fn_c.prog.constants[id.0 as usize]
+            {
+                let line = fn_c.line(e.span);
+                let skip = fn_c.emit_placeholder(Instruction::InitParam { slot, target: 0 }, line);
+                let mark = fn_c.stmt_temps.len();
+                let src = fn_c.compile_expr(e)?;
+                fn_c.emit(Instruction::StoreVar { slot, src }, line);
+                fn_c.release_temps_since(mark, line);
+                let after = fn_c.current_pc();
+                fn_c.patch_jump(skip, after);
+            }
+            // A default before a required parameter can never be used.
+            let default_const = default_const.filter(|_| params[index..].iter().all(has_default));
             let null_default =
                 matches!(&p.default_expr, Some(e) if matches!(e.kind, ExprKind::Null));
             let resolved_hint = p.type_hint.as_ref().map(|h| {
@@ -316,13 +478,32 @@ impl<'a> ProgramCompiler<'a> {
         chunk.params = param_specs;
         chunk.captures = capture_specs;
         chunk.line = decl_line;
-        self.fn_scope.pop();
+        if !is_const_expr {
+            self.fn_scope.pop();
+        }
         self.functions[func_id.0 as usize] = chunk;
         Ok(func_id)
     }
 
     fn compile_class_decl(&mut self, decl: &ClassDecl) -> Result<u32, Diagnostic> {
         let fqn = self.qualify_decl_name(&decl.name);
+        self.compile_class(decl, fqn)
+    }
+
+    fn compile_class(&mut self, decl: &ClassDecl, fqn: Vec<u8>) -> Result<u32, Diagnostic> {
+        self.class_scope.push(ClassScope {
+            name: fqn.clone(),
+            is_trait: decl.kind == ClassKind::Trait,
+        });
+        // Members do not see the names of functions around an anonymous class.
+        let outer_fns = std::mem::take(&mut self.fn_scope);
+        let result = self.compile_class_members(decl, fqn);
+        self.fn_scope = outer_fns;
+        self.class_scope.pop();
+        result
+    }
+
+    fn compile_class_members(&mut self, decl: &ClassDecl, fqn: Vec<u8>) -> Result<u32, Diagnostic> {
         let parent = decl.parent.as_ref().map(|p| self.resolve_class_name(p));
         let interfaces = decl
             .interfaces
@@ -333,6 +514,32 @@ impl<'a> ProgramCompiler<'a> {
             .traits
             .iter()
             .map(|t| self.resolve_class_name(t))
+            .collect();
+        let trait_rules = decl
+            .trait_rules
+            .iter()
+            .map(|r| match r {
+                TraitRule::InsteadOf {
+                    winner,
+                    method,
+                    losers,
+                } => TraitRule::InsteadOf {
+                    winner: self.resolve_class_name(winner),
+                    method: method.to_ascii_lowercase(),
+                    losers: losers.iter().map(|l| self.resolve_class_name(l)).collect(),
+                },
+                TraitRule::Alias {
+                    origin,
+                    method,
+                    alias,
+                    visibility,
+                } => TraitRule::Alias {
+                    origin: origin.as_ref().map(|o| self.resolve_class_name(o)),
+                    method: method.to_ascii_lowercase(),
+                    alias: alias.clone(),
+                    visibility: *visibility,
+                },
+            })
             .collect();
         let class_attrs = self.compile_attributes(&decl.attributes)?;
         let enum_backing = decl
@@ -362,6 +569,7 @@ impl<'a> ProgramCompiler<'a> {
             properties.push(PropertySpec {
                 name: p.name.clone(),
                 visibility: p.visibility,
+                set_visibility: p.set_visibility,
                 is_static: p.is_static,
                 is_readonly: p.is_readonly || decl.is_readonly,
                 type_hint: p.type_hint.as_ref().map(|h| self.resolve_type_hint(h)),
@@ -389,11 +597,12 @@ impl<'a> ProgramCompiler<'a> {
             let mut body_owned: Vec<Stmt> = Vec::new();
             if m.name.eq_ignore_ascii_case(b"__construct") {
                 for p in &m.params {
-                    if p.visibility.is_some() || p.is_readonly {
+                    if p.visibility.is_some() || p.set_visibility.is_some() || p.is_readonly {
                         let p_attrs = self.compile_attributes(&p.attributes)?;
                         properties.push(PropertySpec {
                             name: p.name.clone(),
                             visibility: p.visibility.unwrap_or(Visibility::Public),
+                            set_visibility: p.set_visibility,
                             is_static: false,
                             is_readonly: p.is_readonly || decl.is_readonly,
                             type_hint: p.type_hint.as_ref().map(|h| self.resolve_type_hint(h)),
@@ -409,7 +618,7 @@ impl<'a> ProgramCompiler<'a> {
                                             kind: ExprKind::Variable(b"this".to_vec()),
                                             span: p.span,
                                         }),
-                                        name: p.name.clone(),
+                                        name: Name::Static(p.name.clone()),
                                     },
                                     value: Box::new(Expr {
                                         kind: ExprKind::Variable(p.name.clone()),
@@ -456,6 +665,7 @@ impl<'a> ProgramCompiler<'a> {
             parent,
             interfaces,
             traits,
+            trait_rules,
             properties,
             constants,
             methods,
@@ -498,6 +708,17 @@ struct FnCompiler<'p, 's> {
     static_count: u32,
     /// Set immediately before compiling the operand of `isset` / `??` / `empty`.
     quiet_fetch: bool,
+    /// Set immediately before compiling the target of a larger `->` / `[]` chain.
+    chained: bool,
+    /// Set immediately before compiling an expression whose value is not used.
+    discard: bool,
+    /// Per open chain, the jumps taken when a `?->` finds null.
+    short_circuits: Vec<Vec<usize>>,
+    is_main: bool,
+    /// Statements around the current one, not counting blocks and namespaces.
+    nesting: u32,
+    keeps_extra_args: bool,
+    fn_names: Vec<FnName>,
     call_specs: Vec<CallSpec>,
     capture_bindings: Vec<Vec<CaptureBinding>>,
     exception_regions: Vec<ExceptionRegion>,
@@ -536,6 +757,13 @@ impl<'p, 's> FnCompiler<'p, 's> {
             finally_ctx: Vec::new(),
             static_count: 0,
             quiet_fetch: false,
+            chained: false,
+            discard: false,
+            short_circuits: Vec::new(),
+            is_main: false,
+            nesting: 0,
+            keeps_extra_args: false,
+            fn_names: Vec::new(),
             call_specs: Vec::new(),
             capture_bindings: Vec::new(),
             exception_regions: Vec::new(),
@@ -557,6 +785,8 @@ impl<'p, 's> FnCompiler<'p, 's> {
             line_map: self.line_map,
             register_count: self.next_reg,
             call_specs: self.call_specs,
+            fn_names: self.fn_names,
+            keeps_extra_args: self.keeps_extra_args,
             capture_bindings: self.capture_bindings,
             exception_regions: self.exception_regions,
             static_count: self.static_count,
@@ -565,6 +795,21 @@ impl<'p, 's> FnCompiler<'p, 's> {
     }
 
     fn compile_stmt(&mut self, stmt: &Stmt) -> Result<(), Diagnostic> {
+        if matches!(stmt.kind, StmtKind::Block(_) | StmtKind::Namespace { .. }) {
+            return self.compile_stmt_inner(stmt);
+        }
+        self.nesting += 1;
+        let res = self.compile_stmt_inner(stmt);
+        self.nesting -= 1;
+        res
+    }
+
+    /// Whether the statement being compiled is at the top level of the file.
+    fn at_top_level(&self) -> bool {
+        self.is_main && self.nesting == 1
+    }
+
+    fn compile_stmt_inner(&mut self, stmt: &Stmt) -> Result<(), Diagnostic> {
         let line = self.line(stmt.span);
         match &stmt.kind {
             StmtKind::Nop => Ok(()),
@@ -585,29 +830,39 @@ impl<'p, 's> FnCompiler<'p, 's> {
             }
             StmtKind::Namespace { name, body } => {
                 let prev_ns = self.prog.current_namespace.clone();
-                let prev_aliases = self.prog.use_aliases.clone();
+                let prev_aliases = std::mem::take(&mut self.prog.use_aliases);
+                let prev_fns = std::mem::take(&mut self.prog.fn_aliases);
+                let prev_consts = std::mem::take(&mut self.prog.const_aliases);
                 self.prog.current_namespace = name
                     .as_ref()
                     .map(|n| n.strip_prefix(b"\\").unwrap_or(n).to_vec());
-                self.prog.use_aliases.clear();
                 if let Some(stmts) = body {
                     for s in stmts {
                         self.compile_stmt(s)?;
                     }
                     self.prog.current_namespace = prev_ns;
                     self.prog.use_aliases = prev_aliases;
+                    self.prog.fn_aliases = prev_fns;
+                    self.prog.const_aliases = prev_consts;
                 }
                 Ok(())
             }
             StmtKind::UseImport(items) => {
                 for item in items {
-                    let key: Vec<u8> = item.alias.iter().map(u8::to_ascii_lowercase).collect();
-                    self.prog.use_aliases.insert(key, item.fqn.clone());
+                    let (key, fqn) = (item.alias.to_ascii_lowercase(), item.fqn.clone());
+                    match item.kind {
+                        UseKind::Class => self.prog.use_aliases.insert(key, fqn),
+                        UseKind::Function => self.prog.fn_aliases.insert(key, fqn),
+                        UseKind::Const => self.prog.const_aliases.insert(item.alias.clone(), fqn),
+                    };
                 }
                 Ok(())
             }
             StmtKind::ClassDecl(decl) => {
                 let class_idx = self.prog.compile_class_decl(decl)?;
+                if self.at_top_level() {
+                    self.prog.hoisted_classes.push(class_idx);
+                }
                 self.emit(Instruction::DeclareClass { class_idx }, line);
                 Ok(())
             }
@@ -622,8 +877,14 @@ impl<'p, 's> FnCompiler<'p, 's> {
             }
             StmtKind::Expr(expr) => {
                 let mark = self.stmt_temps.len();
+                self.discard = true;
                 let _ = self.compile_expr(expr)?;
                 self.release_temps_since(mark, line);
+                Ok(())
+            }
+            StmtKind::HaltCompiler(offset) => {
+                self.prog.halt_offset = Some(*offset);
+                self.emit(Instruction::Halt, line);
                 Ok(())
             }
             StmtKind::Block(stmts) => {
@@ -752,6 +1013,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
             } => {
                 let mark_init = self.stmt_temps.len();
                 for expr in init {
+                    self.discard = true;
                     let _ = self.compile_expr(expr)?;
                 }
                 self.release_temps_since(mark_init, line);
@@ -790,6 +1052,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 let step_start = self.current_pc();
                 let mark_s = self.stmt_temps.len();
                 for expr in step {
+                    self.discard = true;
                     let _ = self.compile_expr(expr)?;
                 }
                 self.release_temps_since(mark_s, line);
@@ -808,24 +1071,23 @@ impl<'p, 's> FnCompiler<'p, 's> {
             }
             StmtKind::Foreach {
                 iterable,
-                iterable_var,
                 key_var,
                 val_var,
                 by_ref,
                 body,
             } => {
                 let mark = self.stmt_temps.len();
-                let src = if *by_ref {
-                    let Some(vname) = iterable_var else {
-                        return Err(Diagnostic::compile_error(
-                            "foreach by-reference requires a variable",
-                            self.prog.source.path().to_path_buf(),
-                            self.prog.source.line_col(iterable.span.start),
-                        ));
-                    };
-                    self.var_reg(vname, iterable.span)?
-                } else {
-                    self.compile_expr(iterable)?
+                let src = match &iterable.kind {
+                    ExprKind::Variable(vname) if *by_ref => self.var_reg(vname, iterable.span)?,
+                    _ => match lvalue_of(iterable).filter(|_| *by_ref) {
+                        Some(lv) => {
+                            let place = self.compile_place(&lv, iterable.span)?;
+                            let slot = self.alloc_reg(iterable.span)?;
+                            self.bind_place(&place, slot, line);
+                            slot
+                        }
+                        None => self.compile_expr(iterable)?,
+                    },
                 };
                 self.emit(
                     Instruction::ForeachBegin {
@@ -878,6 +1140,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 Ok(())
             }
             StmtKind::Switch { subject, cases } => {
+                let mark = self.stmt_temps.len();
                 let subj_reg = self.compile_expr(subject)?;
                 let mut case_jumps: Vec<(usize, usize)> = Vec::new();
                 let mut default_idx: Option<usize> = None;
@@ -939,6 +1202,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 for pc in ctx.continue_patches {
                     self.patch_jump(pc, after);
                 }
+                self.release_temps_since(mark, line);
                 Ok(())
             }
             StmtKind::Break(level) | StmtKind::Continue(level) => {
@@ -995,63 +1259,65 @@ impl<'p, 's> FnCompiler<'p, 's> {
             }
             StmtKind::Unset(targets) => {
                 for target in targets {
-                    match target {
-                        LValue::Var(name) => {
-                            let slot = self.var_reg(name, stmt.span)?;
-                            self.emit(Instruction::UnsetVar { slot }, line);
+                    let mark = self.stmt_temps.len();
+                    let place = self.compile_unset_place(target, stmt.span)?;
+                    match place {
+                        Place::Var { slot, .. } => self.emit(Instruction::UnsetVar { slot }, line),
+                        Place::DynVar { name } => {
+                            self.emit(Instruction::UnsetDynVar { name }, line)
                         }
-                        LValue::Index { base, keys, .. } => {
-                            let base_slot = self.var_reg(base, stmt.span)?;
-                            let (key_start, key_count) = self.compile_key_chain(keys, stmt.span)?;
-                            self.emit(
-                                Instruction::ArrayPathUnset {
-                                    base_slot,
-                                    key_start,
-                                    key_count,
-                                },
-                                line,
-                            );
-                        }
-                        LValue::Property { object, name } => {
-                            let obj = self.compile_expr(object)?;
-                            let prop = self.prog.add_const(Constant::Bytes(name.clone()));
+                        Place::Elem {
+                            slot,
+                            key_start,
+                            key_count,
+                            ..
+                        } => self.emit(
+                            Instruction::ArrayPathUnset {
+                                base_slot: slot,
+                                key_start,
+                                key_count,
+                            },
+                            line,
+                        ),
+                        Place::Prop { obj, prop } => {
                             self.emit(Instruction::PropUnset { obj, prop }, line);
                         }
-                        LValue::PropertyIndex {
-                            object, name, keys, ..
-                        } => {
-                            let obj = self.compile_expr(object)?;
-                            let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                            let (key_start, key_count) = self.compile_key_chain(keys, stmt.span)?;
-                            self.emit(
-                                Instruction::PropPathUnset {
-                                    obj,
-                                    prop,
-                                    key_start,
-                                    key_count,
-                                },
-                                line,
-                            );
-                        }
-                        LValue::StaticProperty { .. } => {
-                            return Err(Diagnostic::compile_error(
-                                "Attempt to unset static property",
-                                self.prog.source.path().to_path_buf(),
-                                self.prog.source.line_col(stmt.span.start),
-                            ));
+                        Place::PropElem {
+                            obj,
+                            prop,
+                            key_start,
+                            key_count,
+                            ..
+                        } => self.emit(
+                            Instruction::PropPathUnset {
+                                obj,
+                                prop,
+                                key_start,
+                                key_count,
+                            },
+                            line,
+                        ),
+                        Place::Static { .. } => {
+                            return Err(self
+                                .prog
+                                .compile_error("Attempt to unset static property", stmt.span));
                         }
                     }
+                    self.release_temps_since(mark, line);
                 }
                 Ok(())
             }
             StmtKind::Global(vars) => {
                 for name in vars {
-                    let slot = self.var_reg(name, stmt.span)?;
-                    let name_const = self.prog.add_const(Constant::Bytes(name.clone()));
+                    let slot = match name {
+                        Name::Static(n) => self.var_reg(n, stmt.span)?,
+                        Name::Dynamic(_) => self.alloc_reg(stmt.span)?,
+                    };
+                    let name_ref = self.compile_name(name)?;
                     self.emit(
                         Instruction::BindGlobal {
                             slot,
-                            name: name_const,
+                            name: name_ref,
                         },
                         line,
                     );
@@ -1120,7 +1386,9 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 body,
             } => {
                 let fqn = self.prog.qualify_decl_name(name);
-                self.prog.compile_function(
+                let outer_class = std::mem::take(&mut self.prog.class_scope);
+                let outer_fns = std::mem::take(&mut self.prog.fn_scope);
+                let func_id = self.prog.compile_function(
                     fqn,
                     params,
                     &[],
@@ -1129,6 +1397,13 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     false,
                     stmt.span,
                 )?;
+                self.prog.class_scope = outer_class;
+                self.prog.fn_scope = outer_fns;
+                if self.at_top_level() {
+                    self.prog.hoisted_functions.push(func_id);
+                } else {
+                    self.emit(Instruction::DeclareFunction { func_id }, line);
+                }
                 Ok(())
             }
             StmtKind::Return(expr) => {
@@ -1137,11 +1412,6 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     None => None,
                 };
                 self.emit(Instruction::Return { src }, line);
-                Ok(())
-            }
-            StmtKind::Throw(expr) => {
-                let src = self.compile_expr(expr)?;
-                self.emit(Instruction::Throw { src }, line);
                 Ok(())
             }
             StmtKind::Try {
@@ -1256,7 +1526,670 @@ impl<'p, 's> FnCompiler<'p, 's> {
     }
 
     fn compile_expr(&mut self, expr: &Expr) -> Result<Reg, Diagnostic> {
+        let chained = std::mem::take(&mut self.chained);
+        let is_link = matches!(
+            expr.kind,
+            ExprKind::Index { .. }
+                | ExprKind::PropertyFetch { .. }
+                | ExprKind::NullsafePropertyFetch { .. }
+                | ExprKind::MethodCall { .. }
+                | ExprKind::NullsafeMethodCall { .. }
+                | ExprKind::Call {
+                    callee: CallTarget::Expr(_),
+                    ..
+                }
+        );
+        if chained || !is_link {
+            return self.compile_expr_inner(expr);
+        }
+        // Outermost link: a `?->` anywhere below that finds null makes the whole chain null.
+        self.short_circuits.push(Vec::new());
+        let result = self.compile_expr_inner(expr);
+        let jumps = self.short_circuits.pop().expect("balanced chains");
+        let dst = result?;
+        if !jumps.is_empty() {
+            let line = self.line(expr.span);
+            let done = self.emit_placeholder(Instruction::Jump { target: 0 }, line);
+            let null_pc = self.current_pc();
+            for j in jumps {
+                self.patch_jump(j, null_pc);
+            }
+            self.load_const(dst, Constant::Null, line);
+            let end = self.current_pc();
+            self.patch_jump(done, end);
+        }
+        Ok(dst)
+    }
+
+    /// Compile the target of a `->` or `[]`.
+    fn compile_link(&mut self, target: &Expr, quiet: bool) -> Result<Reg, Diagnostic> {
+        self.quiet_fetch = quiet;
+        self.chained = true;
+        self.compile_expr(target)
+    }
+
+    /// Leave the chain with null if `obj` is null.
+    fn short_circuit(&mut self, obj: Reg, span: Span) -> Result<(), Diagnostic> {
+        let line = self.line(span);
+        let cond = self.alloc_reg(span)?;
+        self.emit(
+            Instruction::NotNull {
+                dst: cond,
+                src: obj,
+            },
+            line,
+        );
+        let jump = self.emit_placeholder(Instruction::JumpIfFalse { cond, target: 0 }, line);
+        self.short_circuits
+            .last_mut()
+            .expect("inside a chain")
+            .push(jump);
+        Ok(())
+    }
+
+    fn load_const(&mut self, dst: Reg, constant: Constant, line: u32) {
+        let constant = self.prog.add_const(constant);
+        self.emit(Instruction::LoadConst { dst, constant }, line);
+    }
+
+    fn const_reg(&mut self, constant: Constant, span: Span) -> Result<Reg, Diagnostic> {
+        let dst = self.alloc_reg(span)?;
+        self.load_const(dst, constant, self.line(span));
+        Ok(dst)
+    }
+
+    fn const_name(&mut self, bytes: Vec<u8>) -> NameRef {
+        NameRef::Const(self.prog.add_const(Constant::Bytes(bytes)))
+    }
+
+    /// Member or variable name operand.
+    fn compile_name(&mut self, name: &Name) -> Result<NameRef, Diagnostic> {
+        Ok(match name {
+            Name::Static(n) => self.const_name(n.clone()),
+            Name::Dynamic(e) => NameRef::Reg(self.compile_expr(e)?),
+        })
+    }
+
+    /// Class operand, with static names resolved against `use` declarations.
+    fn compile_class_name(&mut self, class: &Name) -> Result<NameRef, Diagnostic> {
+        Ok(match class {
+            Name::Static(n) => {
+                let resolved = self.prog.resolve_class_name(n);
+                self.const_name(resolved)
+            }
+            Name::Dynamic(e) => NameRef::Reg(self.compile_expr(e)?),
+        })
+    }
+
+    fn add_fn_name(&mut self, raw: &[u8]) -> u32 {
+        let name = self.prog.resolve_fn_name(raw);
+        let global = name.fallback.as_ref().unwrap_or(&name.lower);
+        if matches!(
+            global.as_slice(),
+            b"func_get_args" | b"func_num_args" | b"func_get_arg"
+        ) {
+            self.keeps_extra_args = true;
+        }
+        self.fn_names.push(name);
+        self.fn_names.len() as u32 - 1
+    }
+
+    // --- Writable places ---
+
+    fn compile_place(&mut self, lv: &LValue, span: Span) -> Result<Place, Diagnostic> {
+        Ok(match lv {
+            LValue::Var(name) if name == b"this" => {
+                return Err(self.prog.compile_error("Cannot re-assign $this", span));
+            }
+            LValue::Var(name) => Place::Var {
+                slot: self.var_reg(name, span)?,
+                name: self.prog.add_const(Constant::Bytes(name.clone())),
+            },
+            LValue::DynVar(name) => Place::DynVar {
+                name: self.compile_expr(name)?,
+            },
+            LValue::Property { object, name } => {
+                let obj = self.compile_expr(object)?;
+                let prop = self.compile_name(name)?;
+                Place::Prop { obj, prop }
+            }
+            LValue::StaticProperty { class, name } => {
+                let class = self.compile_class_name(class)?;
+                let prop = self.compile_name(name)?;
+                Place::Static { class, prop }
+            }
+            LValue::Temp(e) => Place::Var {
+                slot: self.compile_expr(e)?,
+                name: self.prog.add_const(Constant::Bytes(Vec::new())),
+            },
+            LValue::Index { base, keys, append } => {
+                let append = *append;
+                let slot = match &**base {
+                    LValue::Var(name) => self.var_reg(name, span)?,
+                    LValue::Property { object, name } => {
+                        let obj = self.compile_expr(object)?;
+                        let prop = self.compile_name(name)?;
+                        let (key_start, key_count) = self.compile_key_chain(keys, span)?;
+                        return Ok(Place::PropElem {
+                            obj,
+                            prop,
+                            key_start,
+                            key_count,
+                            append,
+                        });
+                    }
+                    other => match self.compile_place(other, span)? {
+                        Place::Var { slot, .. } => slot,
+                        place => {
+                            let slot = self.alloc_reg(span)?;
+                            self.bind_place(&place, slot, self.line(span));
+                            slot
+                        }
+                    },
+                };
+                let (key_start, key_count) = self.compile_key_chain(keys, span)?;
+                Place::Elem {
+                    slot,
+                    key_start,
+                    key_count,
+                    append,
+                }
+            }
+        })
+    }
+
+    /// Like `compile_place`, but without creating or complaining about missing containers.
+    fn compile_unset_place(&mut self, lv: &LValue, span: Span) -> Result<Place, Diagnostic> {
+        if let LValue::Var(name) = lv
+            && name == b"this"
+        {
+            return Err(self.prog.compile_error("Cannot unset $this", span));
+        }
+        // `unset($a->b->c)` is silent about `$a->b` not being an object.
+        if let LValue::Property { object, name } = lv
+            && matches!(object.kind, ExprKind::PropertyFetch { .. })
+        {
+            let obj = self.compile_link(object, true)?;
+            let prop = self.compile_name(name)?;
+            return Ok(Place::Prop { obj, prop });
+        }
+        self.compile_place(lv, span)
+    }
+
+    fn read_place(&mut self, place: &Place, quiet: bool, span: Span) -> Result<Reg, Diagnostic> {
+        let line = self.line(span);
+        let dst = self.alloc_reg(span)?;
+        let keys = match *place {
+            Place::Var { slot, name } => {
+                self.read_slot(dst, slot, name, quiet, line);
+                None
+            }
+            Place::DynVar { name } => {
+                self.emit(Instruction::ReadDynVar { dst, name, quiet }, line);
+                None
+            }
+            Place::Prop { obj, prop } => {
+                self.emit(
+                    Instruction::PropGet {
+                        dst,
+                        obj,
+                        prop,
+                        quiet,
+                    },
+                    line,
+                );
+                None
+            }
+            Place::Static { class, prop } => {
+                self.emit(
+                    Instruction::StaticPropGet {
+                        dst,
+                        class_name: class,
+                        prop,
+                        quiet,
+                    },
+                    line,
+                );
+                None
+            }
+            // `$a[] .= x` starts from null.
+            Place::Elem { append: true, .. } | Place::PropElem { append: true, .. } => {
+                self.load_const(dst, Constant::Null, line);
+                None
+            }
+            Place::Elem {
+                slot,
+                key_start,
+                key_count,
+                ..
+            } => Some((slot, false, key_start, key_count)),
+            Place::PropElem {
+                obj,
+                prop,
+                key_start,
+                key_count,
+                ..
+            } => {
+                self.emit(
+                    Instruction::PropGet {
+                        dst,
+                        obj,
+                        prop,
+                        quiet,
+                    },
+                    line,
+                );
+                Some((dst, true, key_start, key_count))
+            }
+        };
+        if let Some((mut arr, mut take, key_start, key_count)) = keys {
+            for i in 0..key_count {
+                self.emit(
+                    Instruction::ArrayGet {
+                        dst,
+                        arr,
+                        key: Reg(key_start.0 + i),
+                        mode: if quiet {
+                            FetchMode::Quiet
+                        } else {
+                            FetchMode::Modify
+                        },
+                        take,
+                    },
+                    line,
+                );
+                (arr, take) = (dst, true);
+            }
+        }
+        Ok(dst)
+    }
+
+    fn read_slot(&mut self, dst: Reg, slot: Reg, name: ConstId, quiet: bool, line: u32) {
+        self.emit(
+            if quiet {
+                Instruction::Move { dst, src: slot }
+            } else {
+                Instruction::ReadVar { dst, slot, name }
+            },
+            line,
+        );
+    }
+
+    fn write_place(&mut self, place: &Place, val: Reg, span: Span) -> Result<Reg, Diagnostic> {
+        let line = self.line(span);
+        let dst = self.alloc_reg(span)?;
+        let write = match *place {
+            Place::Var { slot, .. } => Instruction::AssignVar {
+                dst,
+                slot,
+                src: val,
+            },
+            Place::DynVar { name } => {
+                let slot = self.alloc_reg(span)?;
+                self.emit(
+                    Instruction::BindDynVar {
+                        dst_slot: slot,
+                        name,
+                    },
+                    line,
+                );
+                Instruction::AssignVar {
+                    dst,
+                    slot,
+                    src: val,
+                }
+            }
+            Place::Elem {
+                slot,
+                key_start,
+                key_count,
+                append,
+            } => Instruction::ArrayPathAssign {
+                dst,
+                base_slot: slot,
+                key_start,
+                key_count,
+                append,
+                val,
+            },
+            Place::Prop { obj, prop } => Instruction::PropSet {
+                dst,
+                obj,
+                prop,
+                val,
+            },
+            Place::PropElem {
+                obj,
+                prop,
+                key_start,
+                key_count,
+                append,
+            } => Instruction::PropPathAssign {
+                dst,
+                obj,
+                prop,
+                key_start,
+                key_count,
+                append,
+                val,
+            },
+            Place::Static { class, prop } => Instruction::StaticPropSet {
+                dst,
+                class_name: class,
+                prop,
+                val,
+            },
+        };
+        self.emit(write, line);
+        Ok(dst)
+    }
+
+    /// Make `dst_slot` an alias of the place, creating it if needed.
+    fn bind_place(&mut self, place: &Place, dst_slot: Reg, line: u32) {
+        self.emit(
+            match *place {
+                Place::Var { slot, .. } => Instruction::BindVarRef {
+                    dst_slot,
+                    src_slot: slot,
+                },
+                Place::DynVar { name } => Instruction::BindDynVar { dst_slot, name },
+                Place::Elem {
+                    slot,
+                    key_start,
+                    key_count,
+                    append,
+                } => Instruction::BindArrayElemRef {
+                    dst_slot,
+                    base_slot: slot,
+                    key_start,
+                    key_count,
+                    append,
+                },
+                Place::Prop { obj, prop } => Instruction::BindPropRef {
+                    dst_slot,
+                    obj,
+                    prop,
+                },
+                Place::PropElem {
+                    obj,
+                    prop,
+                    key_start,
+                    key_count,
+                    append,
+                } => Instruction::BindPropElemRef {
+                    dst_slot,
+                    obj,
+                    prop,
+                    key_start,
+                    key_count,
+                    append,
+                },
+                Place::Static { class, prop } => Instruction::BindStaticRef {
+                    dst_slot,
+                    class_name: class,
+                    prop,
+                },
+            },
+            line,
+        );
+    }
+
+    /// Make the place an alias of `src_slot`.
+    fn set_place_ref(
+        &mut self,
+        place: &Place,
+        src_slot: Reg,
+        span: Span,
+    ) -> Result<(), Diagnostic> {
+        let line = self.line(span);
+        let instr = match *place {
+            Place::Var { slot, .. } => Instruction::BindVarRef {
+                dst_slot: slot,
+                src_slot,
+            },
+            Place::DynVar { .. } => {
+                return Err(self.prog.compile_error(
+                    "Binding a dynamically named variable by reference is not supported",
+                    span,
+                ));
+            }
+            Place::Elem {
+                slot,
+                key_start,
+                key_count,
+                append,
+            } => Instruction::SetElemRef {
+                base_slot: slot,
+                key_start,
+                key_count,
+                append,
+                src_slot,
+            },
+            Place::Prop { obj, prop } => Instruction::SetPropRef {
+                obj,
+                prop,
+                src_slot,
+            },
+            Place::PropElem {
+                obj,
+                prop,
+                key_start,
+                key_count,
+                append,
+            } => {
+                let slot = self.alloc_reg(span)?;
+                self.emit(
+                    Instruction::BindPropRef {
+                        dst_slot: slot,
+                        obj,
+                        prop,
+                    },
+                    line,
+                );
+                Instruction::SetElemRef {
+                    base_slot: slot,
+                    key_start,
+                    key_count,
+                    append,
+                    src_slot,
+                }
+            }
+            Place::Static { class, prop } => Instruction::SetStaticRef {
+                class_name: class,
+                prop,
+                src_slot,
+            },
+        };
+        self.emit(instr, line);
+        Ok(())
+    }
+
+    /// `isset(expr)`, or `!empty(expr)` with `non_empty`.
+    fn compile_isset(&mut self, expr: &Expr, non_empty: bool) -> Result<Reg, Diagnostic> {
+        let line = self.line(expr.span);
+        let dst = self.alloc_reg(expr.span)?;
+        match &expr.kind {
+            ExprKind::Variable(name) if !non_empty => {
+                let slot = self.var_reg(name, expr.span)?;
+                self.emit(Instruction::IssetVar { dst, slot }, line);
+            }
+            ExprKind::Index {
+                target,
+                key: Some(key),
+            } => {
+                let (arr, take) = match &target.kind {
+                    ExprKind::Variable(name) => (self.var_reg(name, target.span)?, false),
+                    _ => (self.compile_quiet(target)?, true),
+                };
+                let key = self.compile_expr(key)?;
+                self.emit(
+                    Instruction::IssetElem {
+                        dst,
+                        arr,
+                        key,
+                        non_empty,
+                        take,
+                    },
+                    line,
+                );
+            }
+            ExprKind::PropertyFetch { object, name }
+            | ExprKind::NullsafePropertyFetch { object, name } => {
+                let obj = self.compile_quiet(object)?;
+                let prop = self.compile_name(name)?;
+                self.emit(
+                    Instruction::IssetProp {
+                        dst,
+                        obj,
+                        prop,
+                        non_empty,
+                    },
+                    line,
+                );
+            }
+            ExprKind::StaticPropertyFetch { .. } | ExprKind::DynVariable(_) if !non_empty => {
+                let src = self.compile_quiet(expr)?;
+                self.emit(Instruction::NotNull { dst, src }, line);
+            }
+            _ if non_empty => {
+                let src = self.compile_quiet(expr)?;
+                self.emit(Instruction::ToBool { dst, src }, line);
+            }
+            _ => {
+                return Err(self.prog.compile_error(
+                    "Cannot use isset() on the result of an expression (you can use \"null !== expression\" instead)",
+                    expr.span,
+                ));
+            }
+        }
+        Ok(dst)
+    }
+
+    fn mark_generator(&mut self, span: Span) -> Result<(), Diagnostic> {
+        if self.is_main {
+            let msg = "The \"yield\" expression can only be used inside a function";
+            return Err(self.prog.compile_error(msg, span));
+        }
+        self.is_generator = true;
+        Ok(())
+    }
+
+    /// `yield from`: hand over to another generator, or yield the elements of a traversable.
+    fn compile_yield_from(&mut self, inner: &Expr, span: Span) -> Result<Reg, Diagnostic> {
+        self.mark_generator(span)?;
+        let line = self.line(span);
+        let src = self.compile_expr(inner)?;
+        let dst = self.alloc_reg(span)?;
+        let (key, val) = (self.alloc_reg(span)?, self.alloc_reg(span)?);
+        let cond = self.alloc_reg(span)?;
+        let class_name = self.const_name(b"Generator".to_vec());
+        self.emit(
+            Instruction::InstanceOf {
+                dst: cond,
+                obj: src,
+                class_name,
+            },
+            line,
+        );
+        let to_items = self.emit_placeholder(Instruction::JumpIfFalse { cond, target: 0 }, line);
+
+        let no_args = self.add_call_spec(Vec::new());
+        let with_sent = self.add_call_spec(vec![CallArg {
+            name: None,
+            reg: dst,
+            ref_slot: None,
+            temporary: false,
+            unpack: false,
+        }]);
+        let call = |s: &mut Self, dst: Reg, name: &[u8], call_spec: u32| {
+            let method = s.const_name(name.to_vec());
+            s.emit(
+                Instruction::CallMethod {
+                    dst,
+                    obj: src,
+                    method,
+                    call_spec,
+                },
+                line,
+            );
+        };
+        let next = self.current_pc();
+        call(self, cond, b"valid", no_args);
+        let finished = self.emit_placeholder(Instruction::JumpIfFalse { cond, target: 0 }, line);
+        call(self, key, b"key", no_args);
+        call(self, val, b"current", no_args);
+        let give = Instruction::Yield {
+            dst,
+            key: Some(key),
+            val: Some(val),
+            delegated: true,
+        };
+        self.emit(give, line);
+        call(self, val, b"send", with_sent);
+        self.emit(Instruction::Jump { target: next }, line);
+        let done = self.current_pc();
+        self.patch_jump(finished, done);
+        call(self, dst, b"getReturn", no_args);
+        let to_end = self.emit_placeholder(Instruction::Jump { target: 0 }, line);
+
+        let items = self.current_pc();
+        self.patch_jump(to_items, items);
+        self.emit(Instruction::ForeachBegin { src, by_ref: false }, line);
+        let advance = self.current_pc();
+        let step = self.emit_placeholder(
+            Instruction::ForeachNext {
+                key_slot: Some(key),
+                val_slot: val,
+                by_ref: false,
+                end_target: 0,
+            },
+            line,
+        );
+        self.emit(give, line);
+        self.emit(Instruction::Jump { target: advance }, line);
+        let after = self.current_pc();
+        if let Instruction::ForeachNext { end_target, .. } = &mut self.instructions[step] {
+            *end_target = after;
+        }
+        self.load_const(dst, Constant::Null, line);
+        let end = self.current_pc();
+        self.patch_jump(to_end, end);
+        Ok(dst)
+    }
+
+    /// `f(...)`: a closure over the function a call would reach.
+    fn compile_callable(&mut self, call: &Expr) -> Result<Reg, Diagnostic> {
+        let callee = match &call.kind {
+            ExprKind::Call { callee, .. } => match callee {
+                CallTarget::Named(name) => CalleeRef::Named(self.add_fn_name(name)),
+                CallTarget::Expr(e) => CalleeRef::Value(self.compile_expr(e)?),
+            },
+            ExprKind::MethodCall { object, name, .. } => CalleeRef::Method {
+                obj: self.compile_expr(object)?,
+                method: self.compile_name(name)?,
+            },
+            ExprKind::StaticMethodCall { class, name, .. } => CalleeRef::Static {
+                class: self.compile_class_name(class)?,
+                method: self.compile_name(name)?,
+            },
+            _ => {
+                return Err(self.prog.compile_error(
+                    "Cannot combine nullsafe operator with Closure creation",
+                    call.span,
+                ));
+            }
+        };
+        let dst = self.alloc_reg(call.span)?;
+        self.emit(
+            Instruction::MakeCallable { dst, callee },
+            self.line(call.span),
+        );
+        Ok(dst)
+    }
+
+    fn compile_expr_inner(&mut self, expr: &Expr) -> Result<Reg, Diagnostic> {
         let quiet = std::mem::take(&mut self.quiet_fetch);
+        let discard = std::mem::take(&mut self.discard);
         let line = self.line(expr.span);
         match &expr.kind {
             ExprKind::Null => {
@@ -1289,38 +2222,45 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 self.emit(Instruction::LoadConst { dst, constant: c }, line);
                 Ok(dst)
             }
+            ExprKind::Paren(inner) => self.compile_expr(inner),
             ExprKind::ConstFetch(name) => {
-                let clean = name.strip_prefix(b"\\").unwrap_or(name).to_vec();
-                let c = self.prog.add_const(Constant::Bytes(clean));
+                if let Some(c) = self.prog.magic_constant(name) {
+                    return self.const_reg(c, expr.span);
+                }
                 let dst = self.alloc_reg(expr.span)?;
-                self.emit(Instruction::ReadConst { dst, name: c }, line);
+                if name.eq_ignore_ascii_case(b"__CLASS__") {
+                    let class_name = self.const_name(b"self".to_vec());
+                    let name = self.const_name(b"class".to_vec());
+                    self.emit(
+                        Instruction::ClassConstGet {
+                            dst,
+                            class_name,
+                            name,
+                        },
+                        line,
+                    );
+                    return Ok(dst);
+                }
+                let (full, fallback) = self.prog.resolve_const_name(name);
+                let name = self.prog.add_const(Constant::Bytes(full));
+                let fallback = fallback.map(|n| self.prog.add_const(Constant::Bytes(n)));
+                self.emit(
+                    Instruction::ReadConst {
+                        dst,
+                        name,
+                        fallback,
+                    },
+                    line,
+                );
                 Ok(dst)
             }
             ExprKind::MagicDir => {
-                let dir = self
-                    .prog
-                    .source
-                    .path()
-                    .parent()
-                    .map(|p| p.to_string_lossy().into_owned().into_bytes())
-                    .unwrap_or_default();
-                let c = self.prog.add_const(Constant::Bytes(dir));
-                let dst = self.alloc_reg(expr.span)?;
-                self.emit(Instruction::LoadConst { dst, constant: c }, line);
-                Ok(dst)
+                let dir = self.prog.dir_name();
+                self.const_reg(Constant::Bytes(dir), expr.span)
             }
             ExprKind::MagicFile => {
-                let file = self
-                    .prog
-                    .source
-                    .path()
-                    .to_string_lossy()
-                    .into_owned()
-                    .into_bytes();
-                let c = self.prog.add_const(Constant::Bytes(file));
-                let dst = self.alloc_reg(expr.span)?;
-                self.emit(Instruction::LoadConst { dst, constant: c }, line);
-                Ok(dst)
+                let file = self.prog.file_name();
+                self.const_reg(Constant::Bytes(file), expr.span)
             }
             ExprKind::MagicLine(l) => {
                 let c = self.prog.add_const(Constant::Int(i64::from(*l)));
@@ -1329,73 +2269,101 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 Ok(dst)
             }
             ExprKind::Array(items) => {
-                let arr_reg = self.alloc_reg(expr.span)?;
-                self.emit(Instruction::NewArray { dst: arr_reg }, line);
+                // Literal tables become shared constants.
+                if items.len() > 4
+                    && let Some(c) = self.prog.fold_const_expr(expr)
+                {
+                    return self.const_reg(c, expr.span);
+                }
+                let arr = self.alloc_reg(expr.span)?;
+                self.emit(Instruction::NewArray { dst: arr }, line);
                 for item in items {
-                    if let Some(k) = &item.key {
-                        let kreg = self.compile_expr(k)?;
-                        let vreg = self.compile_expr(&item.value)?;
-                        self.emit(
-                            Instruction::ArrayInitSet {
-                                arr: arr_reg,
-                                key: kreg,
-                                val: vreg,
-                            },
-                            self.line(item.value.span),
-                        );
+                    let mark = self.stmt_temps.len();
+                    let item_line = self.line(item.value.span);
+                    if matches!(item.value.kind, ExprKind::EmptySlot) {
+                        return Err(self.prog.compile_error(
+                            "Cannot use empty array elements in arrays",
+                            expr.span,
+                        ));
+                    }
+                    let key = match &item.key {
+                        Some(k) => Some(self.compile_expr(k)?),
+                        None => None,
+                    };
+                    if item.by_ref {
+                        let Some(lv) = lvalue_of(&item.value) else {
+                            return Err(self
+                                .prog
+                                .compile_error("Cannot take a reference to a value", expr.span));
+                        };
+                        let place = self.compile_place(&lv, item.value.span)?;
+                        let src_slot = self.alloc_reg(item.value.span)?;
+                        self.bind_place(&place, src_slot, item_line);
+                        self.emit(Instruction::ArrayPushRef { arr, key, src_slot }, item_line);
                     } else {
-                        let vreg = self.compile_expr(&item.value)?;
+                        let val = self.compile_expr(&item.value)?;
                         self.emit(
-                            Instruction::ArrayPush {
-                                arr: arr_reg,
-                                val: vreg,
+                            match key {
+                                Some(key) => Instruction::ArrayInitSet { arr, key, val },
+                                None if item.unpack => Instruction::ArraySpread { arr, src: val },
+                                None => Instruction::ArrayPush { arr, val },
                             },
-                            self.line(item.value.span),
+                            item_line,
                         );
                     }
+                    self.recycle_temps_since(mark);
                 }
-                Ok(arr_reg)
+                Ok(arr)
             }
             ExprKind::Variable(name) => {
                 let slot = self.var_reg(name, expr.span)?;
                 let name_const = self.prog.add_const(Constant::Bytes(name.clone()));
                 let dst = self.alloc_reg(expr.span)?;
-                self.emit(
-                    Instruction::ReadVar {
-                        dst,
-                        slot,
-                        name: name_const,
-                    },
-                    line,
-                );
+                self.read_slot(dst, slot, name_const, quiet, line);
+                Ok(dst)
+            }
+            ExprKind::DynVariable(name) => {
+                let name = self.compile_expr(name)?;
+                let dst = self.alloc_reg(expr.span)?;
+                self.emit(Instruction::ReadDynVar { dst, name, quiet }, line);
                 Ok(dst)
             }
             ExprKind::Index { target, key } => {
-                let Some(k_expr) = key else {
-                    return Err(Diagnostic::parse_error(
-                        "Cannot use [] for reading",
-                        self.prog.source.path().to_path_buf(),
-                        self.prog.source.line_col(expr.span.start),
-                    ));
+                let Some(key) = key else {
+                    return Err(self
+                        .prog
+                        .compile_error("Cannot use [] for reading", expr.span));
                 };
-                self.quiet_fetch = quiet;
-                let arr_reg = self.compile_expr(target)?;
-                let key_reg = self.compile_expr(k_expr)?;
+                // Variables are read in place, everything else is a temporary to consume.
+                let (arr, take) = match &target.kind {
+                    ExprKind::Variable(name) => (self.var_reg(name, target.span)?, false),
+                    _ => (self.compile_link(target, quiet)?, true),
+                };
+                let key = self.compile_expr(key)?;
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(
                     Instruction::ArrayGet {
                         dst,
-                        arr: arr_reg,
-                        key: key_reg,
+                        arr,
+                        key,
+                        mode: if quiet {
+                            FetchMode::Quiet
+                        } else {
+                            FetchMode::Read
+                        },
+                        take,
                     },
                     line,
                 );
                 Ok(dst)
             }
-            ExprKind::PropertyFetch { object, name } => {
-                self.quiet_fetch = quiet;
-                let obj = self.compile_expr(object)?;
-                let prop = self.prog.add_const(Constant::Bytes(name.clone()));
+            ExprKind::PropertyFetch { object, name }
+            | ExprKind::NullsafePropertyFetch { object, name } => {
+                let obj = self.compile_link(object, quiet)?;
+                if matches!(expr.kind, ExprKind::NullsafePropertyFetch { .. }) {
+                    self.short_circuit(obj, expr.span)?;
+                }
+                let prop = self.compile_name(name)?;
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(
                     Instruction::PropGet {
@@ -1408,137 +2376,34 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 );
                 Ok(dst)
             }
-            ExprKind::NullsafePropertyFetch { object, name } => {
-                self.quiet_fetch = quiet;
-                let obj = self.compile_expr(object)?;
-                let dst = self.alloc_reg(expr.span)?;
-                let null_c = self.prog.add_const(Constant::Null);
-                let null_r = self.alloc_reg(expr.span)?;
-                self.emit(
-                    Instruction::LoadConst {
-                        dst: null_r,
-                        constant: null_c,
-                    },
-                    line,
-                );
-                let is_null = self.alloc_reg(expr.span)?;
-                self.emit(
-                    Instruction::Identical {
-                        dst: is_null,
-                        lhs: obj,
-                        rhs: null_r,
-                    },
-                    line,
-                );
-                let jmp_null = self.emit_placeholder(
-                    Instruction::JumpIfTrue {
-                        cond: is_null,
-                        target: 0,
-                    },
-                    line,
-                );
-                let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                self.emit(
-                    Instruction::PropGet {
-                        dst,
-                        obj,
-                        prop,
-                        quiet,
-                    },
-                    line,
-                );
-                let jmp_end = self.emit_placeholder(Instruction::Jump { target: 0 }, line);
-                let null_pc = self.current_pc();
-                self.patch_jump(jmp_null, null_pc);
-                self.emit(
-                    Instruction::LoadConst {
-                        dst,
-                        constant: null_c,
-                    },
-                    line,
-                );
-                let end_pc = self.current_pc();
-                self.patch_jump(jmp_end, end_pc);
-                Ok(dst)
-            }
-            ExprKind::MethodCall { object, name, args } => {
-                let obj = self.compile_expr(object)?;
-                let spec_idx = self.compile_call_spec(args)?;
-                let method = self.prog.add_const(Constant::Bytes(name.clone()));
+            ExprKind::MethodCall { object, name, args }
+            | ExprKind::NullsafeMethodCall { object, name, args } => {
+                let obj = self.compile_link(object, false)?;
+                if matches!(expr.kind, ExprKind::NullsafeMethodCall { .. }) {
+                    self.short_circuit(obj, expr.span)?;
+                }
+                let method = self.compile_name(name)?;
+                let call_spec = self.compile_call_spec(args, CalleeRef::Method { obj, method })?;
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(
                     Instruction::CallMethod {
                         dst,
                         obj,
                         method,
-                        call_spec: spec_idx,
+                        call_spec,
                     },
                     line,
                 );
                 Ok(dst)
             }
-            ExprKind::NullsafeMethodCall { object, name, args } => {
-                let obj = self.compile_expr(object)?;
-                let dst = self.alloc_reg(expr.span)?;
-                let null_c = self.prog.add_const(Constant::Null);
-                let null_r = self.alloc_reg(expr.span)?;
-                self.emit(
-                    Instruction::LoadConst {
-                        dst: null_r,
-                        constant: null_c,
-                    },
-                    line,
-                );
-                let is_null = self.alloc_reg(expr.span)?;
-                self.emit(
-                    Instruction::Identical {
-                        dst: is_null,
-                        lhs: obj,
-                        rhs: null_r,
-                    },
-                    line,
-                );
-                let jmp_null = self.emit_placeholder(
-                    Instruction::JumpIfTrue {
-                        cond: is_null,
-                        target: 0,
-                    },
-                    line,
-                );
-                let spec_idx = self.compile_call_spec(args)?;
-                let method = self.prog.add_const(Constant::Bytes(name.clone()));
-                self.emit(
-                    Instruction::CallMethod {
-                        dst,
-                        obj,
-                        method,
-                        call_spec: spec_idx,
-                    },
-                    line,
-                );
-                let jmp_end = self.emit_placeholder(Instruction::Jump { target: 0 }, line);
-                let null_pc = self.current_pc();
-                self.patch_jump(jmp_null, null_pc);
-                self.emit(
-                    Instruction::LoadConst {
-                        dst,
-                        constant: null_c,
-                    },
-                    line,
-                );
-                let end_pc = self.current_pc();
-                self.patch_jump(jmp_end, end_pc);
-                Ok(dst)
-            }
-            ExprKind::StaticPropertyFetch { class_name, name } => {
-                let resolved = self.prog.resolve_class_name(class_name);
-                let cname = self.prog.add_const(Constant::Bytes(resolved));
-                let prop = self.prog.add_const(Constant::Bytes(name.clone()));
+            ExprKind::StaticPropertyFetch { class, name } => {
+                let class_name = self.compile_class_name(class)?;
+                let prop = self.compile_name(name)?;
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(
                     Instruction::StaticPropGet {
                         dst,
-                        class_name: cname,
+                        class_name,
                         prop,
                         quiet,
                     },
@@ -1546,50 +2411,106 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 );
                 Ok(dst)
             }
-            ExprKind::StaticMethodCall {
-                class_name,
-                name,
-                args,
-            } => {
-                let resolved = self.prog.resolve_class_name(class_name);
-                let spec_idx = self.compile_call_spec(args)?;
-                let cname = self.prog.add_const(Constant::Bytes(resolved));
-                let method = self.prog.add_const(Constant::Bytes(name.clone()));
+            ExprKind::StaticMethodCall { class, name, args } => {
+                let class_name = self.compile_class_name(class)?;
+                let method = self.compile_name(name)?;
+                let callee = CalleeRef::Static {
+                    class: class_name,
+                    method,
+                };
+                let call_spec = self.compile_call_spec(args, callee)?;
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(
                     Instruction::CallStaticMethod {
                         dst,
-                        class_name: cname,
+                        class_name,
                         method,
-                        call_spec: spec_idx,
+                        call_spec,
                     },
                     line,
                 );
                 Ok(dst)
             }
-            ExprKind::ClassConstFetch { class_name, name } => {
-                let resolved = self.prog.resolve_class_name(class_name);
-                if name.eq_ignore_ascii_case(b"class")
-                    && !resolved.eq_ignore_ascii_case(b"self")
-                    && !resolved.eq_ignore_ascii_case(b"parent")
-                    && !resolved.eq_ignore_ascii_case(b"static")
+            ExprKind::ClassConstFetch { class, name } => {
+                if let (Name::Static(class), Name::Static(name)) = (class, name)
+                    && name.eq_ignore_ascii_case(b"class")
                 {
-                    let c = self.prog.add_const(Constant::Bytes(resolved));
-                    let dst = self.alloc_reg(expr.span)?;
-                    self.emit(Instruction::LoadConst { dst, constant: c }, line);
-                    return Ok(dst);
+                    let resolved = self.prog.resolve_class_name(class);
+                    let relative = [b"self".as_slice(), b"parent", b"static"]
+                        .iter()
+                        .any(|k| resolved.eq_ignore_ascii_case(k));
+                    if !relative {
+                        return self.const_reg(Constant::Bytes(resolved), expr.span);
+                    }
                 }
-                let cname = self.prog.add_const(Constant::Bytes(resolved));
-                let kname = self.prog.add_const(Constant::Bytes(name.clone()));
+                let class_name = self.compile_class_name(class)?;
+                let name = self.compile_name(name)?;
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(
                     Instruction::ClassConstGet {
                         dst,
-                        class_name: cname,
-                        name: kname,
+                        class_name,
+                        name,
                     },
                     line,
                 );
+                Ok(dst)
+            }
+            ExprKind::FirstClassCallable(call) => self.compile_callable(call),
+            ExprKind::Pipe { value, callee } => {
+                let reg = self.compile_expr(value)?;
+                let callee = self.compile_expr(callee)?;
+                let call_spec = self.add_call_spec(vec![CallArg {
+                    name: None,
+                    reg,
+                    ref_slot: None,
+                    temporary: false,
+                    unpack: false,
+                }]);
+                let dst = self.alloc_reg(expr.span)?;
+                self.emit(
+                    Instruction::CallValue {
+                        dst,
+                        callee,
+                        call_spec,
+                    },
+                    line,
+                );
+                Ok(dst)
+            }
+            ExprKind::Throw(inner) => {
+                let src = self.compile_expr(inner)?;
+                self.emit(Instruction::Throw { src }, line);
+                self.alloc_reg(expr.span)
+            }
+            ExprKind::Print(inner) => {
+                let src = self.compile_expr(inner)?;
+                self.emit(Instruction::Echo { src }, line);
+                self.const_reg(Constant::Int(1), expr.span)
+            }
+            ExprKind::YieldFrom(inner) => self.compile_yield_from(inner, expr.span),
+            ExprKind::CloneWith(args) => {
+                let param = |name: &[u8], at: usize| {
+                    args.iter().enumerate().find_map(|(i, a)| {
+                        let named = a.name.as_deref().map(|n| n == name);
+                        named.unwrap_or(i == at).then_some(&a.value)
+                    })
+                };
+                let Some(object) = param(b"object", 0) else {
+                    return Err(self
+                        .prog
+                        .compile_error("clone() expects at least 1 argument, 0 given", expr.span));
+                };
+                let src = self.compile_expr(object)?;
+                let props = match param(b"withProperties", 1) {
+                    Some(e) => Some(self.compile_expr(e)?),
+                    None => None,
+                };
+                let dst = self.alloc_reg(expr.span)?;
+                self.emit(Instruction::CloneObj { dst, src }, line);
+                if let Some(props) = props {
+                    self.emit(Instruction::AssignProps { obj: dst, props }, line);
+                }
                 Ok(dst)
             }
             ExprKind::Clone(inner) => {
@@ -1598,13 +2519,9 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 self.emit(Instruction::CloneObj { dst, src }, line);
                 Ok(dst)
             }
-            ExprKind::InstanceOf {
-                expr: inner,
-                class_name,
-            } => {
+            ExprKind::InstanceOf { expr: inner, class } => {
                 let obj = self.compile_expr(inner)?;
-                let resolved = self.prog.resolve_class_name(class_name);
-                let cname = self.prog.add_const(Constant::Bytes(resolved));
+                let cname = self.compile_class_name(class)?;
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(
                     Instruction::InstanceOf {
@@ -1638,171 +2555,61 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     CastKind::Bool => Instruction::CastBool { dst, src },
                     CastKind::Array => Instruction::CastArray { dst, src },
                     CastKind::Object => Instruction::CastObject { dst, src },
+                    CastKind::Void => {
+                        self.load_const(dst, Constant::Null, line);
+                        return Ok(dst);
+                    }
                 };
                 self.emit(instr, line);
                 Ok(dst)
             }
-            ExprKind::Update { target, inc, pre } => match target {
-                LValue::Var(name) => {
-                    let slot = self.var_reg(name, expr.span)?;
-                    let dst = self.alloc_reg(expr.span)?;
-                    let instr = if *inc {
-                        Instruction::IncVar {
-                            dst,
-                            slot,
-                            pre: *pre,
-                        }
+            ExprKind::Update { target, inc, pre } => {
+                let (inc, pre) = (*inc, *pre);
+                let place = self.compile_place(target, expr.span)?;
+                let step = |dst, slot, pre| {
+                    if inc {
+                        Instruction::IncVar { dst, slot, pre }
                     } else {
-                        Instruction::DecVar {
-                            dst,
-                            slot,
-                            pre: *pre,
-                        }
-                    };
-                    self.emit(instr, line);
-                    Ok(dst)
-                }
-                LValue::Index { base, keys, .. } => {
-                    let base_slot = self.var_reg(base, expr.span)?;
-                    let (key_start, key_count) = self.compile_key_chain(keys, expr.span)?;
-                    let dst = self.alloc_reg(expr.span)?;
-                    self.emit(
+                        Instruction::DecVar { dst, slot, pre }
+                    }
+                };
+                let dst = self.alloc_reg(expr.span)?;
+                match place {
+                    Place::Var { slot, .. } => self.emit(step(dst, slot, pre), line),
+                    Place::Elem {
+                        slot,
+                        key_start,
+                        key_count,
+                        append: false,
+                    } => self.emit(
                         Instruction::ArrayPathUpdate {
                             dst,
-                            base_slot,
+                            base_slot: slot,
                             key_start,
                             key_count,
-                            inc: *inc,
-                            pre: *pre,
+                            inc,
+                            pre,
                         },
                         line,
-                    );
-                    Ok(dst)
-                }
-                LValue::Property { object, name } => {
-                    let obj = self.compile_expr(object)?;
-                    let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                    let dst = self.alloc_reg(expr.span)?;
-                    self.emit(
+                    ),
+                    Place::Prop { obj, prop } => self.emit(
                         Instruction::PropUpdate {
                             dst,
                             obj,
                             prop,
-                            inc: *inc,
-                            pre: *pre,
+                            inc,
+                            pre,
                         },
                         line,
-                    );
-                    Ok(dst)
-                }
-                LValue::PropertyIndex {
-                    object, name, keys, ..
-                } => {
-                    let obj = self.compile_expr(object)?;
-                    let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                    let (key_start, key_count) = self.compile_key_chain(keys, expr.span)?;
-                    let mut cur = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::PropGet {
-                            dst: cur,
-                            obj,
-                            prop,
-                            quiet: false,
-                        },
-                        line,
-                    );
-                    for i in 0..key_count {
-                        let next = self.alloc_reg(expr.span)?;
-                        self.emit(
-                            Instruction::ArrayGet {
-                                dst: next,
-                                arr: cur,
-                                key: Reg(key_start.0 + i),
-                            },
-                            line,
-                        );
-                        cur = next;
+                    ),
+                    _ => {
+                        let cur = self.read_place(&place, false, expr.span)?;
+                        self.emit(step(dst, cur, pre), line);
+                        self.write_place(&place, cur, expr.span)?;
                     }
-                    let one_c = self.prog.add_const(Constant::Int(1));
-                    let one = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::LoadConst {
-                            dst: one,
-                            constant: one_c,
-                        },
-                        line,
-                    );
-                    let next = self.alloc_reg(expr.span)?;
-                    let op = if *inc { BinaryOp::Add } else { BinaryOp::Sub };
-                    self.emit(binary_instr(op, next, cur, one), line);
-                    let stored = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::PropPathAssign {
-                            dst: stored,
-                            obj,
-                            prop,
-                            key_start,
-                            key_count,
-                            append: false,
-                            val: next,
-                        },
-                        line,
-                    );
-                    Ok(if *pre { stored } else { cur })
                 }
-                LValue::StaticProperty { class_name, name } => {
-                    let resolved = self.prog.resolve_class_name(class_name);
-                    let cname = self.prog.add_const(Constant::Bytes(resolved));
-                    let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                    let cur = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::StaticPropGet {
-                            dst: cur,
-                            class_name: cname,
-                            prop,
-                            quiet: false,
-                        },
-                        line,
-                    );
-                    let one = self.prog.add_const(Constant::Int(1));
-                    let one_r = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::LoadConst {
-                            dst: one_r,
-                            constant: one,
-                        },
-                        line,
-                    );
-                    let next = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        if *inc {
-                            Instruction::Add {
-                                dst: next,
-                                lhs: cur,
-                                rhs: one_r,
-                            }
-                        } else {
-                            Instruction::Sub {
-                                dst: next,
-                                lhs: cur,
-                                rhs: one_r,
-                            }
-                        },
-                        line,
-                    );
-                    let out = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::StaticPropSet {
-                            dst: out,
-                            class_name: cname,
-                            prop,
-                            val: next,
-                        },
-                        line,
-                    );
-                    Ok(if *pre { out } else { cur })
-                }
-            },
+                Ok(dst)
+            }
             ExprKind::Binary { .. } => self.compile_binary_chain(expr),
             ExprKind::Logical { op, lhs, rhs } => {
                 let dst = self.alloc_reg(expr.span)?;
@@ -1857,6 +2664,21 @@ impl<'p, 's> FnCompiler<'p, 's> {
             } => {
                 let dst = self.alloc_reg(expr.span)?;
                 let c_reg = self.compile_expr(cond)?;
+                let Some(then_expr) = then_expr else {
+                    self.emit(Instruction::Move { dst, src: c_reg }, line);
+                    let done = self.emit_placeholder(
+                        Instruction::JumpIfTrue {
+                            cond: c_reg,
+                            target: 0,
+                        },
+                        line,
+                    );
+                    let e_reg = self.compile_expr(else_expr)?;
+                    self.emit(Instruction::Move { dst, src: e_reg }, line);
+                    let end = self.current_pc();
+                    self.patch_jump(done, end);
+                    return Ok(dst);
+                };
                 let jmp_false = self.emit_placeholder(
                     Instruction::JumpIfFalse {
                         cond: c_reg,
@@ -1883,141 +2705,25 @@ impl<'p, 's> FnCompiler<'p, 's> {
             }
             ExprKind::Coalesce { lhs, rhs } => {
                 let dst = self.alloc_reg(expr.span)?;
-                self.emit(Instruction::PushSuppress, line);
-                let l_reg = self.compile_quiet(lhs)?;
-                self.emit(Instruction::PopSuppress, line);
-                let null_c = self.prog.add_const(Constant::Null);
-                let null_r = self.alloc_reg(expr.span)?;
-                self.emit(
-                    Instruction::LoadConst {
-                        dst: null_r,
-                        constant: null_c,
-                    },
-                    line,
-                );
-                let not_null = self.alloc_reg(expr.span)?;
-                self.emit(
-                    Instruction::NotIdentical {
-                        dst: not_null,
-                        lhs: l_reg,
-                        rhs: null_r,
-                    },
-                    line,
-                );
-                self.emit(Instruction::Move { dst, src: l_reg }, line);
-                let jmp_done = self.emit_placeholder(
-                    Instruction::JumpIfTrue {
-                        cond: not_null,
-                        target: 0,
-                    },
-                    line,
-                );
+                let cur = self.compile_quiet(lhs)?;
+                let done = self.jump_if_set(dst, cur, expr.span)?;
                 let r_reg = self.compile_expr(rhs)?;
                 self.emit(Instruction::Move { dst, src: r_reg }, self.line(rhs.span));
                 let end = self.current_pc();
-                self.patch_jump(jmp_done, end);
+                self.patch_jump(done, end);
                 Ok(dst)
             }
             ExprKind::CoalesceAssign { target, value } => {
-                // Desugar `$t ??= $v` cleanly via suppressed read + conditional assign.
-                let read_expr = match target {
-                    LValue::Var(n) => Expr {
-                        kind: ExprKind::Variable(n.clone()),
-                        span: expr.span,
-                    },
-                    LValue::Property { object, name } => Expr {
-                        kind: ExprKind::PropertyFetch {
-                            object: object.clone(),
-                            name: name.clone(),
-                        },
-                        span: expr.span,
-                    },
-                    LValue::PropertyIndex {
-                        object, name, keys, ..
-                    } => {
-                        let mut cur = Expr {
-                            kind: ExprKind::PropertyFetch {
-                                object: object.clone(),
-                                name: name.clone(),
-                            },
-                            span: expr.span,
-                        };
-                        for k in keys {
-                            cur = Expr {
-                                kind: ExprKind::Index {
-                                    target: Box::new(cur),
-                                    key: Some(Box::new(k.clone())),
-                                },
-                                span: expr.span,
-                            };
-                        }
-                        cur
-                    }
-                    LValue::StaticProperty { class_name, name } => Expr {
-                        kind: ExprKind::StaticPropertyFetch {
-                            class_name: class_name.clone(),
-                            name: name.clone(),
-                        },
-                        span: expr.span,
-                    },
-                    LValue::Index { base, keys, .. } => {
-                        let mut cur = Expr {
-                            kind: ExprKind::Variable(base.clone()),
-                            span: expr.span,
-                        };
-                        for k in keys {
-                            cur = Expr {
-                                kind: ExprKind::Index {
-                                    target: Box::new(cur),
-                                    key: Some(Box::new(k.clone())),
-                                },
-                                span: expr.span,
-                            };
-                        }
-                        cur
-                    }
-                };
                 let dst = self.alloc_reg(expr.span)?;
-                self.emit(Instruction::PushSuppress, line);
-                let cur_reg = self.compile_quiet(&read_expr)?;
-                self.emit(Instruction::PopSuppress, line);
-                let null_c = self.prog.add_const(Constant::Null);
-                let null_r = self.alloc_reg(expr.span)?;
-                self.emit(
-                    Instruction::LoadConst {
-                        dst: null_r,
-                        constant: null_c,
-                    },
-                    line,
-                );
-                let not_null = self.alloc_reg(expr.span)?;
-                self.emit(
-                    Instruction::NotIdentical {
-                        dst: not_null,
-                        lhs: cur_reg,
-                        rhs: null_r,
-                    },
-                    line,
-                );
-                self.emit(Instruction::Move { dst, src: cur_reg }, line);
-                let jmp_done = self.emit_placeholder(
-                    Instruction::JumpIfTrue {
-                        cond: not_null,
-                        target: 0,
-                    },
-                    line,
-                );
-                let assign_expr = Expr {
-                    kind: ExprKind::Assign {
-                        target: target.clone(),
-                        value: value.clone(),
-                    },
-                    span: expr.span,
-                };
-                let assigned = self.compile_expr(&assign_expr)?;
+                let read = expr_of(target, expr.span);
+                let cur = self.compile_quiet(&read)?;
+                let done = self.jump_if_set(dst, cur, expr.span)?;
+                let place = self.compile_place(target, expr.span)?;
+                let val = self.compile_expr(value)?;
+                let assigned = self.write_place(&place, val, expr.span)?;
                 self.emit(Instruction::Move { dst, src: assigned }, line);
                 let end = self.current_pc();
-                self.patch_jump(jmp_done, end);
+                self.patch_jump(done, end);
                 Ok(dst)
             }
             ExprKind::Match { subject, arms } => {
@@ -2072,40 +2778,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 } else {
                     let unhandled_pc = self.current_pc();
                     self.patch_jump(default_jmp, unhandled_pc);
-                    let msg_c = self
-                        .prog
-                        .add_const(Constant::Bytes(b"Unhandled match case".to_vec()));
-                    let msg_r = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::LoadConst {
-                            dst: msg_r,
-                            constant: msg_c,
-                        },
-                        line,
-                    );
-                    let spec_idx = self.call_specs.len() as u32;
-                    self.call_specs.push(CallSpec {
-                        args: vec![CallArg {
-                            name: None,
-                            reg: msg_r,
-                            ref_slot: None,
-                            unpack: false,
-                        }],
-                    });
-                    let exc_name = self
-                        .prog
-                        .add_const(Constant::Bytes(b"UnhandledMatchError".to_vec()));
-                    let exc_r = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::NewObject {
-                            dst: exc_r,
-                            class_name: Some(exc_name),
-                            class_reg: None,
-                            call_spec: spec_idx,
-                        },
-                        line,
-                    );
-                    self.emit(Instruction::Throw { src: exc_r }, line);
+                    self.emit(Instruction::MatchError { src: subj_reg }, line);
                 }
 
                 let end_pc = self.current_pc();
@@ -2125,23 +2798,23 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 return_type,
                 expr: body_expr,
             } => {
-                let has_this = !is_static && self.this_slot.is_some();
+                // Even a closure created outside a class can be bound to an object later.
+                let has_this = !is_static;
                 let param_set: HashSet<Vec<u8>> = params.iter().map(|p| p.name.clone()).collect();
                 let mut free_vars = Vec::new();
                 collect_free_vars(body_expr, &param_set, &mut free_vars);
                 let mut uses = Vec::new();
                 let mut bindings = Vec::new();
                 for vname in free_vars {
-                    if let Some(&src_slot) = self.vars.get(&vname) {
-                        uses.push(ClosureUse {
-                            name: vname,
-                            by_ref: false,
-                        });
-                        bindings.push(CaptureBinding {
-                            src_slot,
-                            by_ref: false,
-                        });
-                    }
+                    let src_slot = self.var_reg(&vname, expr.span)?;
+                    uses.push(ClosureUse {
+                        name: vname,
+                        by_ref: false,
+                    });
+                    bindings.push(CaptureBinding {
+                        src_slot,
+                        by_ref: false,
+                    });
                 }
                 let capture_spec = self.capture_bindings.len() as u32;
                 self.capture_bindings.push(bindings);
@@ -2171,232 +2844,94 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 Ok(dst)
             }
             ExprKind::Assign { target, value } => {
-                let val_reg = self.compile_expr(value)?;
-                self.compile_lvalue_assign(target, val_reg, expr.span)
-            }
-            ExprKind::DestructAssign { items, value } => {
-                let src_reg = self.compile_expr(value)?;
-                self.compile_destruct_assign(items, src_reg, expr.span)?;
-                Ok(src_reg)
-            }
-            ExprKind::EmptySlot => Err(Diagnostic::parse_error(
-                "Cannot use empty array elements in arrays",
-                self.prog.source.path().to_path_buf(),
-                self.prog.source.line_col(expr.span.start),
-            )),
-            ExprKind::AssignRef { target, source } => {
-                let dst_slot = self.var_reg(target, expr.span)?;
-                match source {
-                    LValue::Var(src_name) => {
-                        let src_slot = self.var_reg(src_name, expr.span)?;
-                        self.emit(Instruction::BindVarRef { dst_slot, src_slot }, line);
+                if let LValue::Var(name) = target {
+                    let val = self.compile_expr(value)?;
+                    if name == b"this" {
+                        return Err(self.prog.compile_error("Cannot re-assign $this", expr.span));
                     }
-                    LValue::Index { base, keys, .. } => {
-                        let base_slot = self.var_reg(base, expr.span)?;
-                        let (key_start, key_count) = self.compile_key_chain(keys, expr.span)?;
-                        self.emit(
-                            Instruction::BindArrayElemRef {
-                                dst_slot,
-                                base_slot,
-                                key_start,
-                                key_count,
-                            },
-                            line,
-                        );
-                    }
-                    _ => {
-                        return Err(Diagnostic::compile_error(
-                            "Unsupported reference source",
-                            self.prog.source.path().to_path_buf(),
-                            self.prog.source.line_col(expr.span.start),
-                        ));
-                    }
-                }
-                let out = self.alloc_reg(expr.span)?;
-                let name_const = self.prog.add_const(Constant::Bytes(target.clone()));
-                self.emit(
-                    Instruction::ReadVar {
-                        dst: out,
-                        slot: dst_slot,
-                        name: name_const,
-                    },
-                    line,
-                );
-                Ok(out)
-            }
-            ExprKind::CompoundAssign { op, target, value } => match target {
-                LValue::Var(name) => {
                     let slot = self.var_reg(name, expr.span)?;
-                    let name_const = self.prog.add_const(Constant::Bytes(name.clone()));
-                    let cur = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::ReadVar {
-                            dst: cur,
-                            slot,
-                            name: name_const,
-                        },
-                        line,
-                    );
-                    let rhs = self.compile_expr(value)?;
-                    let res = self.alloc_reg(expr.span)?;
-                    self.emit(binary_instr(*op, res, cur, rhs), line);
+                    if discard {
+                        self.emit(Instruction::StoreVar { slot, src: val }, line);
+                        return Ok(val);
+                    }
                     let dst = self.alloc_reg(expr.span)?;
                     self.emit(
                         Instruction::AssignVar {
                             dst,
                             slot,
-                            src: res,
+                            src: val,
                         },
                         line,
                     );
-                    Ok(dst)
+                    return Ok(dst);
                 }
-                LValue::Index { base, keys, .. } => {
-                    let base_slot = self.var_reg(base, expr.span)?;
-                    let (key_start, key_count) = self.compile_key_chain(keys, expr.span)?;
-                    let name_const = self.prog.add_const(Constant::Bytes(base.clone()));
-                    let mut cur = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::ReadVar {
-                            dst: cur,
-                            slot: base_slot,
-                            name: name_const,
-                        },
-                        line,
-                    );
-                    for i in 0..key_count {
-                        let next = self.alloc_reg(expr.span)?;
-                        self.emit(
-                            Instruction::ArrayGet {
-                                dst: next,
-                                arr: cur,
-                                key: Reg(key_start.0 + i),
-                            },
-                            line,
-                        );
-                        cur = next;
+                let place = self.compile_place(target, expr.span)?;
+                let val = self.compile_expr(value)?;
+                self.write_place(&place, val, expr.span)
+            }
+            ExprKind::DestructAssign { items, value } => {
+                if has_ref_item(items) {
+                    let lv = lvalue_of(value).ok_or_else(|| {
+                        self.prog.compile_error(
+                            "Cannot assign reference to non referenceable value",
+                            expr.span,
+                        )
+                    })?;
+                    let place = self.compile_place(&lv, expr.span)?;
+                    let slot = self.alloc_reg(expr.span)?;
+                    self.bind_place(&place, slot, line);
+                    self.compile_destruct_assign(items, slot, true, expr.span)?;
+                    return Ok(slot);
+                }
+                let src_reg = self.compile_expr(value)?;
+                self.compile_destruct_assign(items, src_reg, false, expr.span)?;
+                Ok(src_reg)
+            }
+            ExprKind::EmptySlot => Err(self
+                .prog
+                .compile_error("Cannot use empty array elements in arrays", expr.span)),
+            ExprKind::AssignRef { target, source } => {
+                let source = self.compile_place(source, expr.span)?;
+                let src_slot = match source {
+                    Place::Var { slot, .. } => slot,
+                    _ => {
+                        let slot = self.alloc_reg(expr.span)?;
+                        self.bind_place(&source, slot, line);
+                        slot
                     }
-                    let rhs = self.compile_expr(value)?;
-                    let res = self.alloc_reg(expr.span)?;
-                    self.emit(binary_instr(*op, res, cur, rhs), line);
-                    let dst = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::ArrayPathAssign {
-                            dst,
-                            base_slot,
-                            key_start,
-                            key_count,
-                            append: false,
-                            val: res,
-                        },
-                        line,
-                    );
-                    Ok(dst)
+                };
+                let target = self.compile_place(target, expr.span)?;
+                self.set_place_ref(&target, src_slot, expr.span)?;
+                let dst = self.alloc_reg(expr.span)?;
+                if !discard {
+                    self.emit(Instruction::Move { dst, src: src_slot }, line);
                 }
-                LValue::Property { object, name } => {
-                    let obj = self.compile_expr(object)?;
-                    let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                    let cur = self.alloc_reg(expr.span)?;
+                Ok(dst)
+            }
+            ExprKind::CompoundAssign { op, target, value } => {
+                let place = self.compile_place(target, expr.span)?;
+                let rhs = self.compile_expr(value)?;
+                if let Place::Var { slot, name } = place
+                    && discard
+                    && *op == BinaryOp::Concat
+                {
                     self.emit(
-                        Instruction::PropGet {
-                            dst: cur,
-                            obj,
-                            prop,
-                            quiet: false,
+                        Instruction::ConcatVar {
+                            slot,
+                            name,
+                            src: rhs,
                         },
                         line,
                     );
-                    let rhs = self.compile_expr(value)?;
-                    let res = self.alloc_reg(expr.span)?;
-                    self.emit(binary_instr(*op, res, cur, rhs), line);
-                    let dst = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::PropSet {
-                            dst,
-                            obj,
-                            prop,
-                            val: res,
-                        },
-                        line,
-                    );
-                    Ok(dst)
+                    return Ok(rhs);
                 }
-                LValue::PropertyIndex {
-                    object, name, keys, ..
-                } => {
-                    let obj = self.compile_expr(object)?;
-                    let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                    let (key_start, key_count) = self.compile_key_chain(keys, expr.span)?;
-                    let mut cur = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::PropGet {
-                            dst: cur,
-                            obj,
-                            prop,
-                            quiet: false,
-                        },
-                        line,
-                    );
-                    for i in 0..key_count {
-                        let next = self.alloc_reg(expr.span)?;
-                        self.emit(
-                            Instruction::ArrayGet {
-                                dst: next,
-                                arr: cur,
-                                key: Reg(key_start.0 + i),
-                            },
-                            line,
-                        );
-                        cur = next;
-                    }
-                    let rhs = self.compile_expr(value)?;
-                    let res = self.alloc_reg(expr.span)?;
-                    self.emit(binary_instr(*op, res, cur, rhs), line);
-                    let dst = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::PropPathAssign {
-                            dst,
-                            obj,
-                            prop,
-                            key_start,
-                            key_count,
-                            append: false,
-                            val: res,
-                        },
-                        line,
-                    );
-                    Ok(dst)
-                }
-                LValue::StaticProperty { class_name, name } => {
-                    let resolved = self.prog.resolve_class_name(class_name);
-                    let cname = self.prog.add_const(Constant::Bytes(resolved));
-                    let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                    let cur = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::StaticPropGet {
-                            dst: cur,
-                            class_name: cname,
-                            prop,
-                            quiet: false,
-                        },
-                        line,
-                    );
-                    let rhs = self.compile_expr(value)?;
-                    let res = self.alloc_reg(expr.span)?;
-                    self.emit(binary_instr(*op, res, cur, rhs), line);
-                    let dst = self.alloc_reg(expr.span)?;
-                    self.emit(
-                        Instruction::StaticPropSet {
-                            dst,
-                            class_name: cname,
-                            prop,
-                            val: res,
-                        },
-                        line,
-                    );
-                    Ok(dst)
-                }
-            },
+                let cur = self.read_place(&place, false, expr.span)?;
+                let res = self.alloc_reg(expr.span)?;
+                self.emit(binary_instr(*op, res, cur, rhs), line);
+                // The old value must not keep an array shared while the place is written.
+                self.emit(Instruction::UnsetVar { slot: cur }, line);
+                self.write_place(&place, res, expr.span)
+            }
             ExprKind::Call {
                 callee: CallTarget::Named(name),
                 args,
@@ -2412,36 +2947,36 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 self.emit(Instruction::IncludeFile { dst, path, kind }, line);
                 Ok(dst)
             }
-            ExprKind::Call { callee, args } => {
-                let spec_idx = self.compile_call_spec(args)?;
-                let dst = self.alloc_reg(expr.span)?;
-                match callee {
-                    CallTarget::Named(name) => {
-                        let clean = name.strip_prefix(b"\\").unwrap_or(name).to_vec();
-                        let name_const = self.prog.add_const(Constant::Bytes(clean));
-                        self.emit(
-                            Instruction::CallNamed {
-                                dst,
-                                name: name_const,
-                                call_spec: spec_idx,
-                            },
-                            line,
-                        );
-                    }
-                    CallTarget::Expr(callee_expr) => {
-                        let callee_reg = self.compile_expr(callee_expr)?;
-                        self.emit(
-                            Instruction::CallValue {
-                                dst,
-                                callee: callee_reg,
-                                call_spec: spec_idx,
-                            },
-                            line,
-                        );
-                    }
+            ExprKind::Call { callee, args } => match callee {
+                CallTarget::Named(name) => {
+                    let name = self.add_fn_name(name);
+                    let call_spec = self.compile_call_spec(args, CalleeRef::Named(name))?;
+                    let dst = self.alloc_reg(expr.span)?;
+                    self.emit(
+                        Instruction::CallNamed {
+                            dst,
+                            name,
+                            call_spec,
+                        },
+                        line,
+                    );
+                    Ok(dst)
                 }
-                Ok(dst)
-            }
+                CallTarget::Expr(callee_expr) => {
+                    let callee_reg = self.compile_link(callee_expr, false)?;
+                    let spec_idx = self.compile_call_spec(args, CalleeRef::Value(callee_reg))?;
+                    let dst = self.alloc_reg(expr.span)?;
+                    self.emit(
+                        Instruction::CallValue {
+                            dst,
+                            callee: callee_reg,
+                            call_spec: spec_idx,
+                        },
+                        line,
+                    );
+                    Ok(dst)
+                }
+            },
             ExprKind::Closure {
                 is_static,
                 params,
@@ -2449,7 +2984,8 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 return_type,
                 body,
             } => {
-                let has_this = !is_static && self.this_slot.is_some();
+                // Even a closure created outside a class can be bound to an object later.
+                let has_this = !is_static;
                 let mut bindings = Vec::with_capacity(uses.len());
                 for u in uses {
                     let src_slot = self.var_reg(&u.name, expr.span)?;
@@ -2482,20 +3018,33 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 Ok(dst)
             }
             ExprKind::New { class_target, args } => {
-                let (class_name, class_reg) = match class_target {
+                let class_name = match class_target {
                     NewTarget::Named(name) => {
                         let resolved = self.prog.resolve_class_name(name);
-                        (Some(self.prog.add_const(Constant::Bytes(resolved))), None)
+                        self.const_name(resolved)
                     }
-                    NewTarget::Expr(e) => (None, Some(self.compile_expr(e)?)),
+                    NewTarget::Expr(e) => NameRef::Reg(self.compile_expr(e)?),
+                    NewTarget::Class(decl) => {
+                        let base = decl.parent.as_ref().or(decl.interfaces.first());
+                        let mut name = match base {
+                            Some(n) => self.prog.resolve_class_name(n),
+                            None => b"class".to_vec(),
+                        };
+                        name.extend_from_slice(b"@anonymous\0");
+                        name.extend_from_slice(&self.prog.file_name());
+                        let n = self.prog.classes.len();
+                        name.extend_from_slice(format!(":{line}${n:x}").as_bytes());
+                        let class_idx = self.prog.compile_class(decl, name.clone())?;
+                        self.emit(Instruction::DeclareAnonClass { class_idx }, line);
+                        self.const_name(name)
+                    }
                 };
-                let call_spec = self.compile_call_spec(args)?;
+                let call_spec = self.compile_call_spec(args, CalleeRef::New(class_name))?;
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(
                     Instruction::NewObject {
                         dst,
                         class_name,
-                        class_reg,
                         call_spec,
                     },
                     line,
@@ -2503,7 +3052,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 Ok(dst)
             }
             ExprKind::Yield { key, val } => {
-                self.is_generator = true;
+                self.mark_generator(expr.span)?;
                 let k = match key {
                     Some(e) => Some(self.compile_expr(e)?),
                     None => None,
@@ -2518,6 +3067,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                         dst,
                         key: k,
                         val: v,
+                        delegated: false,
                     },
                     line,
                 );
@@ -2538,143 +3088,9 @@ impl<'p, 's> FnCompiler<'p, 's> {
             }
             ExprKind::Isset(targets) => {
                 let dst = self.alloc_reg(expr.span)?;
-                let t = self.prog.add_const(Constant::Bool(true));
-                self.emit(Instruction::LoadConst { dst, constant: t }, line);
                 let mut false_jumps = Vec::new();
                 for target in targets {
-                    let cur = self.alloc_reg(expr.span)?;
-                    match target {
-                        LValue::Var(name) => {
-                            let slot = self.var_reg(name, expr.span)?;
-                            self.emit(Instruction::IssetVar { dst: cur, slot }, line);
-                        }
-                        LValue::Index { base, keys, .. } => {
-                            let base_slot = self.var_reg(base, expr.span)?;
-                            let (key_start, key_count) = self.compile_key_chain(keys, expr.span)?;
-                            self.emit(
-                                Instruction::IssetArrayPath {
-                                    dst: cur,
-                                    base_slot,
-                                    key_start,
-                                    key_count,
-                                },
-                                line,
-                            );
-                        }
-                        LValue::Property { object, name } => {
-                            self.emit(Instruction::PushSuppress, line);
-                            let obj = self.compile_quiet(object)?;
-                            let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                            let val = self.alloc_reg(expr.span)?;
-                            self.emit(
-                                Instruction::PropGet {
-                                    dst: val,
-                                    obj,
-                                    prop,
-                                    quiet: true,
-                                },
-                                line,
-                            );
-                            self.emit(Instruction::PopSuppress, line);
-                            let null_c = self.prog.add_const(Constant::Null);
-                            let null_r = self.alloc_reg(expr.span)?;
-                            self.emit(
-                                Instruction::LoadConst {
-                                    dst: null_r,
-                                    constant: null_c,
-                                },
-                                line,
-                            );
-                            self.emit(
-                                Instruction::NotIdentical {
-                                    dst: cur,
-                                    lhs: val,
-                                    rhs: null_r,
-                                },
-                                line,
-                            );
-                        }
-                        LValue::PropertyIndex {
-                            object, name, keys, ..
-                        } => {
-                            self.emit(Instruction::PushSuppress, line);
-                            let obj = self.compile_quiet(object)?;
-                            let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                            let mut val = self.alloc_reg(expr.span)?;
-                            self.emit(
-                                Instruction::PropGet {
-                                    dst: val,
-                                    obj,
-                                    prop,
-                                    quiet: true,
-                                },
-                                line,
-                            );
-                            for k in keys {
-                                let kr = self.compile_quiet(k)?;
-                                let next = self.alloc_reg(expr.span)?;
-                                self.emit(
-                                    Instruction::ArrayGet {
-                                        dst: next,
-                                        arr: val,
-                                        key: kr,
-                                    },
-                                    line,
-                                );
-                                val = next;
-                            }
-                            self.emit(Instruction::PopSuppress, line);
-                            let null_c = self.prog.add_const(Constant::Null);
-                            let null_r = self.alloc_reg(expr.span)?;
-                            self.emit(
-                                Instruction::LoadConst {
-                                    dst: null_r,
-                                    constant: null_c,
-                                },
-                                line,
-                            );
-                            self.emit(
-                                Instruction::NotIdentical {
-                                    dst: cur,
-                                    lhs: val,
-                                    rhs: null_r,
-                                },
-                                line,
-                            );
-                        }
-                        LValue::StaticProperty { class_name, name } => {
-                            let resolved = self.prog.resolve_class_name(class_name);
-                            let cname = self.prog.add_const(Constant::Bytes(resolved));
-                            let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                            let val = self.alloc_reg(expr.span)?;
-                            self.emit(
-                                Instruction::StaticPropGet {
-                                    dst: val,
-                                    class_name: cname,
-                                    prop,
-                                    quiet: true,
-                                },
-                                line,
-                            );
-                            let null_c = self.prog.add_const(Constant::Null);
-                            let null_r = self.alloc_reg(expr.span)?;
-                            self.emit(
-                                Instruction::LoadConst {
-                                    dst: null_r,
-                                    constant: null_c,
-                                },
-                                line,
-                            );
-                            self.emit(
-                                Instruction::NotIdentical {
-                                    dst: cur,
-                                    lhs: val,
-                                    rhs: null_r,
-                                },
-                                line,
-                            );
-                        }
-                    }
+                    let cur = self.compile_isset(target, false)?;
                     self.emit(Instruction::Move { dst, src: cur }, line);
                     false_jumps.push(self.emit_placeholder(
                         Instruction::JumpIfFalse {
@@ -2696,10 +3112,8 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     let slot = self.var_reg(name, inner.span)?;
                     self.emit(Instruction::EmptyVar { dst, slot }, line);
                 } else {
-                    self.emit(Instruction::PushSuppress, line);
-                    let r = self.compile_quiet(inner)?;
-                    self.emit(Instruction::PopSuppress, line);
-                    self.emit(Instruction::Not { dst, src: r }, line);
+                    let src = self.compile_isset(inner, true)?;
+                    self.emit(Instruction::Not { dst, src }, line);
                 }
                 Ok(dst)
             }
@@ -2737,175 +3151,247 @@ impl<'p, 's> FnCompiler<'p, 's> {
         Ok((start, keys.len() as u32))
     }
 
-    fn compile_lvalue_assign(
-        &mut self,
-        target: &LValue,
-        val_reg: Reg,
-        span: Span,
-    ) -> Result<Reg, Diagnostic> {
+    /// Copy `cur` to `dst` and jump (to be patched) if it is not null.
+    fn jump_if_set(&mut self, dst: Reg, cur: Reg, span: Span) -> Result<usize, Diagnostic> {
         let line = self.line(span);
-        match target {
-            LValue::Var(name) => {
-                let slot = self.var_reg(name, span)?;
-                let dst = self.alloc_reg(span)?;
-                self.emit(
-                    Instruction::AssignVar {
-                        dst,
-                        slot,
-                        src: val_reg,
-                    },
-                    line,
-                );
-                Ok(dst)
-            }
-            LValue::Index { base, keys, append } => {
-                let base_slot = self.var_reg(base, span)?;
-                let (key_start, key_count) = self.compile_key_chain(keys, span)?;
-                let dst = self.alloc_reg(span)?;
-                self.emit(
-                    Instruction::ArrayPathAssign {
-                        dst,
-                        base_slot,
-                        key_start,
-                        key_count,
-                        append: *append,
-                        val: val_reg,
-                    },
-                    line,
-                );
-                Ok(dst)
-            }
-            LValue::Property { object, name } => {
-                let obj = self.compile_expr(object)?;
-                let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                let dst = self.alloc_reg(span)?;
-                self.emit(
-                    Instruction::PropSet {
-                        dst,
-                        obj,
-                        prop,
-                        val: val_reg,
-                    },
-                    line,
-                );
-                Ok(dst)
-            }
-            LValue::PropertyIndex {
-                object,
-                name,
-                keys,
-                append,
-            } => {
-                let obj = self.compile_expr(object)?;
-                let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                let (key_start, key_count) = self.compile_key_chain(keys, span)?;
-                let dst = self.alloc_reg(span)?;
-                self.emit(
-                    Instruction::PropPathAssign {
-                        dst,
-                        obj,
-                        prop,
-                        key_start,
-                        key_count,
-                        append: *append,
-                        val: val_reg,
-                    },
-                    line,
-                );
-                Ok(dst)
-            }
-            LValue::StaticProperty { class_name, name } => {
-                let resolved = self.prog.resolve_class_name(class_name);
-                let cname = self.prog.add_const(Constant::Bytes(resolved));
-                let prop = self.prog.add_const(Constant::Bytes(name.clone()));
-                let dst = self.alloc_reg(span)?;
-                self.emit(
-                    Instruction::StaticPropSet {
-                        dst,
-                        class_name: cname,
-                        prop,
-                        val: val_reg,
-                    },
-                    line,
-                );
-                Ok(dst)
-            }
-        }
+        let cond = self.alloc_reg(span)?;
+        self.emit(
+            Instruction::NotNull {
+                dst: cond,
+                src: cur,
+            },
+            line,
+        );
+        self.emit(Instruction::Move { dst, src: cur }, line);
+        Ok(self.emit_placeholder(Instruction::JumpIfTrue { cond, target: 0 }, line))
     }
 
+    /// With `aliased`, `src_reg` is an alias of the source, so elements can be bound by reference.
     fn compile_destruct_assign(
         &mut self,
         items: &[Option<DestructItem>],
         src_reg: Reg,
+        aliased: bool,
         span: Span,
     ) -> Result<(), Diagnostic> {
         let line = self.line(span);
+        if items.iter().all(Option::is_none) {
+            return Err(self.prog.compile_error("Cannot use empty list", span));
+        }
+        let keyed = items.iter().flatten().any(|i| i.key.is_some());
+        if keyed
+            && items
+                .iter()
+                .any(|i| i.as_ref().is_none_or(|i| i.key.is_none()))
+        {
+            let msg = "Cannot mix keyed and unkeyed array entries in assignments";
+            return Err(self.prog.compile_error(msg, span));
+        }
         for (idx, item) in items.iter().enumerate() {
             let Some(item) = item else {
                 continue;
             };
-            let key_reg = match &item.key {
-                Some(kexpr) => self.compile_expr(kexpr)?,
-                None => {
-                    let kc = self.prog.add_const(Constant::Int(idx as i64));
-                    let kr = self.alloc_reg(span)?;
-                    self.emit(
-                        Instruction::LoadConst {
-                            dst: kr,
-                            constant: kc,
-                        },
-                        line,
-                    );
-                    kr
-                }
+            let key_expr = item.key.clone().unwrap_or(Expr {
+                kind: ExprKind::Int(idx as i64),
+                span,
+            });
+            let by_ref = match &item.target {
+                DestructTarget::Ref(_) => true,
+                DestructTarget::Nested(sub) => has_ref_item(sub),
+                DestructTarget::LValue(_) => false,
             };
-            let elem_reg = self.alloc_reg(span)?;
+            if by_ref && aliased {
+                let (key_start, key_count) = self.compile_key_chain(&[key_expr], span)?;
+                let slot = self.alloc_reg(span)?;
+                self.emit(
+                    Instruction::BindArrayElemRef {
+                        dst_slot: slot,
+                        base_slot: src_reg,
+                        key_start,
+                        key_count,
+                        append: false,
+                    },
+                    line,
+                );
+                match &item.target {
+                    DestructTarget::Nested(sub) => {
+                        self.compile_destruct_assign(sub, slot, true, span)?;
+                    }
+                    DestructTarget::Ref(lv) | DestructTarget::LValue(lv) => {
+                        let place = self.compile_place(lv, span)?;
+                        self.set_place_ref(&place, slot, span)?;
+                    }
+                }
+                continue;
+            }
+            let key = self.compile_expr(&key_expr)?;
+            let place = match &item.target {
+                DestructTarget::LValue(lv) | DestructTarget::Ref(lv) => {
+                    Some(self.compile_place(lv, span)?)
+                }
+                DestructTarget::Nested(_) => None,
+            };
+            let elem = self.alloc_reg(span)?;
             self.emit(
                 Instruction::ArrayGet {
-                    dst: elem_reg,
+                    dst: elem,
                     arr: src_reg,
-                    key: key_reg,
+                    key,
+                    mode: FetchMode::List,
+                    take: false,
                 },
                 line,
             );
-            match &item.target {
-                DestructTarget::LValue(lv) => {
-                    let _ = self.compile_lvalue_assign(lv, elem_reg, span)?;
-                }
-                DestructTarget::Nested(sub) => {
-                    self.compile_destruct_assign(sub, elem_reg, span)?;
-                }
+            if let Some(place) = place {
+                self.write_place(&place, elem, span)?;
+            } else if let DestructTarget::Nested(sub) = &item.target {
+                self.compile_destruct_assign(sub, elem, false, span)?;
             }
         }
         Ok(())
     }
 
-    fn compile_call_spec(&mut self, args: &[CallArgExpr]) -> Result<u32, Diagnostic> {
+    fn add_call_spec(&mut self, args: Vec<CallArg>) -> u32 {
+        self.call_specs.push(CallSpec { args });
+        self.call_specs.len() as u32 - 1
+    }
+
+    /// Whether parameter `index` of a call takes a reference, if that is known already.
+    fn takes_ref(&self, callee: CalleeRef, index: usize) -> Option<bool> {
+        let CalleeRef::Named(n) = callee else {
+            return None;
+        };
+        let name = &self.fn_names[n as usize];
+        // A namespaced function may shadow the built-in one.
+        if name.fallback.is_some() {
+            return None;
+        }
+        crate::native::takes_ref(&name.lower, index)
+    }
+
+    fn compile_call_spec(
+        &mut self,
+        args: &[CallArgExpr],
+        callee: CalleeRef,
+    ) -> Result<u32, Diagnostic> {
         let mut compiled = Vec::with_capacity(args.len());
-        for a in args {
-            let ref_slot = if a.unpack {
-                None
-            } else {
-                match &a.value.kind {
-                    ExprKind::Variable(v) => Some(self.var_reg(v, a.value.span)?),
-                    _ => None,
-                }
-            };
-            let reg = self.compile_expr(&a.value)?;
+        for (index, a) in args.iter().enumerate() {
+            let span = a.value.span;
+            let line = self.line(span);
             let name = a
                 .name
                 .as_ref()
                 .map(|n| self.prog.add_const(Constant::Bytes(n.clone())));
-            compiled.push(CallArg {
+            let mut arg = CallArg {
                 name,
-                reg,
-                ref_slot,
+                reg: Reg(0),
+                ref_slot: None,
+                temporary: false,
                 unpack: a.unpack,
-            });
+            };
+            let known = self.takes_ref(callee, index).filter(|_| name.is_none());
+            match &a.value.kind {
+                _ if a.unpack || known == Some(false) => arg.reg = self.compile_expr(&a.value)?,
+                ExprKind::Variable(v) if v != b"this" => {
+                    let slot = self.var_reg(v, span)?;
+                    arg.ref_slot = Some(slot);
+                    arg.reg = if known == Some(true) {
+                        slot
+                    } else {
+                        // The callee reports an undefined variable, if it takes a value.
+                        let dst = self.alloc_reg(span)?;
+                        self.emit(Instruction::Move { dst, src: slot }, line);
+                        dst
+                    };
+                }
+                ExprKind::Index { .. }
+                | ExprKind::PropertyFetch { .. }
+                | ExprKind::StaticPropertyFetch { .. }
+                | ExprKind::DynVariable(_) => {
+                    let reg = self.alloc_reg(span)?;
+                    let lv = lvalue_of(&a.value);
+                    let mut by_ref = None;
+                    if known.is_none() {
+                        by_ref = Some(self.emit_placeholder(
+                            Instruction::JumpIfRefArg {
+                                callee,
+                                index: index as u32,
+                                target: 0,
+                            },
+                            line,
+                        ));
+                        if matches!(a.value.kind, ExprKind::Index { key: None, .. }) {
+                            let msg = self.const_reg(
+                                Constant::Bytes(b"Cannot use [] for reading".to_vec()),
+                                span,
+                            )?;
+                            self.throw_error(msg, span)?;
+                        } else {
+                            let src = self.compile_expr(&a.value)?;
+                            self.emit(Instruction::Move { dst: reg, src }, line);
+                        }
+                    }
+                    let done = by_ref
+                        .map(|_| self.emit_placeholder(Instruction::Jump { target: 0 }, line));
+                    let at = self.current_pc();
+                    if let Some(j) = by_ref {
+                        self.patch_jump(j, at);
+                    }
+                    if let Some(lv) = lv {
+                        let place = self.compile_place(&lv, span)?;
+                        self.bind_place(&place, reg, line);
+                    }
+                    let end = self.current_pc();
+                    if let Some(j) = done {
+                        self.patch_jump(j, end);
+                    }
+                    arg.reg = reg;
+                    arg.ref_slot = Some(reg);
+                }
+                kind => {
+                    arg.reg = self.compile_expr(&a.value)?;
+                    arg.temporary = matches!(
+                        kind,
+                        ExprKind::Call { .. }
+                            | ExprKind::MethodCall { .. }
+                            | ExprKind::StaticMethodCall { .. }
+                            | ExprKind::NullsafeMethodCall { .. }
+                            | ExprKind::New { .. }
+                            | ExprKind::Assign { .. }
+                            | ExprKind::Variable(_)
+                    );
+                    if arg.temporary {
+                        arg.ref_slot = Some(arg.reg);
+                    }
+                }
+            }
+            compiled.push(arg);
         }
-        let idx = self.call_specs.len() as u32;
-        self.call_specs.push(CallSpec { args: compiled });
-        Ok(idx)
+        Ok(self.add_call_spec(compiled))
+    }
+
+    /// Throw an `Error` with the message in `msg`.
+    fn throw_error(&mut self, msg: Reg, span: Span) -> Result<(), Diagnostic> {
+        let line = self.line(span);
+        let call_spec = self.add_call_spec(vec![CallArg {
+            name: None,
+            reg: msg,
+            ref_slot: None,
+            temporary: false,
+            unpack: false,
+        }]);
+        let class_name = self.const_name(b"Error".to_vec());
+        let dst = self.alloc_reg(span)?;
+        self.emit(
+            Instruction::NewObject {
+                dst,
+                class_name,
+                call_spec,
+            },
+            line,
+        );
+        self.emit(Instruction::Throw { src: dst }, line);
+        Ok(())
     }
 
     fn var_reg(&mut self, name: &[u8], span: Span) -> Result<Reg, Diagnostic> {
@@ -2939,10 +3425,25 @@ impl<'p, 's> FnCompiler<'p, 's> {
     }
 
     fn release_temps_since(&mut self, mark: usize, line: u32) {
-        let temps: Vec<Reg> = self.stmt_temps.drain(mark..).collect();
+        let mut temps: Vec<Reg> = self.stmt_temps.drain(mark..).collect();
+        // Recycled registers are listed once per use, and may be free already.
+        let mut seen = HashSet::new();
+        temps.retain(|reg| seen.insert(reg.0));
         for reg in temps {
             self.emit(Instruction::UnsetVar { slot: reg }, line);
-            self.free_temps.push(reg);
+            if !self.free_temps.contains(&reg) {
+                self.free_temps.push(reg);
+            }
+        }
+    }
+
+    /// Reuse the registers of temporaries that later code no longer reads. Their values are
+    /// dropped when the register is overwritten or the statement ends.
+    fn recycle_temps_since(&mut self, mark: usize) {
+        for &reg in &self.stmt_temps[mark..] {
+            if !self.free_temps.contains(&reg) {
+                self.free_temps.push(reg);
+            }
         }
     }
 
@@ -2966,6 +3467,8 @@ impl<'p, 's> FnCompiler<'p, 's> {
             Instruction::Jump { target: t }
             | Instruction::JumpFinally { target: t, .. }
             | Instruction::BindStatic { target: t, .. }
+            | Instruction::InitParam { target: t, .. }
+            | Instruction::JumpIfRefArg { target: t, .. }
             | Instruction::JumpIfFalse { target: t, .. }
             | Instruction::JumpIfTrue { target: t, .. } => *t = target,
             _ => unreachable!("attempted to patch non-jump instruction"),
@@ -3003,157 +3506,346 @@ fn binary_instr(op: BinaryOp, dst: Reg, lhs: Reg, rhs: Reg) -> Instruction {
     }
 }
 
-fn collect_free_vars(expr: &Expr, bound: &HashSet<Vec<u8>>, out: &mut Vec<Vec<u8>>) {
-    match &expr.kind {
-        ExprKind::Variable(name) => {
-            if name != b"this" && !bound.contains(name) && !out.contains(name) {
-                out.push(name.clone());
-            }
-        }
-        ExprKind::Array(items) => {
-            for item in items {
-                if let Some(k) = &item.key {
-                    collect_free_vars(k, bound, out);
-                }
-                collect_free_vars(&item.value, bound, out);
-            }
-        }
+/// A writable location with its operands already evaluated.
+#[derive(Debug, Clone, Copy)]
+enum Place {
+    Var {
+        slot: Reg,
+        name: ConstId,
+    },
+    DynVar {
+        name: Reg,
+    },
+    Elem {
+        slot: Reg,
+        key_start: Reg,
+        key_count: u32,
+        append: bool,
+    },
+    Prop {
+        obj: Reg,
+        prop: NameRef,
+    },
+    PropElem {
+        obj: Reg,
+        prop: NameRef,
+        key_start: Reg,
+        key_count: u32,
+        append: bool,
+    },
+    Static {
+        class: NameRef,
+        prop: NameRef,
+    },
+}
+
+/// The location an expression denotes, if it can be written or referenced.
+fn lvalue_of(expr: &Expr) -> Option<LValue> {
+    Some(match &expr.kind {
+        ExprKind::Variable(name) => LValue::Var(name.clone()),
+        ExprKind::DynVariable(name) => LValue::DynVar(name.clone()),
+        ExprKind::PropertyFetch { object, name } => LValue::Property {
+            object: object.clone(),
+            name: name.clone(),
+        },
+        ExprKind::StaticPropertyFetch { class, name } => LValue::StaticProperty {
+            class: class.clone(),
+            name: name.clone(),
+        },
         ExprKind::Index { target, key } => {
-            collect_free_vars(target, bound, out);
-            if let Some(k) = key {
-                collect_free_vars(k, bound, out);
-            }
-        }
-        ExprKind::PropertyFetch { object, .. } | ExprKind::NullsafePropertyFetch { object, .. } => {
-            collect_free_vars(object, bound, out);
-        }
-        ExprKind::MethodCall { object, args, .. }
-        | ExprKind::NullsafeMethodCall { object, args, .. } => {
-            collect_free_vars(object, bound, out);
-            for a in args {
-                collect_free_vars(&a.value, bound, out);
-            }
-        }
-        ExprKind::StaticMethodCall { args, .. } => {
-            for a in args {
-                collect_free_vars(&a.value, bound, out);
-            }
-        }
-        ExprKind::Clone(inner)
-        | ExprKind::InstanceOf { expr: inner, .. }
-        | ExprKind::Unary { expr: inner, .. }
-        | ExprKind::Cast { expr: inner, .. }
-        | ExprKind::Empty(inner)
-        | ExprKind::ErrorSuppress(inner)
-        | ExprKind::Include { path: inner, .. } => collect_free_vars(inner, bound, out),
-        ExprKind::Exit(Some(e)) => collect_free_vars(e, bound, out),
-        ExprKind::Binary { lhs, rhs, .. }
-        | ExprKind::Logical { lhs, rhs, .. }
-        | ExprKind::Coalesce { lhs, rhs } => {
-            collect_free_vars(lhs, bound, out);
-            collect_free_vars(rhs, bound, out);
-        }
-        ExprKind::Ternary {
-            cond,
-            then_expr,
-            else_expr,
-        } => {
-            collect_free_vars(cond, bound, out);
-            collect_free_vars(then_expr, bound, out);
-            collect_free_vars(else_expr, bound, out);
-        }
-        ExprKind::Match { subject, arms } => {
-            collect_free_vars(subject, bound, out);
-            for arm in arms {
-                if let Some(cs) = &arm.conds {
-                    for c in cs {
-                        collect_free_vars(c, bound, out);
-                    }
+            let base = match lvalue_of(target) {
+                // Merge `$a[x][y]` into one path.
+                Some(LValue::Index {
+                    base,
+                    mut keys,
+                    append: false,
+                }) => {
+                    keys.extend(key.iter().map(|k| (**k).clone()));
+                    return Some(LValue::Index {
+                        base,
+                        keys,
+                        append: key.is_none(),
+                    });
                 }
-                collect_free_vars(&arm.body, bound, out);
+                Some(base) => base,
+                None => LValue::Temp(target.clone()),
+            };
+            LValue::Index {
+                base: Box::new(base),
+                keys: key.iter().map(|k| (**k).clone()).collect(),
+                append: key.is_none(),
             }
         }
-        ExprKind::Call { callee, args } => {
-            if let CallTarget::Expr(e) = callee {
-                collect_free_vars(e, bound, out);
-            }
-            for a in args {
-                collect_free_vars(&a.value, bound, out);
-            }
-        }
-        ExprKind::New { class_target, args } => {
-            if let NewTarget::Expr(e) = class_target {
-                collect_free_vars(e, bound, out);
-            }
-            for a in args {
-                collect_free_vars(&a.value, bound, out);
-            }
-        }
-        ExprKind::Assign { target, value }
-        | ExprKind::CompoundAssign { target, value, .. }
-        | ExprKind::CoalesceAssign { target, value } => {
-            collect_lvalue_vars(target, bound, out);
-            collect_free_vars(value, bound, out);
-        }
-        ExprKind::DestructAssign { items, value } => {
-            collect_destruct_vars(items, bound, out);
-            collect_free_vars(value, bound, out);
-        }
-        ExprKind::Update { target, .. } => collect_lvalue_vars(target, bound, out),
-        ExprKind::Isset(targets) => {
-            for t in targets {
-                collect_lvalue_vars(t, bound, out);
-            }
-        }
-        ExprKind::ArrowFunction { params, expr, .. } => {
-            let mut inner_bound = bound.clone();
-            for p in params {
-                inner_bound.insert(p.name.clone());
-            }
-            collect_free_vars(expr, &inner_bound, out);
-        }
-        _ => {}
-    }
+        _ => return None,
+    })
 }
 
-fn collect_lvalue_vars(lv: &LValue, bound: &HashSet<Vec<u8>>, out: &mut Vec<Vec<u8>>) {
-    match lv {
-        LValue::Var(name) => {
-            if name != b"this" && !bound.contains(name) && !out.contains(name) {
-                out.push(name.clone());
-            }
-        }
-        LValue::Index { base, keys, .. } => {
-            if base != b"this" && !bound.contains(base) && !out.contains(base) {
-                out.push(base.clone());
-            }
+/// The expression that reads a location.
+fn expr_of(lv: &LValue, span: Span) -> Expr {
+    let kind = match lv {
+        LValue::Var(name) => ExprKind::Variable(name.clone()),
+        LValue::DynVar(name) => ExprKind::DynVariable(name.clone()),
+        LValue::Temp(e) => return (**e).clone(),
+        LValue::Property { object, name } => ExprKind::PropertyFetch {
+            object: object.clone(),
+            name: name.clone(),
+        },
+        LValue::StaticProperty { class, name } => ExprKind::StaticPropertyFetch {
+            class: class.clone(),
+            name: name.clone(),
+        },
+        LValue::Index { base, keys, append } => {
+            let index = |target: Expr, key: Option<Expr>| Expr {
+                kind: ExprKind::Index {
+                    target: Box::new(target),
+                    key: key.map(Box::new),
+                },
+                span,
+            };
+            let mut cur = expr_of(base, span);
             for k in keys {
-                collect_free_vars(k, bound, out);
+                cur = index(cur, Some(k.clone()));
             }
+            return if *append { index(cur, None) } else { cur };
         }
-        LValue::Property { object, .. } => collect_free_vars(object, bound, out),
-        LValue::PropertyIndex { object, keys, .. } => {
-            collect_free_vars(object, bound, out);
-            for k in keys {
-                collect_free_vars(k, bound, out);
-            }
-        }
-        LValue::StaticProperty { .. } => {}
-    }
+    };
+    Expr { kind, span }
 }
 
-fn collect_destruct_vars(
-    items: &[Option<DestructItem>],
-    bound: &HashSet<Vec<u8>>,
-    out: &mut Vec<Vec<u8>>,
-) {
-    for item in items.iter().flatten() {
-        if let Some(k) = &item.key {
-            collect_free_vars(k, bound, out);
+fn has_ref_item(items: &[Option<DestructItem>]) -> bool {
+    items.iter().flatten().any(|i| match &i.target {
+        DestructTarget::Ref(_) => true,
+        DestructTarget::Nested(sub) => has_ref_item(sub),
+        DestructTarget::LValue(_) => false,
+    })
+}
+
+/// Variables of the enclosing function an arrow function uses, in order of appearance.
+struct FreeVars<'a> {
+    bound: HashSet<Vec<u8>>,
+    out: &'a mut Vec<Vec<u8>>,
+}
+
+fn collect_free_vars(expr: &Expr, bound: &HashSet<Vec<u8>>, out: &mut Vec<Vec<u8>>) {
+    let mut vars = FreeVars {
+        bound: bound.clone(),
+        out,
+    };
+    vars.expr(expr);
+}
+
+impl FreeVars<'_> {
+    fn var(&mut self, name: &[u8]) {
+        if name != b"this" && !self.bound.contains(name) && !self.out.iter().any(|n| n == name) {
+            self.out.push(name.to_vec());
         }
-        match &item.target {
-            DestructTarget::LValue(lv) => collect_lvalue_vars(lv, bound, out),
-            DestructTarget::Nested(sub) => collect_destruct_vars(sub, bound, out),
+    }
+
+    fn name(&mut self, name: &Name) {
+        if let Name::Dynamic(e) = name {
+            self.expr(e);
+        }
+    }
+
+    fn args(&mut self, args: &[CallArgExpr]) {
+        for a in args {
+            self.expr(&a.value);
+        }
+    }
+
+    fn expr(&mut self, expr: &Expr) {
+        match &expr.kind {
+            ExprKind::Variable(name) => self.var(name),
+            ExprKind::Array(items) => {
+                for item in items {
+                    if let Some(k) = &item.key {
+                        self.expr(k);
+                    }
+                    self.expr(&item.value);
+                }
+            }
+            ExprKind::Index { target, key } => {
+                self.expr(target);
+                if let Some(k) = key {
+                    self.expr(k);
+                }
+            }
+            ExprKind::PropertyFetch { object, name }
+            | ExprKind::NullsafePropertyFetch { object, name } => {
+                self.expr(object);
+                self.name(name);
+            }
+            ExprKind::MethodCall { object, name, args }
+            | ExprKind::NullsafeMethodCall { object, name, args } => {
+                self.expr(object);
+                self.name(name);
+                self.args(args);
+            }
+            ExprKind::StaticPropertyFetch { class, name }
+            | ExprKind::ClassConstFetch { class, name } => {
+                self.name(class);
+                self.name(name);
+            }
+            ExprKind::StaticMethodCall { class, name, args } => {
+                self.name(class);
+                self.name(name);
+                self.args(args);
+            }
+            ExprKind::InstanceOf { expr, class } => {
+                self.expr(expr);
+                self.name(class);
+            }
+            ExprKind::Paren(inner)
+            | ExprKind::DynVariable(inner)
+            | ExprKind::FirstClassCallable(inner)
+            | ExprKind::Throw(inner)
+            | ExprKind::Print(inner)
+            | ExprKind::YieldFrom(inner)
+            | ExprKind::Clone(inner)
+            | ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::Empty(inner)
+            | ExprKind::ErrorSuppress(inner)
+            | ExprKind::Exit(Some(inner))
+            | ExprKind::Include { path: inner, .. } => self.expr(inner),
+            ExprKind::CloneWith(args) => self.args(args),
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::Logical { lhs, rhs, .. }
+            | ExprKind::Pipe {
+                value: lhs,
+                callee: rhs,
+            }
+            | ExprKind::Coalesce { lhs, rhs } => {
+                self.expr(lhs);
+                self.expr(rhs);
+            }
+            ExprKind::Ternary {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                self.expr(cond);
+                if let Some(e) = then_expr {
+                    self.expr(e);
+                }
+                self.expr(else_expr);
+            }
+            ExprKind::Match { subject, arms } => {
+                self.expr(subject);
+                for arm in arms {
+                    for c in arm.conds.iter().flatten() {
+                        self.expr(c);
+                    }
+                    self.expr(&arm.body);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                match callee {
+                    CallTarget::Expr(e) => self.expr(e),
+                    // `compact('x')` names variables in strings.
+                    CallTarget::Named(n)
+                        if n.strip_prefix(b"\\")
+                            .unwrap_or(n)
+                            .eq_ignore_ascii_case(b"compact") =>
+                    {
+                        for a in args {
+                            if let ExprKind::Bytes(name) = &a.value.kind {
+                                self.var(name);
+                            }
+                        }
+                    }
+                    CallTarget::Named(_) => {}
+                }
+                self.args(args);
+            }
+            ExprKind::New { class_target, args } => {
+                if let NewTarget::Expr(e) = class_target {
+                    self.expr(e);
+                }
+                self.args(args);
+            }
+            ExprKind::Assign { target, value }
+            | ExprKind::CompoundAssign { target, value, .. }
+            | ExprKind::CoalesceAssign { target, value } => {
+                self.lvalue(target);
+                self.expr(value);
+            }
+            ExprKind::AssignRef { target, source } => {
+                self.lvalue(target);
+                self.lvalue(source);
+            }
+            ExprKind::DestructAssign { items, value } => {
+                self.destruct(items);
+                self.expr(value);
+            }
+            ExprKind::Update { target, .. } => self.lvalue(target),
+            ExprKind::Isset(targets) => {
+                for t in targets {
+                    self.expr(t);
+                }
+            }
+            ExprKind::Yield { key, val } => {
+                for e in [key, val].into_iter().flatten() {
+                    self.expr(e);
+                }
+            }
+            ExprKind::Closure { uses, .. } => {
+                for u in uses {
+                    self.var(&u.name);
+                }
+            }
+            ExprKind::ArrowFunction { params, expr, .. } => {
+                let mut inner = FreeVars {
+                    bound: self.bound.clone(),
+                    out: self.out,
+                };
+                inner.bound.extend(params.iter().map(|p| p.name.clone()));
+                inner.expr(expr);
+            }
+            ExprKind::Null
+            | ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bytes(_)
+            | ExprKind::ConstFetch(_)
+            | ExprKind::MagicDir
+            | ExprKind::MagicFile
+            | ExprKind::MagicLine(_)
+            | ExprKind::EmptySlot
+            | ExprKind::Exit(None) => {}
+        }
+    }
+
+    fn lvalue(&mut self, lv: &LValue) {
+        match lv {
+            LValue::Var(name) => self.var(name),
+            LValue::DynVar(e) | LValue::Temp(e) => self.expr(e),
+            LValue::Property { object, name } => {
+                self.expr(object);
+                self.name(name);
+            }
+            LValue::StaticProperty { class, name } => {
+                self.name(class);
+                self.name(name);
+            }
+            LValue::Index { base, keys, .. } => {
+                self.lvalue(base);
+                for k in keys {
+                    self.expr(k);
+                }
+            }
+        }
+    }
+
+    fn destruct(&mut self, items: &[Option<DestructItem>]) {
+        for item in items.iter().flatten() {
+            if let Some(k) = &item.key {
+                self.expr(k);
+            }
+            match &item.target {
+                DestructTarget::LValue(lv) | DestructTarget::Ref(lv) => self.lvalue(lv),
+                DestructTarget::Nested(sub) => self.destruct(sub),
+            }
         }
     }
 }

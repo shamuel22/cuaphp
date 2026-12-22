@@ -2,9 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::bytecode::{CallSpec, ClassKind, TypeHint, UnitId, Visibility};
-use crate::heap::{
-    ArrayKey, ExceptionId, ObjectId, ObjectInstance, PhpArray, normalize_class_name,
-};
+use crate::heap::{ArrayKey, ObjectId, ObjectInstance, PhpArray, normalize_class_name};
 use crate::host::{Diagnostic, Host};
 use crate::json::{JSON_THROW_ON_ERROR, array_is_list, json_decode, json_encode_with_classes};
 use crate::value::{Value, type_hint_display};
@@ -14,7 +12,7 @@ use crate::vm::{CallFrame, E_WARNING, PhpError, Vm};
 /// throw a catchable PHP exception, or abort with a runtime diagnostic.
 pub(crate) enum BuiltinOutcome {
     Value(Value),
-    Throw(ExceptionId),
+    Throw(ObjectId),
     /// No built-in function or method of that name exists.
     Undefined,
 }
@@ -227,11 +225,11 @@ impl Vm {
                 Ok(Some(res))
             }
             "reflectionparameter" => {
-                let res = self.call_reflection_param_method(oid, mlower, spec, frames);
+                let res = self.call_reflection_param_method(oid, mlower, spec, frames, host)?;
                 Ok(Some(res))
             }
             "reflectionproperty" => {
-                let res = self.call_reflection_prop_method(oid, mlower, spec, frames);
+                let res = self.call_reflection_prop_method(oid, mlower, spec, frames, host)?;
                 Ok(Some(res))
             }
             "reflectionnamedtype" => {
@@ -523,6 +521,10 @@ impl Vm {
             TypeHint::Callable => (b"callable".to_vec(), true, false),
             TypeHint::Object => (b"object".to_vec(), true, false),
             TypeHint::Named(n) => (n.clone(), false, false),
+            TypeHint::False | TypeHint::True | TypeHint::Never => {
+                (type_hint_display(hint).into_bytes(), true, false)
+            }
+            TypeHint::Intersection(_) => (type_hint_display(hint).into_bytes(), false, false),
             TypeHint::Nullable(sub) => {
                 let (n, bi, _) = match sub.as_ref() {
                     TypeHint::Int => (b"int".to_vec(), true, true),
@@ -570,9 +572,12 @@ impl Vm {
 
     fn make_reflection_attrs_array(
         &mut self,
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
         attrs: &[crate::heap::RuntimeAttribute],
         filter_name: Option<&[u8]>,
-    ) -> Value {
+        class: &[u8],
+    ) -> Result<Value, Diagnostic> {
         let mut arr = PhpArray::new();
         for a in attrs {
             if let Some(f) = filter_name
@@ -581,9 +586,21 @@ impl Vm {
                 continue;
             }
             let mut arg_arr = PhpArray::new();
-            for v in &a.args {
-                let cv = self.heap.clone_deref(v);
-                arg_arr.push(cv);
+            for (name, unit, cid) in &a.args {
+                let v = match self.const_expr_value(frames, host, *unit, *cid, Some(class)) {
+                    Ok(v) => v,
+                    Err(diag) => {
+                        for partial in [arg_arr, arr] {
+                            let id = self.heap.alloc_array(partial);
+                            self.heap.release_array(id);
+                        }
+                        return Err(diag);
+                    }
+                };
+                match name {
+                    Some(name) => drop(arg_arr.insert(ArrayKey::Bytes(name.clone()), v)),
+                    None => drop(arg_arr.push(v)),
+                }
             }
             let arg_id = self.heap.alloc_array(arg_arr);
             let mut props = HashMap::new();
@@ -597,7 +614,7 @@ impl Vm {
             });
             arr.push(Value::Object(oid));
         }
-        Value::Array(self.heap.alloc_array(arr))
+        Ok(Value::Array(self.heap.alloc_array(arr)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -736,9 +753,12 @@ impl Vm {
                     frames.last().unwrap().regs[a.reg.0 as usize].to_echo_bytes(&self.heap)
                 });
                 Ok(BuiltinOutcome::Value(self.make_reflection_attrs_array(
+                    frames,
+                    host,
                     &cdef.attributes,
                     filter.as_deref(),
-                )))
+                    &cdef.name,
+                )?))
             }
             b"newinstance" | b"newinstanceargs" => {
                 let mut args = Vec::new();
@@ -843,9 +863,12 @@ impl Vm {
                     frames.last().unwrap().regs[a.reg.0 as usize].to_echo_bytes(&self.heap)
                 });
                 Ok(BuiltinOutcome::Value(self.make_reflection_attrs_array(
+                    frames,
+                    host,
                     &mdef.attributes,
                     filter.as_deref(),
-                )))
+                    &target_class,
+                )?))
             }
             b"invoke" | b"invokeargs" => {
                 let target_obj = spec
@@ -915,21 +938,22 @@ impl Vm {
         oid: ObjectId,
         mlower: &[u8],
         spec: &CallSpec,
-        frames: &[CallFrame],
-    ) -> BuiltinOutcome {
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
+    ) -> Result<BuiltinOutcome, Diagnostic> {
         let (target_class, method_name, idx) = {
             let props = &self.heap.object(oid).props;
             let c = match props.get(b"__class".as_slice()) {
                 Some(Value::Bytes(b)) => b.clone(),
-                _ => return BuiltinOutcome::Value(Value::Null),
+                _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
             let m = match props.get(b"__method".as_slice()) {
                 Some(Value::Bytes(b)) => b.clone(),
-                _ => return BuiltinOutcome::Value(Value::Null),
+                _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
             let i = match props.get(b"__index".as_slice()) {
                 Some(Value::Int(n)) => *n as usize,
-                _ => return BuiltinOutcome::Value(Value::Null),
+                _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
             (c, m, i)
         };
@@ -940,10 +964,10 @@ impl Vm {
             .get(&ckey)
             .and_then(|c| c.methods.get(&ml).map(|m| m.func_ref))
         else {
-            return BuiltinOutcome::Value(Value::Null);
+            return Ok(BuiltinOutcome::Value(Value::Null));
         };
         let Some(param) = self.chunk(fref).params.get(idx).cloned() else {
-            return BuiltinOutcome::Value(Value::Null);
+            return Ok(BuiltinOutcome::Value(Value::Null));
         };
         let value = match mlower {
             b"getname" => Value::Bytes(param.name),
@@ -955,9 +979,12 @@ impl Vm {
             b"isdefaultvalueavailable" | b"isoptional" => {
                 Value::Bool(param.default_const.is_some())
             }
-            b"getdefaultvalue" => param
-                .default_const
-                .map_or(Value::Null, |cid| self.const_value(fref.unit, cid)),
+            b"getdefaultvalue" => match param.default_const {
+                Some(cid) => {
+                    self.const_expr_value(frames, host, fref.unit, cid, Some(&target_class))?
+                }
+                None => Value::Null,
+            },
             b"allowsnull" => {
                 let allows = match &param.type_hint {
                     None | Some(TypeHint::Mixed | TypeHint::Null | TypeHint::Nullable(_)) => true,
@@ -973,15 +1000,17 @@ impl Vm {
                     frames.last().unwrap().regs[a.reg.0 as usize].to_echo_bytes(&self.heap)
                 });
                 let runtime_attrs = self.eval_attributes(fref.unit, &param.attributes);
-                let arr = self.make_reflection_attrs_array(&runtime_attrs, filter.as_deref());
-                for v in runtime_attrs.iter().flat_map(|a| &a.args) {
-                    self.heap.release_value(v);
-                }
-                arr
+                self.make_reflection_attrs_array(
+                    frames,
+                    host,
+                    &runtime_attrs,
+                    filter.as_deref(),
+                    &target_class,
+                )?
             }
-            _ => return BuiltinOutcome::Undefined,
+            _ => return Ok(BuiltinOutcome::Undefined),
         };
-        BuiltinOutcome::Value(value)
+        Ok(BuiltinOutcome::Value(value))
     }
 
     fn call_reflection_prop_method(
@@ -989,23 +1018,24 @@ impl Vm {
         oid: ObjectId,
         mlower: &[u8],
         spec: &CallSpec,
-        frames: &mut [CallFrame],
-    ) -> BuiltinOutcome {
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
+    ) -> Result<BuiltinOutcome, Diagnostic> {
         let (target_class, prop_name) = {
             let props = &self.heap.object(oid).props;
             let c = match props.get(b"__class".as_slice()) {
                 Some(Value::Bytes(b)) => b.clone(),
-                _ => return BuiltinOutcome::Value(Value::Null),
+                _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
             let p = match props.get(b"__prop".as_slice()) {
                 Some(Value::Bytes(b)) => b.clone(),
-                _ => return BuiltinOutcome::Value(Value::Null),
+                _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
             (c, p)
         };
         let ckey = normalize_class_name(&target_class);
         let Some(pdef) = self.find_prop_def(&ckey, &prop_name) else {
-            return BuiltinOutcome::Value(Value::Null);
+            return Ok(BuiltinOutcome::Value(Value::Null));
         };
         let value = match mlower {
             b"getname" => Value::Bytes(pdef.name.clone()),
@@ -1053,7 +1083,7 @@ impl Vm {
                             .cloned()
                             .map_or(Value::Null, |v| self.heap.clone_deref(&v));
                         self.heap.release_object(target_oid);
-                        return BuiltinOutcome::Value(val);
+                        return Ok(BuiltinOutcome::Value(val));
                     }
                     self.heap.release_value(&obj);
                 }
@@ -1077,11 +1107,17 @@ impl Vm {
                 let filter = spec.args.first().map(|a| {
                     frames.last().unwrap().regs[a.reg.0 as usize].to_echo_bytes(&self.heap)
                 });
-                self.make_reflection_attrs_array(&pdef.attributes, filter.as_deref())
+                self.make_reflection_attrs_array(
+                    frames,
+                    host,
+                    &pdef.attributes,
+                    filter.as_deref(),
+                    &target_class,
+                )?
             }
-            _ => return BuiltinOutcome::Undefined,
+            _ => return Ok(BuiltinOutcome::Undefined),
         };
-        BuiltinOutcome::Value(value)
+        Ok(BuiltinOutcome::Value(value))
     }
 
     fn call_reflection_type_method(&self, oid: ObjectId, mlower: &[u8]) -> BuiltinOutcome {
@@ -1148,19 +1184,16 @@ impl Vm {
                         line,
                     )));
                 }
-                let entries: Vec<Value> = self
-                    .heap
-                    .array(args_arr)
-                    .raw_entries()
-                    .iter()
-                    .flatten()
-                    .map(|(_, v)| v.clone())
-                    .collect();
+                let entries = self.heap.array(args_arr).clone();
                 let mut vals = Vec::with_capacity(entries.len());
-                for e in entries {
-                    vals.push(self.heap.clone_deref(&e));
+                for (key, v) in entries.raw_entries().iter().flatten() {
+                    let name = match key {
+                        ArrayKey::Bytes(name) => Some(name.clone()),
+                        ArrayKey::Int(_) => None,
+                    };
+                    vals.push((name, self.heap.clone_deref(v)));
                 }
-                let inst = self.instantiate_class_with_values(&aname, vals, frames, host)?;
+                let inst = self.instantiate_named(&aname, vals, frames, host)?;
                 Ok(BuiltinOutcome::Value(inst))
             }
             _ => Ok(BuiltinOutcome::Undefined),
@@ -1177,11 +1210,6 @@ impl Vm {
         unit_id: UnitId,
         line: Option<u32>,
     ) -> Result<Option<BuiltinOutcome>, Diagnostic> {
-        if let Some(native) = crate::native::lookup(lower) {
-            return self
-                .call_native(native, spec, frames, host, unit_id, line)
-                .map(Some);
-        }
         if let Some(res) = self.try_invoke_hash_builtin(lower, spec, frames, unit_id, line) {
             return Ok(Some(res));
         }
@@ -1807,9 +1835,6 @@ impl Vm {
                     .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
                 let res = match &v {
                     Value::Object(oid) => Value::Bytes(self.heap.object(*oid).class_name.clone()),
-                    Value::Exception(eid) => {
-                        Value::Bytes(self.heap.exception(*eid).class_name.clone())
-                    }
                     _ => Value::Bool(false),
                 };
                 self.heap.release_value(&v);
@@ -1876,10 +1901,7 @@ impl Vm {
                     matches!(
                         self.heap
                             .deref_value(&frames.last().unwrap().regs[x.reg.0 as usize]),
-                        Value::Object(_)
-                            | Value::Exception(_)
-                            | Value::Closure(_)
-                            | Value::Generator(_)
+                        Value::Object(_) | Value::Closure(_) | Value::Generator(_)
                     )
                 }),
             )))),
@@ -1930,7 +1952,6 @@ impl Vm {
                         Value::Array(_) => "array",
                         Value::Object(_)
                         | Value::Closure(_)
-                        | Value::Exception(_)
                         | Value::Generator(_)
                         | Value::WeakRef(_) => "object",
                         Value::Ref(_) => unreachable!(),
@@ -2339,194 +2360,188 @@ impl Vm {
     }
 }
 
-/// Functions implemented by the hand-written dispatchers (the rest live in `native`), sorted.
-const DISPATCHED_FUNCTIONS: &[&str] = &[
-    "abs",
-    "array_filter",
-    "array_is_list",
-    "array_key_exists",
-    "array_keys",
-    "array_map",
-    "array_merge",
-    "array_pop",
-    "array_push",
-    "array_reverse",
-    "array_search",
-    "array_slice",
-    "array_values",
-    "base64_decode",
-    "base64_encode",
-    "basename",
-    "bin2hex",
-    "boolval",
-    "call_user_func",
-    "call_user_func_array",
-    "chr",
-    "class_alias",
-    "class_exists",
-    "count",
-    "crc32",
-    "ctype_alnum",
-    "ctype_alpha",
-    "ctype_cntrl",
-    "ctype_digit",
-    "ctype_graph",
-    "ctype_lower",
-    "ctype_print",
-    "ctype_punct",
-    "ctype_space",
-    "ctype_upper",
-    "ctype_xdigit",
-    "date",
-    "date_default_timezone_get",
-    "date_default_timezone_set",
-    "define",
-    "defined",
-    "dirname",
-    "enum_exists",
-    "explode",
-    "extension_loaded",
-    "filter_var",
-    "function_exists",
-    "gc_collect_cycles",
-    "get_class",
-    "get_loaded_extensions",
-    "getcwd",
-    "gettype",
-    "gmdate",
-    "gzcompress",
-    "gzdecode",
-    "gzdeflate",
-    "gzencode",
-    "gzinflate",
-    "gzuncompress",
-    "hash",
-    "hash_algos",
-    "hash_equals",
-    "hash_file",
-    "hash_hmac",
-    "header",
-    "headers_list",
-    "headers_sent",
-    "hex2bin",
-    "hrtime",
-    "htmlspecialchars",
-    "http_response_code",
-    "implode",
-    "in_array",
-    "interface_exists",
-    "intval",
-    "is_array",
-    "is_bool",
-    "is_float",
-    "is_int",
-    "is_null",
-    "is_numeric",
-    "is_object",
-    "is_string",
-    "join",
-    "json_decode",
-    "json_encode",
-    "json_last_error",
-    "json_last_error_msg",
-    "ltrim",
-    "max",
-    "mb_check_encoding",
-    "mb_chr",
-    "mb_convert_encoding",
-    "mb_detect_encoding",
-    "mb_internal_encoding",
-    "mb_ord",
-    "mb_str_split",
-    "mb_stripos",
-    "mb_strlen",
-    "mb_strpos",
-    "mb_strrpos",
-    "mb_strtolower",
-    "mb_strtoupper",
-    "mb_substr",
-    "md5",
-    "method_exists",
-    "microtime",
-    "mime_content_type",
-    "min",
-    "mktime",
-    "number_format",
-    "ob_end_clean",
-    "ob_end_flush",
-    "ob_flush",
-    "ob_get_clean",
-    "ob_get_contents",
-    "ob_get_level",
-    "ob_start",
-    "openssl_digest",
-    "openssl_random_pseudo_bytes",
-    "ord",
-    "php_sapi_name",
-    "php_uname",
-    "phpinfo",
-    "phpversion",
-    "preg_grep",
-    "preg_last_error",
-    "preg_last_error_msg",
-    "preg_match",
-    "preg_match_all",
-    "preg_quote",
-    "preg_replace",
-    "preg_replace_callback",
-    "preg_split",
-    "property_exists",
-    "random_bytes",
-    "random_int",
-    "range",
-    "register_shutdown_function",
-    "rtrim",
-    "session_destroy",
-    "session_id",
-    "session_start",
-    "setcookie",
-    "sha1",
-    "spl_autoload_register",
-    "spl_object_hash",
-    "spl_object_id",
-    "sprintf",
-    "str_contains",
-    "str_ends_with",
-    "str_repeat",
-    "str_replace",
-    "str_starts_with",
-    "strlen",
-    "strncmp",
-    "strpos",
-    "strtolower",
-    "strtotime",
-    "strtoupper",
-    "strval",
-    "substr",
-    "sys_get_temp_dir",
-    "time",
-    "token_get_all",
-    "token_name",
-    "trim",
-    "version_compare",
-    "zend_version",
+/// Signatures of the functions `dispatch_builtin` and its helpers implement, sorted by name.
+#[rustfmt::skip]
+pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
+    "abs(int|float $num)",
+    "array_filter(array $array, ?callable $callback = ?, int $mode = ?)",
+    "array_is_list(array $array)",
+    "array_key_exists(mixed $key, array $array)",
+    "array_keys(array $array, mixed $filter_value = ?, bool $strict = ?)",
+    "array_map(?callable $callback, array $array, array ...$arrays)",
+    "array_merge(array ...$arrays)",
+    "array_pop(array &$array)",
+    "array_push(array &$array, mixed ...$values)",
+    "array_reverse(array $array, bool $preserve_keys = ?)",
+    "array_search(mixed $needle, array $haystack, bool $strict = ?)",
+    "array_slice(array $array, int $offset, ?int $length = ?, bool $preserve_keys = ?)",
+    "array_values(array $array)",
+    "base64_decode(string $string, bool $strict = ?)",
+    "base64_encode(string $string)",
+    "basename(string $path, string $suffix = ?)",
+    "bin2hex(string $string)",
+    "boolval(mixed $value)",
+    "call_user_func(callable $callback, mixed ...$args)",
+    "call_user_func_array(callable $callback, array $args)",
+    "chr(int $codepoint)",
+    "class_alias(string $class, string $alias, bool $autoload = ?)",
+    "class_exists(string $class, bool $autoload = ?)",
+    "count(Countable|array $value, int $mode = ?)",
+    "crc32(string $string)",
+    "ctype_alnum(mixed $text)",
+    "ctype_alpha(mixed $text)",
+    "ctype_cntrl(mixed $text)",
+    "ctype_digit(mixed $text)",
+    "ctype_graph(mixed $text)",
+    "ctype_lower(mixed $text)",
+    "ctype_print(mixed $text)",
+    "ctype_punct(mixed $text)",
+    "ctype_space(mixed $text)",
+    "ctype_upper(mixed $text)",
+    "ctype_xdigit(mixed $text)",
+    "date(string $format, ?int $timestamp = ?)",
+    "date_default_timezone_get()",
+    "date_default_timezone_set(string $timezoneId)",
+    "define(string $constant_name, mixed $value, bool $case_insensitive = ?)",
+    "defined(string $constant_name)",
+    "dirname(string $path, int $levels = ?)",
+    "enum_exists(string $enum, bool $autoload = ?)",
+    "explode(string $separator, string $string, int $limit = ?)",
+    "extension_loaded(string $extension)",
+    "filter_var(mixed $value, int $filter = ?, array|int $options = ?)",
+    "function_exists(string $function)",
+    "gc_collect_cycles()",
+    "get_class(object $object = ?)",
+    "get_loaded_extensions(bool $zend_extensions = ?)",
+    "getcwd()",
+    "gettype(mixed $value)",
+    "gmdate(string $format, ?int $timestamp = ?)",
+    "gzcompress(string $data, int $level = ?, int $encoding = ?)",
+    "gzdecode(string $data, int $max_length = ?)",
+    "gzdeflate(string $data, int $level = ?, int $encoding = ?)",
+    "gzencode(string $data, int $level = ?, int $encoding = ?)",
+    "gzinflate(string $data, int $max_length = ?)",
+    "gzuncompress(string $data, int $max_length = ?)",
+    "hash(string $algo, string $data, bool $binary = ?, array $options = ?)",
+    "hash_algos()",
+    "hash_equals(string $known_string, string $user_string)",
+    "hash_file(string $algo, string $filename, bool $binary = ?, array $options = ?)",
+    "hash_hmac(string $algo, string $data, string $key, bool $binary = ?)",
+    "header(string $header, bool $replace = ?, int $response_code = ?)",
+    "headers_list()",
+    "headers_sent(mixed &$filename = ?, mixed &$line = ?)",
+    "hex2bin(string $string)",
+    "hrtime(bool $as_number = ?)",
+    "htmlspecialchars(string $string, int $flags = ?, ?string $encoding = ?, bool $double_encode = ?)",
+    "http_response_code(int $response_code = ?)",
+    "implode(array|string $separator, ?array $array = ?)",
+    "in_array(mixed $needle, array $haystack, bool $strict = ?)",
+    "interface_exists(string $interface, bool $autoload = ?)",
+    "intval(mixed $value, int $base = ?)",
+    "is_array(mixed $value)",
+    "is_bool(mixed $value)",
+    "is_float(mixed $value)",
+    "is_int(mixed $value)",
+    "is_null(mixed $value)",
+    "is_numeric(mixed $value)",
+    "is_object(mixed $value)",
+    "is_string(mixed $value)",
+    "join(array|string $separator, ?array $array = ?)",
+    "json_decode(string $json, ?bool $associative = ?, int $depth = ?, int $flags = ?)",
+    "json_encode(mixed $value, int $flags = ?, int $depth = ?)",
+    "json_last_error()",
+    "json_last_error_msg()",
+    "ltrim(string $string, string $characters = ?)",
+    "max(mixed $value, mixed ...$values)",
+    "mb_check_encoding(array|string|null $value = ?, ?string $encoding = ?)",
+    "mb_chr(int $codepoint, ?string $encoding = ?)",
+    "mb_convert_encoding(array|string $string, string $to_encoding, array|string|null $from_encoding = ?)",
+    "mb_detect_encoding(string $string, array|string|null $encodings = ?, bool $strict = ?)",
+    "mb_internal_encoding(?string $encoding = ?)",
+    "mb_ord(string $string, ?string $encoding = ?)",
+    "mb_str_split(string $string, int $length = ?, ?string $encoding = ?)",
+    "mb_stripos(string $haystack, string $needle, int $offset = ?, ?string $encoding = ?)",
+    "mb_strlen(string $string, ?string $encoding = ?)",
+    "mb_strpos(string $haystack, string $needle, int $offset = ?, ?string $encoding = ?)",
+    "mb_strrpos(string $haystack, string $needle, int $offset = ?, ?string $encoding = ?)",
+    "mb_strtolower(string $string, ?string $encoding = ?)",
+    "mb_strtoupper(string $string, ?string $encoding = ?)",
+    "mb_substr(string $string, int $start, ?int $length = ?, ?string $encoding = ?)",
+    "md5(string $string, bool $binary = ?)",
+    "method_exists(mixed $object_or_class, string $method)",
+    "microtime(bool $as_float = ?)",
+    "mime_content_type(mixed $filename)",
+    "min(mixed $value, mixed ...$values)",
+    "mktime(int $hour, ?int $minute = ?, ?int $second = ?, ?int $month = ?, ?int $day = ?, ?int $year = ?)",
+    "number_format(float $num, int $decimals = ?, ?string $decimal_separator = ?, ?string $thousands_separator = ',')",
+    "ob_end_clean()",
+    "ob_end_flush()",
+    "ob_flush()",
+    "ob_get_clean()",
+    "ob_get_contents()",
+    "ob_get_level()",
+    "ob_start(mixed $callback = ?, int $chunk_size = ?, int $flags = ?)",
+    "openssl_digest(string $data, string $digest_algo, bool $binary = ?)",
+    "openssl_random_pseudo_bytes(int $length, mixed &$strong_result = ?)",
+    "ord(string $character)",
+    "php_sapi_name()",
+    "php_uname(string $mode = ?)",
+    "phpinfo(int $flags = ?)",
+    "phpversion(?string $extension = ?)",
+    "preg_grep(string $pattern, array $array, int $flags = ?)",
+    "preg_last_error()",
+    "preg_last_error_msg()",
+    "preg_match(string $pattern, string $subject, mixed &$matches = ?, int $flags = ?, int $offset = ?)",
+    "preg_match_all(string $pattern, string $subject, mixed &$matches = ?, int $flags = ?, int $offset = ?)",
+    "preg_quote(string $str, ?string $delimiter = ?)",
+    "preg_replace(array|string $pattern, array|string $replacement, array|string $subject, int $limit = ?, mixed &$count = ?)",
+    "preg_replace_callback(array|string $pattern, callable $callback, array|string $subject, int $limit = ?, mixed &$count = ?, int $flags = ?)",
+    "preg_split(string $pattern, string $subject, int $limit = ?, int $flags = ?)",
+    "property_exists(mixed $object_or_class, string $property)",
+    "random_bytes(int $length)",
+    "random_int(int $min, int $max)",
+    "range(string|int|float $start, string|int|float $end, int|float $step = ?)",
+    "register_shutdown_function(callable $callback, mixed ...$args)",
+    "rtrim(string $string, string $characters = ?)",
+    "session_destroy()",
+    "session_id(?string $id = ?)",
+    "session_start(array $options = ?)",
+    "setcookie(string $name, string $value = ?, array|int $expires_or_options = ?, string $path = ?, string $domain = ?, bool $secure = ?, bool $httponly = ?)",
+    "sha1(string $string, bool $binary = ?)",
+    "spl_autoload_register(?callable $callback = ?, bool $throw = ?, bool $prepend = ?)",
+    "spl_object_hash(object $object)",
+    "spl_object_id(object $object)",
+    "sprintf(string $format, mixed ...$values)",
+    "str_contains(string $haystack, string $needle)",
+    "str_ends_with(string $haystack, string $needle)",
+    "str_repeat(string $string, int $times)",
+    "str_replace(array|string $search, array|string $replace, array|string $subject, mixed &$count = ?)",
+    "str_starts_with(string $haystack, string $needle)",
+    "strlen(string $string)",
+    "strncmp(string $string1, string $string2, int $length)",
+    "strpos(string $haystack, string $needle, int $offset = ?)",
+    "strtolower(string $string)",
+    "strtotime(string $datetime, ?int $baseTimestamp = ?)",
+    "strtoupper(string $string)",
+    "strval(mixed $value)",
+    "substr(string $string, int $offset, ?int $length = ?)",
+    "sys_get_temp_dir()",
+    "time()",
+    "token_get_all(string $code, int $flags = ?)",
+    "token_name(int $id)",
+    "trim(string $string, string $characters = ?)",
+    "version_compare(string $version1, string $version2, ?string $operator = ?)",
+    "zend_version()",
 ];
 
 /// Whether PHPX implements a global function of this lowercase name.
 pub(crate) fn is_builtin_function(lower: &[u8]) -> bool {
     crate::native::lookup(lower).is_some()
-        || DISPATCHED_FUNCTIONS
-            .binary_search_by(|n| n.as_bytes().cmp(lower))
-            .is_ok()
 }
 
 /// Every global function PHPX implements, sorted.
 pub fn builtin_function_names() -> Vec<&'static str> {
-    let mut all: Vec<_> = DISPATCHED_FUNCTIONS
-        .iter()
-        .copied()
-        .chain(crate::native::names())
-        .collect();
+    let mut all: Vec<_> = crate::native::names().collect();
     all.sort_unstable();
     all
 }

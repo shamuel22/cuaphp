@@ -11,15 +11,15 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::bytecode::{CallSpec, Reg, TypeHint, UnitId};
-use crate::heap::{ExceptionId, PhpArray};
+use crate::heap::{ObjectId, PhpArray};
 use crate::host::{Diagnostic, Host};
 use crate::stdlib::BuiltinOutcome;
 use crate::value::{Value, given_type_name, type_hint_display};
-use crate::vm::{CallFrame, E_WARNING, PhpError, Vm, unit_bytes};
+use crate::vm::{CallFrame, E_DEPRECATED, E_WARNING, PhpError, Vm, unit_bytes};
 
 /// Why a built-in did not return.
 pub(crate) enum Fail {
-    Throw(ExceptionId),
+    Throw(ObjectId),
     Abort(Diagnostic),
 }
 
@@ -46,7 +46,82 @@ pub(crate) struct Param {
 pub(crate) struct Native {
     pub(crate) name: &'static str,
     pub(crate) params: Vec<Param>,
-    func: NativeFn,
+    /// `None` for functions `Vm::dispatch_builtin` implements.
+    func: Option<NativeFn>,
+}
+
+impl Param {
+    /// ` ($name)` after an argument number; variadic parameters have none.
+    fn label(&self) -> String {
+        if self.variadic {
+            String::new()
+        } else {
+            format!(" (${})", self.name)
+        }
+    }
+}
+
+/// Whether a value is of a type without any conversion.
+fn is_exactly(v: &Value, hint: &TypeHint) -> bool {
+    match hint {
+        TypeHint::Int => matches!(v, Value::Int(_)),
+        TypeHint::Float => matches!(v, Value::Float(_)),
+        TypeHint::String => matches!(v, Value::Bytes(_)),
+        TypeHint::Bool => matches!(v, Value::Bool(_)),
+        TypeHint::Array => matches!(v, Value::Array(_)),
+        TypeHint::Object => matches!(v, Value::Object(_)),
+        TypeHint::Callable => matches!(v, Value::Closure(_)),
+        TypeHint::Null => matches!(v, Value::Null),
+        TypeHint::Nullable(h) => matches!(v, Value::Null) || is_exactly(v, h),
+        TypeHint::Union(parts) => parts.iter().any(|h| is_exactly(v, h)),
+        _ => false,
+    }
+}
+
+/// What null becomes when passed for a scalar parameter.
+fn null_as(hint: &TypeHint) -> Option<Value> {
+    Some(match hint {
+        TypeHint::Int => Value::Int(0),
+        TypeHint::Float => Value::Float(0.0),
+        TypeHint::String => Value::Bytes(Vec::new()),
+        TypeHint::Bool => Value::Bool(false),
+        TypeHint::Union(parts) => {
+            let scalar = |want: &TypeHint| parts.contains(want).then(|| null_as(want)).flatten();
+            return scalar(&TypeHint::String)
+                .or_else(|| scalar(&TypeHint::Int))
+                .or_else(|| scalar(&TypeHint::Float))
+                .or_else(|| scalar(&TypeHint::Bool));
+        }
+        _ => return None,
+    })
+}
+
+pub(crate) fn takes_text(hint: &TypeHint) -> bool {
+    match hint {
+        TypeHint::String => true,
+        TypeHint::Nullable(h) => takes_text(h),
+        TypeHint::Union(parts) => {
+            parts.contains(&TypeHint::String) && !parts.contains(&TypeHint::Object)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a number passed for this type becomes an integer.
+pub(crate) fn is_int(hint: &TypeHint) -> bool {
+    match hint {
+        TypeHint::Int => true,
+        TypeHint::Nullable(h) => is_int(h),
+        _ => false,
+    }
+}
+
+fn takes_callback(hint: &TypeHint) -> bool {
+    match hint {
+        TypeHint::Callable => true,
+        TypeHint::Nullable(h) => takes_callback(h),
+        _ => false,
+    }
 }
 
 /// One invocation of a native function.
@@ -85,9 +160,9 @@ fn parse_hint(ty: &str) -> Option<TypeHint> {
     })
 }
 
-fn parse_decl((sig, func): &NativeDecl) -> Native {
+fn parse_decl(sig: &'static str, func: Option<NativeFn>) -> Native {
     let (name, rest) = sig.split_once('(').expect("signature with parameter list");
-    let list = rest.trim_end_matches(')');
+    let list = rest.strip_suffix(')').unwrap_or(rest);
     let params = list
         .split(", ")
         .filter(|p| !p.is_empty())
@@ -109,11 +184,7 @@ fn parse_decl((sig, func): &NativeDecl) -> Native {
             }
         })
         .collect();
-    Native {
-        name,
-        params,
-        func: *func,
-    }
+    Native { name, params, func }
 }
 
 fn table() -> &'static HashMap<&'static [u8], Native> {
@@ -123,10 +194,16 @@ fn table() -> &'static HashMap<&'static [u8], Native> {
             crate::dump::FUNCTIONS,
             crate::ext_fs::FUNCTIONS,
             crate::ext_runtime::FUNCTIONS,
+            crate::vm::throwables::FUNCTIONS,
         ]
         .into_iter()
         .flatten()
-        .map(parse_decl)
+        .map(|(sig, func)| parse_decl(sig, Some(*func)))
+        .chain(
+            crate::stdlib::DISPATCHED_FUNCTIONS
+                .iter()
+                .map(|sig| parse_decl(sig, None)),
+        )
         .map(|n| (n.name.as_bytes(), n))
         .collect()
     })
@@ -135,6 +212,49 @@ fn table() -> &'static HashMap<&'static [u8], Native> {
 /// Native function by lowercase name.
 pub(crate) fn lookup(lower: &[u8]) -> Option<&'static Native> {
     table().get(lower)
+}
+
+/// Whether argument `index` of a built-in is passed by reference; `None` if there is no such
+/// function.
+pub(crate) fn takes_ref(lower: &[u8], index: usize) -> Option<bool> {
+    let n = lookup(lower)?;
+    let param = n.params.get(index).or_else(|| n.params.last());
+    Some(param.is_some_and(|p| p.by_ref && (index < n.params.len() || p.variadic)))
+}
+
+/// Order arguments by the parameters of a built-in; omitted ones become `Undefined`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn place_named_args(
+    name: &[u8],
+    args: Vec<(Option<Vec<u8>>, Value)>,
+) -> Result<Vec<Value>, (String, Vec<Value>)> {
+    let native = lookup(&name.to_ascii_lowercase());
+    let mut out: Vec<Value> = Vec::with_capacity(args.len());
+    let mut args = args.into_iter();
+    while let Some((name, v)) = args.next() {
+        let (Some(name), Some(native)) = (name, native) else {
+            out.push(v);
+            continue;
+        };
+        match native.params.iter().position(|p| p.name.as_bytes() == name) {
+            Some(i) => {
+                if out.len() <= i {
+                    out.resize(i + 1, Value::Undefined);
+                }
+                out[i] = v;
+            }
+            None => {
+                let msg = format!(
+                    "Unknown named parameter ${}",
+                    String::from_utf8_lossy(&name)
+                );
+                out.push(v);
+                out.extend(args.map(|(_, v)| v));
+                return Err((msg, out));
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn names() -> impl Iterator<Item = &'static str> {
@@ -151,9 +271,31 @@ impl Vm {
         unit: UnitId,
         line: Option<u32>,
     ) -> Result<BuiltinOutcome, Diagnostic> {
-        let (args, slots) = match self.bind_native_args(native, spec, frames, unit, line) {
+        if native.func.is_none() && self.fits(native, spec, frames) {
+            let name = native.name.as_bytes();
+            return self.dispatch_builtin(name, spec, frames, host, unit, line);
+        }
+        let (mut args, slots) = match self.bind_native_args(native, spec, frames, host, unit, line)
+        {
             Ok(bound) => bound,
-            Err(exc) => return Ok(BuiltinOutcome::Throw(exc)),
+            Err(Fail::Throw(exc)) => return Ok(BuiltinOutcome::Throw(exc)),
+            Err(Fail::Abort(diag)) => return Err(diag),
+        };
+        let Some(func) = native.func else {
+            while matches!(args.last(), Some(Value::Undefined)) {
+                args.pop();
+            }
+            for (arg, slot) in args.iter_mut().zip(&slots) {
+                if let Some(slot) = slot {
+                    let cell = self.ensure_var_ref(frames, *slot);
+                    self.heap.retain_ref(cell);
+                    self.heap.release_value(arg);
+                    *arg = Value::Ref(cell);
+                }
+            }
+            return self.with_staged_args(frames, args, |vm, frames, spec| {
+                vm.dispatch_builtin(native.name.as_bytes(), spec, frames, host, unit, line)
+            });
         };
         let mut call = Call {
             name: native.name,
@@ -164,7 +306,7 @@ impl Vm {
             unit,
             line,
         };
-        let result = (native.func)(self, &mut call);
+        let result = func(self, &mut call);
         let args = std::mem::take(&mut call.args);
         self.release_all(args);
         match result {
@@ -174,15 +316,38 @@ impl Vm {
         }
     }
 
+    /// Whether a call passes arguments of the declared types by position.
+    fn fits(&self, native: &Native, spec: &CallSpec, frames: &[CallFrame]) -> bool {
+        let required = native.params.iter().filter(|p| !p.optional).count();
+        let Some(frame) = frames.last() else {
+            return false;
+        };
+        spec.args.len() >= required
+            && spec.args.iter().enumerate().all(|(i, a)| {
+                let param = match native.params.get(i) {
+                    Some(p) => p,
+                    None => match native.params.last() {
+                        Some(p) if p.variadic => p,
+                        _ => return false,
+                    },
+                };
+                let v = self.heap.deref_value(&frame.regs[a.reg.0 as usize]);
+                a.name.is_none()
+                    && !a.unpack
+                    && param.hint.as_ref().is_none_or(|h| is_exactly(v, h))
+            })
+    }
+
     #[allow(clippy::type_complexity)]
     fn bind_native_args(
         &mut self,
         native: &'static Native,
         spec: &CallSpec,
-        frames: &[CallFrame],
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
         unit: UnitId,
         line: Option<u32>,
-    ) -> Result<(Vec<Value>, Vec<Option<Reg>>), ExceptionId> {
+    ) -> Result<(Vec<Value>, Vec<Option<Reg>>), Fail> {
         let fixed = native.params.iter().take_while(|p| !p.variadic).count();
         let variadic = native.params.get(fixed);
         let mut regs: Vec<Option<(Reg, Option<Reg>)>> = vec![None; fixed];
@@ -201,7 +366,7 @@ impl Vm {
                                 "Unknown named parameter ${}",
                                 String::from_utf8_lossy(name)
                             );
-                            return Err(self.alloc_exc(b"Error", msg, unit, line));
+                            return Err(Fail::Throw(self.alloc_exc(b"Error", msg, unit, line)));
                         }
                     }
                 }
@@ -250,7 +415,12 @@ impl Vm {
                     native.params[i].name
                 )
             };
-            return Err(self.alloc_exc(b"ArgumentCountError", msg, unit, line));
+            return Err(Fail::Throw(self.alloc_exc(
+                b"ArgumentCountError",
+                msg,
+                unit,
+                line,
+            )));
         }
         let strict = frames
             .last()
@@ -274,22 +444,47 @@ impl Vm {
             let bound = match &param.hint {
                 // Output parameters accept anything.
                 None => Some(val.clone()),
-                Some(_) if param.by_ref && matches!(val, Value::Null) => Some(Value::Null),
                 // Scalar parameters of internal functions accept null (deprecated in PHP 8.1).
                 Some(h) if !strict && matches!(val, Value::Null) => {
-                    self.coerce_typed(&val, h, false, None, None).or(match h {
-                        TypeHint::Int => Some(Value::Int(0)),
-                        TypeHint::Float => Some(Value::Float(0.0)),
-                        TypeHint::String => Some(Value::Bytes(Vec::new())),
-                        TypeHint::Bool => Some(Value::Bool(false)),
-                        _ => None,
-                    })
+                    let kept = self.coerce_typed(&val, h, false, None, None);
+                    if kept.is_none()
+                        && let Some(v) = null_as(h)
+                    {
+                        let msg = format!(
+                            "{}(): Passing null to parameter #{}{} of type {} is deprecated",
+                            native.name,
+                            i + 1,
+                            param.label(),
+                            type_hint_display(h)
+                        );
+                        self.notice(frames, host, E_DEPRECATED, msg);
+                        Some(v)
+                    } else {
+                        kept
+                    }
                 }
-                Some(TypeHint::String) if matches!(val, Value::Object(_) | Value::Exception(_)) => {
-                    // `Stringable` objects are converted by the implementation's caller.
-                    None
+                Some(h) if takes_text(h) && self.is_stringable(&val) && !strict => {
+                    self.heap.retain_value(&val);
+                    match self.stringify(frames, val.clone(), host) {
+                        Ok(text) => {
+                            args.push(Value::Bytes(text));
+                            continue;
+                        }
+                        Err(diag) => {
+                            self.release_all(args);
+                            return Err(Fail::Abort(diag));
+                        }
+                    }
                 }
-                Some(h) => self.coerce_typed(&val, h, strict, None, None),
+                Some(h) => {
+                    let out = self.coerce_typed(&val, h, strict, None, None);
+                    if let Some(Value::Int(_)) = out
+                        && !matches!(val, Value::Int(_))
+                    {
+                        self.warn_lossy_int(frames, host, &val);
+                    }
+                    out
+                }
             };
             match bound {
                 Some(v) => {
@@ -298,35 +493,39 @@ impl Vm {
                 }
                 None => {
                     let hint = param.hint.as_ref().expect("only typed parameters fail");
-                    let expected = if matches!(hint, TypeHint::Callable) {
+                    let expected = if takes_callback(hint) {
+                        let or_null = match hint {
+                            TypeHint::Nullable(_) => " or null",
+                            _ => "",
+                        };
                         let msg = format!(
-                            "{}(): Argument #{} (${}) must be a valid callback, {}",
+                            "{}(): Argument #{}{} must be a valid callback{or_null}, {}",
                             native.name,
                             i + 1,
-                            param.name,
+                            param.label(),
                             self.describe_bad_callback(&val)
                         );
                         self.release_all(args);
-                        return Err(self.alloc_exc(b"TypeError", msg, unit, line));
+                        return Err(Fail::Throw(self.alloc_exc(b"TypeError", msg, unit, line)));
                     } else {
                         type_hint_display(hint)
                     };
                     let msg = format!(
-                        "{}(): Argument #{} (${}) must be of type {expected}, {} given",
+                        "{}(): Argument #{}{} must be of type {expected}, {} given",
                         native.name,
                         i + 1,
-                        param.name,
+                        param.label(),
                         given_type_name(&val, &self.heap)
                     );
                     self.release_all(args);
-                    return Err(self.alloc_exc(b"TypeError", msg, unit, line));
+                    return Err(Fail::Throw(self.alloc_exc(b"TypeError", msg, unit, line)));
                 }
             }
         }
         Ok((args, slots))
     }
 
-    fn describe_bad_callback(&self, val: &Value) -> String {
+    pub(crate) fn describe_bad_callback(&self, val: &Value) -> String {
         match val {
             Value::Bytes(b) => format!(
                 "function \"{}\" not found or invalid function name",

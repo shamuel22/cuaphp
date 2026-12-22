@@ -1,0 +1,136 @@
+Exception: inner in %DIR%/throwables.php:2
+Stack trace:
+#0 %DIR%/throwables.php(3): f(1, 'a long string o...', 1.5, Array, Object(A), NULL, true)
+#1 [internal function]: A->{closure:A::m():3}(1)
+#2 %DIR%/throwables.php(3): array_map(Object(Closure), Array)
+#3 %DIR%/throwables.php(3): A->m('x')
+#4 %DIR%/throwables.php(4): A::s()
+#5 {main}
+
+Next LogicException: boo in %DIR%/throwables.php:2
+Stack trace:
+#0 %DIR%/throwables.php(3): f(1, 'a long string o...', 1.5, Array, Object(A), NULL, true)
+#1 [internal function]: A->{closure:A::m():3}(1)
+#2 %DIR%/throwables.php(3): array_map(Object(Closure), Array)
+#3 %DIR%/throwables.php(3): A->m('x')
+#4 %DIR%/throwables.php(4): A::s()
+#5 {main}
+#0 %DIR%/throwables.php(3): f(1, 'a long string o...', 1.5, Array, Object(A), NULL, true)
+#1 [internal function]: A->{closure:A::m():3}(1)
+#2 %DIR%/throwables.php(3): array_map(Object(Closure), Array)
+#3 %DIR%/throwables.php(3): A->m('x')
+#4 %DIR%/throwables.php(4): A::s()
+#5 {main}
+int(5)
+int(3)
+int(2)
+TypeError: f(): Argument #1 ($x) must be of type int, string given, called in %DIR%/throwables.php on line 5 and defined in %DIR%/throwables.php:2
+Stack trace:
+#0 %DIR%/throwables.php(5): f('abc')
+#1 {main}
+ArgumentCountError: Too few arguments to function f(), 0 passed in %DIR%/throwables.php on line 6 and exactly 1 expected in %DIR%/throwables.php:2
+Stack trace:
+#0 %DIR%/throwables.php(6): f()
+#1 {main}
+TypeError: strlen(): Argument #1 ($string) must be of type string, array given in %DIR%/throwables.php:7
+Stack trace:
+#0 {main}
+ArgumentCountError: strlen() expects exactly 1 argument, 0 given in %DIR%/throwables.php:8
+Stack trace:
+#0 %DIR%/throwables.php(8): strlen()
+#1 {main}
+TypeError: Exception::__construct(): Argument #1 ($message) must be of type string, array given in %DIR%/throwables.php:9
+Stack trace:
+#0 %DIR%/throwables.php(9): Exception->__construct(Array)
+#1 {main}
+object(E2)#3 (8) {
+  ["message":protected]=>
+  string(3) "own"
+  ["string":"Exception":private]=>
+  string(0) ""
+  ["code":protected]=>
+  int(0)
+  ["file":protected]=>
+  string(52) "%DIR%/throwables.php"
+  ["line":protected]=>
+  int(11)
+  ["trace":"Exception":private]=>
+  array(0) {
+  }
+  ["previous":"Exception":private]=>
+  NULL
+  ["extra"]=>
+  int(5)
+}
+E2 Object
+(
+    [message:protected] => z
+    [string:Exception:private] => 
+    [code:protected] => 0
+    [file:protected] => %DIR%/throwables.php
+    [line:protected] => 12
+    [trace:Exception:private] => Array
+        (
+        )
+
+    [previous:Exception:private] => 
+    [extra] => 5
+)
+ErrorException: a in file:7
+Stack trace:
+#0 {main}
+Exception: gen in %DIR%/throwables.php:14
+Stack trace:
+#0 %DIR%/throwables.php(15): g()
+#1 {main}
+Exception: gen in %DIR%/throwables.php:14
+Stack trace:
+#0 [internal function]: g()
+#1 %DIR%/throwables.php(17): Generator->next()
+#2 {main}
+#0 %DIR%/throwables.php(19): b(1, 'x')
+array(1) {
+  [0]=>
+  array(4) {
+    ["file"]=>
+    string(52) "%DIR%/throwables.php"
+    ["line"]=>
+    int(19)
+    ["function"]=>
+    string(1) "b"
+    ["args"]=>
+    array(2) {
+      [0]=>
+      int(1)
+      [1]=>
+      string(1) "x"
+    }
+  }
+}
+int(2)
+array(2) {
+  [0]=>
+  int(1)
+  [1]=>
+  string(1) "x"
+}
+Exception in %DIR%/throwables.php:20
+Stack trace:
+#0 %DIR%/throwables.php(20): {closure:%DIR%/throwables.php:20}()
+#1 {main}
+ParseError1
+Cannot access protected property ParseError::$message
+DivisionByZeroError: Modulo by zero in %DIR%/throwables.php:23
+Stack trace:
+#0 {main}
+
+Fatal error: Uncaught Exception: inner in %DIR%/throwables.php:2
+Stack trace:
+#0 %DIR%/throwables.php(24): f(1)
+#1 {main}
+
+Next LogicException: boo in %DIR%/throwables.php:2
+Stack trace:
+#0 %DIR%/throwables.php(24): f(1)
+#1 {main}
+  thrown in %DIR%/throwables.php on line 2

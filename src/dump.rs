@@ -139,11 +139,8 @@ impl Dumper<'_> {
                     let Some(v) = obj.props.get(name) else {
                         continue;
                     };
-                    let def = cdef.and_then(|c| {
-                        c.properties
-                            .iter()
-                            .find(|p| p.name == *name && !p.is_static)
-                    });
+                    let def = cdef
+                        .and_then(|c| c.properties.iter().find(|p| p.key == *name && !p.is_static));
                     let value = match (v, def) {
                         (Value::Undefined, Some(d)) => match &d.type_hint {
                             Some(h) => PropValue::Uninitialized(type_hint_display(h)),
@@ -161,56 +158,11 @@ impl Dumper<'_> {
                         continue;
                     }
                     out.push(PropView {
-                        name: name.clone(),
+                        name: def.map_or(name, |d| &d.name).clone(),
                         owner: def.map(|d| (d.visibility, d.owner_class.clone())),
                         value,
                     });
                 }
-                out
-            }
-            Value::Exception(eid) => {
-                let e = heap.exception(*eid);
-                let root = if crate::heap::exception_matches_catch(&e.class_name, b"Error") {
-                    b"Error".to_vec()
-                } else {
-                    b"Exception".to_vec()
-                };
-                let with = |name: &[u8], vis, v| PropView {
-                    name: name.to_vec(),
-                    owner: Some((vis, root.clone())),
-                    value: PropValue::Set(v),
-                };
-                let code = std::str::from_utf8(&e.code)
-                    .ok()
-                    .and_then(|s| s.parse().ok())
-                    .map_or_else(|| Value::Bytes(e.code.clone()), Value::Int);
-                let file = e.file.as_ref().map(|p| p.display().to_string());
-                let mut out = vec![
-                    with(
-                        b"message",
-                        Visibility::Protected,
-                        Value::Bytes(e.message.clone()),
-                    ),
-                    with(b"string", Visibility::Private, Value::Bytes(Vec::new())),
-                    with(b"code", Visibility::Protected, code),
-                    with(
-                        b"file",
-                        Visibility::Protected,
-                        string(file.unwrap_or_default()),
-                    ),
-                    with(
-                        b"line",
-                        Visibility::Protected,
-                        Value::Int(i64::from(e.line)),
-                    ),
-                ];
-                out.push(PropView {
-                    name: b"trace".to_vec(),
-                    owner: Some((Visibility::Private, root.clone())),
-                    value: PropValue::List(Vec::new()),
-                });
-                let previous = e.previous.as_deref().cloned().unwrap_or(Value::Null);
-                out.push(with(b"previous", Visibility::Private, previous));
                 out
             }
             Value::Closure(cid) => {
@@ -557,7 +509,7 @@ impl Dumper<'_> {
                     self.put(b"::__set_state(array(\n")?;
                 }
                 let props = match v {
-                    Value::Object(_) | Value::Exception(_) => self.props(v),
+                    Value::Object(_) => self.props(v),
                     _ => Vec::new(),
                 };
                 for p in &props {

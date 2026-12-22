@@ -100,15 +100,18 @@ echo count($toks) >= 2 ? 'tok_ok' : 'tok_bad', "\n";
 #[test]
 fn engine_hooks_casts_bitwise_ob_and_interfaces() {
     let code = r#"<?php
-class Box {
+class Box implements ArrayAccess, Countable, JsonSerializable, IteratorAggregate {
     private array $data;
     public function __construct(array $d) { $this->data = $d; }
-    public function offsetGet($k) { return $this->data[$k] ?? null; }
+    public function offsetGet(mixed $k): mixed { return $this->data[$k] ?? null; }
+    public function offsetExists(mixed $k): bool { return isset($this->data[$k]); }
+    public function offsetSet(mixed $k, mixed $v): void { $this->data[$k] = $v; }
+    public function offsetUnset(mixed $k): void { unset($this->data[$k]); }
     public function count(): int { return count($this->data); }
     public function __toString(): string { return 'Box(' . count($this->data) . ')'; }
     public function jsonSerialize(): array { return ['box' => $this->data]; }
     public function __invoke(int $x): int { return $x * 2; }
-    public function getIterator() { return $this->data; }
+    public function getIterator(): Iterator { yield from $this->data; }
 }
 
 ob_start();
