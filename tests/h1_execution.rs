@@ -35,6 +35,7 @@ fn single_fn_program(
             capture_bindings: vec![],
             exception_regions: vec![],
             static_count: 0,
+            line: 0,
         }],
         classes: vec![],
     }

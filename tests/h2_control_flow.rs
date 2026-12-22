@@ -126,6 +126,7 @@ fn verifier_rejects_out_of_bounds_jump_target() {
             capture_bindings: vec![],
             exception_regions: vec![],
             static_count: 0,
+            line: 0,
         }],
         classes: vec![],
     };
