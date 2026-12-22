@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use crate::bytecode::{
     AttributeSpec, CallArg, CallSpec, CalleeRef, CaptureBinding, CaptureSpec, CatchClause,
     ClassBlueprint, ClassConstSpec, ClassKind, ConstId, Constant, EnumCaseSpec, ExceptionRegion,
-    FetchMode, FnName, FuncId, FunctionChunk, IncludeKind, Instruction, MethodSpec, NameRef,
-    ParamSpec, Program, PropertySpec, Reg, TypeHint, Visibility, verify_program,
+    FetchMode, FnName, FuncId, FunctionChunk, GLOBAL_SCOPE, IncludeKind, Instruction, MethodSpec,
+    NameRef, ParamSpec, Program, PropertySpec, Reg, TypeHint, Visibility, verify_program,
 };
 use crate::host::Diagnostic;
 use crate::source::{SourceFile, Span};
@@ -1951,12 +1951,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 dst_slot: slot,
                 src_slot,
             },
-            Place::DynVar { .. } => {
-                return Err(self.prog.compile_error(
-                    "Binding a dynamically named variable by reference is not supported",
-                    span,
-                ));
-            }
+            Place::DynVar { name } => Instruction::SetDynVarRef { name, src_slot },
             Place::Elem {
                 slot,
                 key_start,
@@ -2318,6 +2313,22 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     self.recycle_temps_since(mark);
                 }
                 Ok(arr)
+            }
+            // The whole array: a copy, as in PHP.
+            ExprKind::Variable(name) if name == b"GLOBALS" => {
+                let marker = Constant::Bytes(GLOBAL_SCOPE.to_vec());
+                let name = self.const_reg(marker, expr.span)?;
+                let dst = self.alloc_reg(expr.span)?;
+                self.emit(Instruction::ReadDynVar { dst, name, quiet }, line);
+                Ok(dst)
+            }
+            ExprKind::GlobalName(name) => {
+                let marker = Constant::Bytes(GLOBAL_SCOPE.to_vec());
+                let lhs = self.const_reg(marker, expr.span)?;
+                let rhs = self.compile_expr(name)?;
+                let dst = self.alloc_reg(expr.span)?;
+                self.emit(Instruction::Concat { dst, lhs, rhs }, line);
+                Ok(dst)
             }
             ExprKind::Variable(name) => {
                 let slot = self.var_reg(name, expr.span)?;
@@ -3705,6 +3716,7 @@ impl FreeVars<'_> {
             | ExprKind::Throw(inner)
             | ExprKind::Print(inner)
             | ExprKind::YieldFrom(inner)
+            | ExprKind::GlobalName(inner)
             | ExprKind::Clone(inner)
             | ExprKind::Unary { expr: inner, .. }
             | ExprKind::Cast { expr: inner, .. }

@@ -3,8 +3,10 @@
 //! Keeps core `phpx` 100% `#![forbid(unsafe_code)]` while providing real,
 //! transactional SQLite 3 execution with prepared statements and SQLSTATE mapping.
 
+use std::cell::Cell;
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
 use std::ptr;
+use std::rc::Rc;
 use std::time::Instant;
 
 #[repr(C)]
@@ -127,18 +129,18 @@ pub struct SqliteQueryResult {
 /// Safe owned handle to a `sqlite3*` database connection.
 pub struct SqliteConnection {
     db: *mut sqlite3,
-    /// Read by `past_deadline` through a raw pointer while a statement runs. Boxed so that its
-    /// address survives moves of the connection.
-    deadline: Box<Option<Instant>>,
+    /// Read by `past_deadline` through a raw pointer while a statement runs. Shared rather than
+    /// boxed, because a box that moves with the connection would claim to be the only access.
+    deadline: Rc<Cell<Option<Instant>>>,
 }
 
 /// SQLite progress callback: a nonzero result interrupts the statement.
 ///
 /// # Safety
-/// `arg` must point to a live `Option<Instant>` that nothing is mutating.
+/// `arg` must point to a live `Cell<Option<Instant>>` of the current thread.
 unsafe extern "C" fn past_deadline(arg: *mut c_void) -> c_int {
     // SAFETY: guaranteed by the caller; see `set_deadline`.
-    let deadline = unsafe { *arg.cast::<Option<Instant>>() };
+    let deadline = unsafe { &*arg.cast::<Cell<Option<Instant>>>() }.get();
     c_int::from(deadline.is_some_and(|d| Instant::now() >= d))
 }
 
@@ -162,7 +164,9 @@ impl SqliteConnection {
         };
         if rc != SQLITE_OK {
             let msg = if !db.is_null() {
+                // SAFETY: `db` is not null: SQLite returns a handle even for a failed open.
                 let m = unsafe { read_errmsg(db) };
+                // SAFETY: closed once, not used afterwards.
                 unsafe { sqlite3_close_v2(db) };
                 m
             } else {
@@ -180,26 +184,25 @@ impl SqliteConnection {
         }
         Ok(Self {
             db,
-            deadline: Box::new(None),
+            deadline: Rc::new(Cell::new(None)),
         })
     }
 
     /// Interrupt statements, and stop waiting for locks, once `deadline` has passed.
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
-        if *self.deadline == deadline && deadline.is_none() {
+        if deadline.is_none() && self.deadline.get().is_none() {
             return;
         }
-        *self.deadline = deadline;
+        self.deadline.set(deadline);
         let busy = deadline.map_or(BUSY_TIMEOUT_MS, |d| {
             // Rounded up: a wait that ends before the deadline would look like an ordinary lock
             // error, which PHP code can catch.
             let left = d.saturating_duration_since(Instant::now()).as_millis() + 1;
             c_int::try_from(left).map_or(BUSY_TIMEOUT_MS, |ms| ms.min(BUSY_TIMEOUT_MS))
         });
-        let arg: *mut Option<Instant> = &mut *self.deadline;
-        // SAFETY: `self.db` is open. The callback only runs inside calls on `self.db`, all of
-        // which take `&mut self`, so the boxed value is alive and not being written then. The
-        // connection is closed before the box is dropped.
+        let arg = Rc::as_ptr(&self.deadline).cast_mut();
+        // SAFETY: `self.db` is open. The callback only runs inside calls on `self.db`,
+        // on this thread, and only reads. The connection is closed before the cell is dropped.
         unsafe {
             sqlite3_busy_timeout(self.db, busy);
             sqlite3_progress_handler(self.db, PROGRESS_OPS, Some(past_deadline), arg.cast());
@@ -226,6 +229,8 @@ impl SqliteConnection {
             })?;
             let mut stmt: *mut sqlite3_stmt = ptr::null_mut();
             let mut tail: *const c_char = ptr::null();
+            // SAFETY: `self.db` is open, the text is valid for the given length, and the out-pointers
+            // are live locals.
             let rc = unsafe {
                 sqlite3_prepare_v2(
                     self.db,
@@ -240,6 +245,7 @@ impl SqliteConnection {
             }
             if !stmt.is_null() {
                 let step_rc = loop {
+                    // SAFETY: `stmt` is prepared and not finalized.
                     let s = unsafe { sqlite3_step(stmt) };
                     if s == SQLITE_ROW {
                         continue;
@@ -248,10 +254,13 @@ impl SqliteConnection {
                 };
                 if step_rc != SQLITE_DONE {
                     let err = self.last_error(step_rc);
+                    // SAFETY: `stmt` is finalized once and not used afterwards.
                     unsafe { sqlite3_finalize(stmt) };
                     return Err(err);
                 }
+                // SAFETY: `stmt` is finalized once and not used afterwards.
                 unsafe { sqlite3_finalize(stmt) };
+                // SAFETY: `self.db` is open.
                 last_changes = i64::from(unsafe { sqlite3_changes(self.db) });
             }
             if tail.is_null() {
@@ -307,6 +316,8 @@ impl SqliteConnection {
             code: 18,
             message: "SQL statement exceeds maximum 32-bit length".to_string(),
         })?;
+        // SAFETY: `self.db` is open, the text is valid for the given length, and the out-pointers
+        // are live locals.
         let rc = unsafe {
             sqlite3_prepare_v2(
                 self.db,
@@ -330,6 +341,7 @@ impl SqliteConnection {
         // Bind positional parameters (1-based).
         for (i, val) in params.iter().enumerate() {
             let idx = c_int::try_from(i + 1).map_err(|_| {
+                // SAFETY: `stmt` is finalized once and not used afterwards.
                 unsafe { sqlite3_finalize(stmt) };
                 SqliteError {
                     sqlstate: "HY000".to_string(),
@@ -338,11 +350,15 @@ impl SqliteConnection {
                 }
             })?;
             let brc = match val {
+                // SAFETY: `stmt` is prepared; SQLite checks the index.
                 SqliteValue::Null => unsafe { sqlite3_bind_null(stmt, idx) },
+                // SAFETY: `stmt` is prepared; SQLite checks the index.
                 SqliteValue::Int(n) => unsafe { sqlite3_bind_int64(stmt, idx, *n) },
+                // SAFETY: `stmt` is prepared; SQLite checks the index.
                 SqliteValue::Float(f) => unsafe { sqlite3_bind_double(stmt, idx, *f) },
                 SqliteValue::Text(b) => {
                     let blen = c_int::try_from(b.len()).map_err(|_| {
+                        // SAFETY: `stmt` is finalized once and not used afterwards.
                         unsafe { sqlite3_finalize(stmt) };
                         SqliteError {
                             sqlstate: "HY000".to_string(),
@@ -350,6 +366,7 @@ impl SqliteConnection {
                             message: "Bound text exceeds maximum 32-bit length".to_string(),
                         }
                     })?;
+                    // SAFETY: as above; the bytes are valid for `blen`, and `SQLITE_TRANSIENT` has them copied.
                     unsafe {
                         sqlite3_bind_text(
                             stmt,
@@ -362,6 +379,7 @@ impl SqliteConnection {
                 }
                 SqliteValue::Blob(b) => {
                     let blen = c_int::try_from(b.len()).map_err(|_| {
+                        // SAFETY: `stmt` is finalized once and not used afterwards.
                         unsafe { sqlite3_finalize(stmt) };
                         SqliteError {
                             sqlstate: "HY000".to_string(),
@@ -369,6 +387,7 @@ impl SqliteConnection {
                             message: "Bound blob exceeds maximum 32-bit length".to_string(),
                         }
                     })?;
+                    // SAFETY: as above; the bytes are valid for `blen`, and `SQLITE_TRANSIENT` has them copied.
                     unsafe {
                         sqlite3_bind_blob(
                             stmt,
@@ -382,18 +401,22 @@ impl SqliteConnection {
             };
             if brc != SQLITE_OK {
                 let err = self.last_error(brc);
+                // SAFETY: `stmt` is finalized once and not used afterwards.
                 unsafe { sqlite3_finalize(stmt) };
                 return Err(err);
             }
         }
 
+        // SAFETY: `stmt` is prepared and not finalized.
         let col_count = unsafe { sqlite3_column_count(stmt) } as usize;
         let mut columns = Vec::with_capacity(col_count);
         for c in 0..col_count {
+            // SAFETY: `stmt` is live and the index is below its column count.
             let ptr_name = unsafe { sqlite3_column_name(stmt, c as c_int) };
             let name = if ptr_name.is_null() {
                 format!("{c}")
             } else {
+                // SAFETY: a non-null name is NUL-terminated and copied before the next call on `stmt`.
                 unsafe { CStr::from_ptr(ptr_name) }
                     .to_string_lossy()
                     .into_owned()
@@ -403,27 +426,35 @@ impl SqliteConnection {
 
         let mut rows = Vec::new();
         loop {
+            // SAFETY: `stmt` is prepared and not finalized.
             let step_rc = unsafe { sqlite3_step(stmt) };
             match step_rc {
                 SQLITE_ROW => {
                     let mut row = Vec::with_capacity(col_count);
                     for c in 0..col_count {
                         let ci = c as c_int;
+                        // SAFETY: the last step returned a row, and the index is below the column count.
                         let cty = unsafe { sqlite3_column_type(stmt, ci) };
                         let val = match cty {
                             SQLITE_NULL => SqliteValue::Null,
                             SQLITE_INTEGER => {
+                                // SAFETY: as above.
                                 SqliteValue::Int(unsafe { sqlite3_column_int64(stmt, ci) })
                             }
                             SQLITE_FLOAT => {
+                                // SAFETY: as above.
                                 SqliteValue::Float(unsafe { sqlite3_column_double(stmt, ci) })
                             }
                             SQLITE_TEXT | SQLITE_BLOB => {
+                                // SAFETY: as above. This also settles the encoding, so the pointer below has this length.
                                 let len = unsafe { sqlite3_column_bytes(stmt, ci) }.max(0) as usize;
+                                // SAFETY: as above.
                                 let ptr_b = unsafe { sqlite3_column_blob(stmt, ci) };
                                 let slice = if len == 0 || ptr_b.is_null() {
                                     Vec::new()
                                 } else {
+                                    // SAFETY: the pointer is valid for `len` bytes until the next call on `stmt`; the bytes are
+                                    // copied before that.
                                     unsafe { std::slice::from_raw_parts(ptr_b.cast::<u8>(), len) }
                                         .to_vec()
                                 };
@@ -442,18 +473,21 @@ impl SqliteConnection {
                 SQLITE_DONE => break,
                 other => {
                     let err = self.last_error(other);
+                    // SAFETY: `stmt` is finalized once and not used afterwards.
                     unsafe { sqlite3_finalize(stmt) };
                     return Err(err);
                 }
             }
         }
 
+        // SAFETY: `stmt` is finalized once and not used afterwards.
         let fin_rc = unsafe { sqlite3_finalize(stmt) };
         if fin_rc != SQLITE_OK {
             return Err(self.last_error(fin_rc));
         }
 
         let affected_rows = if col_count == 0 {
+            // SAFETY: `self.db` is open.
             i64::from(unsafe { sqlite3_changes(self.db) })
         } else {
             rows.len() as i64
@@ -467,16 +501,20 @@ impl SqliteConnection {
     }
 
     pub fn last_insert_rowid(&self) -> i64 {
+        // SAFETY: `self.db` is open.
         unsafe { sqlite3_last_insert_rowid(self.db) }
     }
 
     pub fn in_transaction(&self) -> bool {
+        // SAFETY: `self.db` is open.
         unsafe { sqlite3_get_autocommit(self.db) == 0 }
     }
 
     fn last_error(&self, fallback_rc: c_int) -> SqliteError {
+        // SAFETY: `self.db` is open.
         let code = unsafe { sqlite3_errcode(self.db) };
         let effective = if code == SQLITE_OK { fallback_rc } else { code };
+        // SAFETY: `self.db` is open.
         let message = unsafe { read_errmsg(self.db) };
         SqliteError {
             sqlstate: map_sqlstate(effective),
@@ -498,11 +536,15 @@ impl Drop for SqliteConnection {
     }
 }
 
+/// # Safety
+/// `db` must be a handle SQLite has returned and that has not been closed.
 unsafe fn read_errmsg(db: *mut sqlite3) -> String {
+    // SAFETY: guaranteed by the caller.
     let ptr_msg = unsafe { sqlite3_errmsg(db) };
     if ptr_msg.is_null() {
         "unknown SQLite error".to_string()
     } else {
+        // SAFETY: a non-null message is NUL-terminated and copied at once.
         unsafe { CStr::from_ptr(ptr_msg) }
             .to_string_lossy()
             .into_owned()

@@ -37,6 +37,10 @@ fn is_relative(class: &[u8]) -> bool {
         .any(|k| class.eq_ignore_ascii_case(k))
 }
 
+/// Receives what an iterable yields. Returns whether to go on.
+pub(crate) type Each<'a> =
+    dyn FnMut(&mut Vm, &mut Vec<CallFrame>, &mut dyn Host, Value, Value) -> Res<bool> + 'a;
+
 impl Vm {
     /// Write the result of a built-in to `dst`, or propagate its exception.
     pub(super) fn deliver(
@@ -1079,7 +1083,7 @@ impl Vm {
                 Ok(Err(_)) => {
                     let msg = format!(
                         "Failed to create closure from callable: {}",
-                        self.describe_bad_callback(&first)
+                        self.describe_bad_callback(frames, &first)
                     );
                     Err(self.raise_error(frames, b"TypeError", msg))
                 }
@@ -1181,7 +1185,7 @@ impl Vm {
     }
 
     /// Evaluate the property defaults of a class that are not known at compile time.
-    pub(super) fn resolve_class_thunks(
+    pub(crate) fn resolve_class_thunks(
         &mut self,
         frames: &mut Vec<CallFrame>,
         cdef: &Arc<ClassDef>,
@@ -1243,16 +1247,18 @@ impl Vm {
     // --- Iteration ---
 
     /// All `(key, value)` pairs an owned iterable yields, owned.
-    pub(crate) fn iterate(
+    pub(crate) fn iterate_all(
         &mut self,
         frames: &mut Vec<CallFrame>,
         host: &mut dyn Host,
         val: Value,
     ) -> Res<Vec<(Value, Value)>> {
         let mut out = Vec::new();
-        let target = self.foreach_target(frames, val, host)?;
-        let res = self.iterate_into(frames, host, &target, &mut out);
-        self.heap.release_value(&target.handle());
+        let res = self.iterate(frames, host, &val, &mut |_, _, _, k, v| {
+            out.push((k, v));
+            Ok(true)
+        });
+        self.heap.release_value(&val);
         match res {
             Ok(()) => Ok(out),
             Err(diag) => {
@@ -1262,25 +1268,38 @@ impl Vm {
         }
     }
 
-    fn iterate_into(
+    /// Hand every `(key, value)` pair of an iterable to `each`, owned, until it returns `false`.
+    pub(crate) fn iterate(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
+        val: &Value,
+        each: &mut Each<'_>,
+    ) -> Res<()> {
+        self.heap.retain_value(val);
+        let target = self.foreach_target(frames, val.clone(), host)?;
+        let res = self.iterate_target(frames, host, &target, each);
+        self.heap.release_value(&target.handle());
+        res
+    }
+
+    fn iterate_target(
         &mut self,
         frames: &mut Vec<CallFrame>,
         host: &mut dyn Host,
         target: &ForeachTarget,
-        out: &mut Vec<(Value, Value)>,
+        each: &mut Each<'_>,
     ) -> Res<()> {
         match *target {
             ForeachTarget::Array { array_id, .. } => {
-                let entries: Vec<_> = self
-                    .heap
-                    .array(array_id)
-                    .raw_entries()
-                    .iter()
-                    .flatten()
-                    .cloned()
-                    .collect();
-                for (k, v) in entries {
-                    out.push((k.to_value(), self.heap.clone_deref(&v)));
+                for pos in 0..self.heap.array(array_id).raw_entries().len() {
+                    let Some((k, v)) = self.heap.array(array_id).entry_at(pos).cloned() else {
+                        continue;
+                    };
+                    let v = self.heap.clone_deref(&v);
+                    if !each(self, frames, host, k.to_value(), v)? {
+                        break;
+                    }
                 }
             }
             ForeachTarget::RefArray { .. } => {}
@@ -1289,7 +1308,10 @@ impl Vm {
                 while self.heap.generator(gen_id).status == GeneratorStatus::Suspended {
                     let g = self.heap.generator(gen_id);
                     let (k, v) = (g.current_key.clone(), g.current_val.clone());
-                    out.push((self.heap.clone_deref(&k), self.heap.clone_deref(&v)));
+                    let (k, v) = (self.heap.clone_deref(&k), self.heap.clone_deref(&v));
+                    if !each(self, frames, host, k, v)? {
+                        break;
+                    }
                     self.resume_generator(frames, gen_id, Resume::Send(Value::Null), host)?;
                 }
             }
@@ -1301,9 +1323,16 @@ impl Vm {
                     break;
                 }
                 let v = self.call_object_method(frames, oid, b"current", Vec::new(), host)?;
-                out.push((Value::Null, v));
-                let k = self.call_object_method(frames, oid, b"key", Vec::new(), host)?;
-                out.last_mut().expect("just pushed").0 = k;
+                let k = match self.call_object_method(frames, oid, b"key", Vec::new(), host) {
+                    Ok(k) => k,
+                    Err(e) => {
+                        self.heap.release_value(&v);
+                        return Err(e);
+                    }
+                };
+                if !each(self, frames, host, k, v)? {
+                    break;
+                }
                 let r = self.call_object_method(frames, oid, b"next", Vec::new(), host)?;
                 self.heap.release_value(&r);
             },

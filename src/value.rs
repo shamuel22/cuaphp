@@ -124,7 +124,7 @@ impl Value {
         }
     }
 
-    fn to_number(&self, heap: &Heap) -> Number {
+    pub(crate) fn to_number(&self, heap: &Heap) -> Number {
         match heap.deref_value(self) {
             Self::Undefined | Self::Null | Self::Bool(false) => Number::Int(0),
             Self::Bool(true) => Number::Int(1),
@@ -632,12 +632,17 @@ pub fn format_php_float_repr(f: f64) -> String {
     format_php_double(f, None, 'E')
 }
 
+/// `printf('%G')`: at most `digits` significant digits.
+pub(crate) fn format_significant(f: f64, digits: usize) -> String {
+    format_php_double(f, Some(digits), 'E')
+}
+
 /// `json_encode`: shortest round-trip form with a lowercase exponent marker.
 pub fn format_php_float_json(f: f64) -> String {
     format_php_double(f, None, 'e')
 }
 
-/// Port of `zend_gcvt` formatting on top of Rust's exactly rounded digit generation.
+/// The layout of PHP's floats (as C's `%G`) on top of Rust's exactly rounded digits.
 fn format_php_double(f: f64, precision: Option<usize>, exp_char: char) -> String {
     if f.is_nan() {
         return "NAN".to_string();
@@ -745,6 +750,7 @@ pub fn type_hint_display(hint: &TypeHint) -> String {
 pub fn given_type_name(val: &Value, heap: &Heap) -> String {
     match heap.deref_value(val) {
         Value::Object(id) => String::from_utf8_lossy(&heap.object(*id).class_name).into_owned(),
+        Value::Bool(b) => b.to_string(),
         other => other.type_name(heap).to_string(),
     }
 }

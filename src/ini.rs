@@ -42,6 +42,8 @@ const DIRECTIVES: &[(&str, &str, Scope)] = &[
     ("open_basedir", "", Scope::Fixed),
     ("output_buffering", "0", Scope::System),
     ("output_handler", "", Scope::Fixed),
+    ("pcre.backtrack_limit", "1000000", Scope::All),
+    ("pcre.recursion_limit", "100000", Scope::All),
     ("post_max_size", "16M", Scope::System),
     ("precision", "14", Scope::Fixed),
     ("serialize_precision", "-1", Scope::Fixed),

@@ -16,8 +16,9 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// Extra memory for shutdown functions after the memory limit.
 const SHUTDOWN_MEMORY: usize = 2 * 1024 * 1024;
 
-/// The allocator refuses to go beyond twice the memory limit plus this. Buffers double when they
-/// grow, so a script must be able to overshoot its limit briefly to get the regular fatal error.
+/// The allocator refuses to go beyond four times the memory limit plus this. Buffers double when
+/// they grow, and functions such as `htmlspecialchars()` lengthen their input, so a script must be
+/// able to overshoot its limit briefly to get the regular fatal error.
 const HARD_MEMORY_SLACK: usize = 64 * 1024 * 1024;
 
 pub const DEFAULT_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
@@ -100,7 +101,7 @@ impl Meter {
         };
         self.mem_ceiling = limit.map(above_base);
         phpx_os::set_thread_memory_ceiling(
-            limit.map(|l| above_base(l.saturating_mul(2).saturating_add(HARD_MEMORY_SLACK))),
+            limit.map(|l| above_base(l.saturating_mul(4).saturating_add(HARD_MEMORY_SLACK))),
         );
     }
 

@@ -1,0 +1,39 @@
+int(1)
+bool(true)
+bool(true)
+bool(true)
+found
+5
+[7]
+2unset
+Array
+(
+    [C] => C
+    [Stringable] => Stringable
+    [D] => D
+    [B] => B
+    [A] => A
+)
+Array
+(
+    [A] => A
+)
+Array
+(
+    [C] => C
+    [Stringable] => Stringable
+)
+Array
+(
+    [B] => B
+    [C] => C
+    [IteratorAggregate] => IteratorAggregate
+    [A] => A
+    [Traversable] => Traversable
+)
+["made here"]
+2
+
+Warning: Undefined global variable $missing in %DIR%/globals_array.php on line 12
+NULL
+int(5)

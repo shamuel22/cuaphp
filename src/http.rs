@@ -914,7 +914,7 @@ fn write_http_response(
 }
 
 /// Parse `a=1&b[]=2&c[k][x]=3` as PHP does.
-fn parse_query_string(qs: &str, max_vars: usize, heap: &mut Heap) -> PhpArray {
+pub(crate) fn parse_query_string(qs: &str, max_vars: usize, heap: &mut Heap) -> PhpArray {
     let mut arr = PhpArray::new();
     for pair in qs.split('&').filter(|p| !p.is_empty()).take(max_vars) {
         let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));

@@ -1,428 +1,689 @@
-//! Safe-Rust `ext-pcre` implementation backed by audited `phpx-pcre2` (`libpcre2-8`).
+//! `ext-pcre`: PHP's patterns and functions on top of `phpx-pcre2`.
 
-use phpx_pcre2::{PcreMatch, PcreRegex};
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
 
-use crate::bytecode::CallSpec;
+use phpx_pcre2::{self as pcre, MatchError, Regex, Search};
+
+use crate::ext_array::{entries, keep, text};
 use crate::heap::{ArrayKey, PhpArray};
-use crate::host::{Diagnostic, Host};
-use crate::stdlib::BuiltinOutcome;
+use crate::native::{Call, Fail, NativeDecl, NativeResult, array_value, string};
 use crate::value::Value;
-use crate::vm::{CallFrame, Vm};
+use crate::vm::Vm;
 
-pub const PREG_PATTERN_ORDER: i64 = 1;
-pub const PREG_SET_ORDER: i64 = 2;
-pub const PREG_OFFSET_CAPTURE: i64 = 256;
-pub const PREG_SPLIT_NO_EMPTY: i64 = 1;
-pub const PREG_SPLIT_DELIM_CAPTURE: i64 = 2;
+const PATTERN_ORDER: i64 = 1;
+const SET_ORDER: i64 = 2;
+const OFFSET_CAPTURE: i64 = 256;
+const UNMATCHED_AS_NULL: i64 = 512;
+const SPLIT_NO_EMPTY: i64 = 1;
+const SPLIT_DELIM_CAPTURE: i64 = 2;
+const SPLIT_OFFSET_CAPTURE: i64 = 4;
+const GREP_INVERT: i64 = 1;
 
-impl Vm {
-    pub(crate) fn try_invoke_pcre_builtin(
-        &mut self,
-        lower: &[u8],
-        spec: &CallSpec,
-        frames: &mut Vec<CallFrame>,
-        host: &mut dyn Host,
-    ) -> Result<Option<BuiltinOutcome>, Diagnostic> {
-        let arg_b = |this: &Self, i: usize| -> Vec<u8> {
-            spec.args
-                .get(i)
-                .map(|a| frames.last().unwrap().regs[a.reg.0 as usize].to_echo_bytes(&this.heap))
-                .unwrap_or_default()
-        };
-        let arg_i = |this: &Self, i: usize, def: i64| -> i64 {
-            spec.args.get(i).map_or(def, |a| {
-                frames.last().unwrap().regs[a.reg.0 as usize].to_int(&this.heap)
-            })
-        };
+const INTERNAL_ERROR: i64 = 1;
+/// Compiled patterns a thread keeps.
+const CACHED_PATTERNS: usize = 1024;
 
-        match lower {
-            b"preg_quote" => {
-                let s = arg_b(self, 0);
-                let delim = spec.args.get(1).and_then(|a| {
-                    frames.last().unwrap().regs[a.reg.0 as usize]
-                        .to_echo_bytes(&self.heap)
-                        .first()
-                        .copied()
-                });
-                let mut out = Vec::with_capacity(s.len() * 2);
-                for b in s {
-                    if matches!(
-                        b,
-                        b'.' | b'\\'
-                            | b'+'
-                            | b'*'
-                            | b'?'
-                            | b'['
-                            | b'^'
-                            | b']'
-                            | b'$'
-                            | b'('
-                            | b')'
-                            | b'{'
-                            | b'}'
-                            | b'='
-                            | b'!'
-                            | b'<'
-                            | b'>'
-                            | b'|'
-                            | b':'
-                            | b'-'
-                            | b'#'
-                    ) || delim == Some(b)
-                    {
-                        out.push(b'\\');
-                    }
-                    out.push(b);
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(out))))
-            }
-            b"preg_last_error" => Ok(Some(BuiltinOutcome::Value(Value::Int(
-                self.last_pcre_error,
-            )))),
-            b"preg_last_error_msg" => {
-                let msg = if self.last_pcre_error == 0 {
-                    b"No error".to_vec()
-                } else {
-                    b"PCRE error".to_vec()
-                };
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(msg))))
-            }
-            b"preg_match" => {
-                let pat = arg_b(self, 0);
-                let subj = arg_b(self, 1);
-                let flags = arg_i(self, 3, 0);
-                let offset = arg_i(self, 4, 0).max(0) as usize;
-                let Ok(re) = PcreRegex::compile_php(&pat) else {
-                    self.last_pcre_error = 1;
-                    return Ok(Some(BuiltinOutcome::Value(Value::Bool(false))));
-                };
-                match re.find_at(&subj, offset) {
-                    Ok(Some(m)) => {
-                        self.last_pcre_error = 0;
-                        if let Some(m_arg) = spec.args.get(2)
-                            && let Some(slot) = m_arg.ref_slot
-                        {
-                            let arr = self.build_single_match_array(&re, &subj, &m, flags);
-                            let aid = self.heap.alloc_array(arr);
-                            self.assign_var_slot(frames, slot, Value::Array(aid));
-                        }
-                        Ok(Some(BuiltinOutcome::Value(Value::Int(1))))
-                    }
-                    Ok(None) => {
-                        self.last_pcre_error = 0;
-                        if let Some(m_arg) = spec.args.get(2)
-                            && let Some(slot) = m_arg.ref_slot
-                        {
-                            let aid = self.heap.alloc_array(PhpArray::new());
-                            self.assign_var_slot(frames, slot, Value::Array(aid));
-                        }
-                        Ok(Some(BuiltinOutcome::Value(Value::Int(0))))
-                    }
-                    Err(_) => {
-                        self.last_pcre_error = 1;
-                        Ok(Some(BuiltinOutcome::Value(Value::Bool(false))))
-                    }
-                }
-            }
-            b"preg_match_all" => {
-                let pat = arg_b(self, 0);
-                let subj = arg_b(self, 1);
-                let flags = arg_i(self, 3, PREG_PATTERN_ORDER);
-                let offset = arg_i(self, 4, 0).max(0) as usize;
-                let Ok(re) = PcreRegex::compile_php(&pat) else {
-                    self.last_pcre_error = 1;
-                    return Ok(Some(BuiltinOutcome::Value(Value::Bool(false))));
-                };
-                match re.find_all(&subj, offset) {
-                    Ok(matches) => {
-                        self.last_pcre_error = 0;
-                        let count = matches.len() as i64;
-                        if let Some(m_arg) = spec.args.get(2)
-                            && let Some(slot) = m_arg.ref_slot
-                        {
-                            let mut outer = PhpArray::new();
-                            if (flags & PREG_SET_ORDER) != 0 {
-                                for m in &matches {
-                                    let sub = self.build_single_match_array(&re, &subj, m, flags);
-                                    outer.push(Value::Array(self.heap.alloc_array(sub)));
-                                }
-                            } else {
-                                let max_groups =
-                                    matches.iter().map(|m| m.groups.len()).max().unwrap_or(1);
-                                for g in 0..max_groups {
-                                    let mut col = PhpArray::new();
-                                    for m in &matches {
-                                        let span = m.groups.get(g).copied().flatten();
-                                        col.push(self.match_span_value(&subj, span, flags));
-                                    }
-                                    outer.push(Value::Array(self.heap.alloc_array(col)));
-                                }
-                            }
-                            let aid = self.heap.alloc_array(outer);
-                            self.assign_var_slot(frames, slot, Value::Array(aid));
-                        }
-                        Ok(Some(BuiltinOutcome::Value(Value::Int(count))))
-                    }
-                    Err(_) => {
-                        self.last_pcre_error = 1;
-                        Ok(Some(BuiltinOutcome::Value(Value::Bool(false))))
-                    }
-                }
-            }
-            b"preg_replace" => {
-                let pat = arg_b(self, 0);
-                let repl = arg_b(self, 1);
-                let subj = arg_b(self, 2);
-                let limit = arg_i(self, 3, -1);
-                let Ok(re) = PcreRegex::compile_php(&pat) else {
-                    self.last_pcre_error = 1;
-                    return Ok(Some(BuiltinOutcome::Value(Value::Null)));
-                };
-                let Ok(matches) = re.find_all(&subj, 0) else {
-                    self.last_pcre_error = 1;
-                    return Ok(Some(BuiltinOutcome::Value(Value::Null)));
-                };
-                self.last_pcre_error = 0;
-                let mut out = Vec::with_capacity(subj.len());
-                let mut last = 0usize;
-                let mut replaced = 0i64;
-                for m in matches {
-                    if limit >= 0 && replaced >= limit {
-                        break;
-                    }
-                    let (s, e) = m.groups[0].unwrap_or((last, last));
-                    out.extend_from_slice(&subj[last..s]);
-                    expand_pcre_replacement(&repl, &subj, &m, &mut out);
-                    last = e;
-                    replaced += 1;
-                }
-                out.extend_from_slice(&subj[last..]);
-                if let Some(c_arg) = spec.args.get(4)
-                    && let Some(slot) = c_arg.ref_slot
-                {
-                    self.assign_var_slot(frames, slot, Value::Int(replaced));
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(out))))
-            }
-            b"preg_replace_callback" => {
-                let pat = arg_b(self, 0);
-                let cb = spec
-                    .args
-                    .get(1)
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let subj = arg_b(self, 2);
-                let limit = arg_i(self, 3, -1);
-                let Ok(re) = PcreRegex::compile_php(&pat) else {
-                    self.heap.release_value(&cb);
-                    self.last_pcre_error = 1;
-                    return Ok(Some(BuiltinOutcome::Value(Value::Null)));
-                };
-                let Ok(matches) = re.find_all(&subj, 0) else {
-                    self.heap.release_value(&cb);
-                    self.last_pcre_error = 1;
-                    return Ok(Some(BuiltinOutcome::Value(Value::Null)));
-                };
-                self.last_pcre_error = 0;
-                let mut out = Vec::with_capacity(subj.len());
-                let mut last = 0usize;
-                for (replaced, m) in matches.into_iter().enumerate() {
-                    if limit >= 0 && (replaced as i64) >= limit {
-                        break;
-                    }
-                    let (s, e) = m.groups[0].unwrap_or((last, last));
-                    out.extend_from_slice(&subj[last..s]);
-                    let m_arr = self.build_single_match_array(&re, &subj, &m, 0);
-                    let m_id = self.heap.alloc_array(m_arr);
-                    self.heap.retain_value(&cb);
-                    let res = self.invoke_callable_returning_value(
-                        frames,
-                        cb.clone(),
-                        vec![Value::Array(m_id)],
-                        host,
-                    )?;
-                    out.extend_from_slice(&res.to_echo_bytes(&self.heap));
-                    self.heap.release_value(&res);
-                    last = e;
-                }
-                self.heap.release_value(&cb);
-                out.extend_from_slice(&subj[last..]);
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(out))))
-            }
-            b"preg_split" => {
-                let pat = arg_b(self, 0);
-                let subj = arg_b(self, 1);
-                let limit = arg_i(self, 2, -1);
-                let flags = arg_i(self, 3, 0);
-                let no_empty = (flags & PREG_SPLIT_NO_EMPTY) != 0;
-                let delim_cap = (flags & PREG_SPLIT_DELIM_CAPTURE) != 0;
-                let Ok(re) = PcreRegex::compile_php(&pat) else {
-                    self.last_pcre_error = 1;
-                    return Ok(Some(BuiltinOutcome::Value(Value::Bool(false))));
-                };
-                let Ok(matches) = re.find_all(&subj, 0) else {
-                    self.last_pcre_error = 1;
-                    return Ok(Some(BuiltinOutcome::Value(Value::Bool(false))));
-                };
-                self.last_pcre_error = 0;
-                let mut out = PhpArray::new();
-                let mut last = 0usize;
-                let mut parts = 0i64;
-                for m in matches {
-                    if limit > 0 && parts + 1 >= limit {
-                        break;
-                    }
-                    let (s, e) = m.groups[0].unwrap_or((last, last));
-                    let piece = &subj[last..s];
-                    if !no_empty || !piece.is_empty() {
-                        out.push(Value::Bytes(piece.to_vec()));
-                        parts += 1;
-                    }
-                    if delim_cap {
-                        for grp in m.groups.iter().skip(1).flatten() {
-                            let sub = &subj[grp.0..grp.1];
-                            if !no_empty || !sub.is_empty() {
-                                out.push(Value::Bytes(sub.to_vec()));
-                            }
-                        }
-                    }
-                    last = e;
-                }
-                let tail = &subj[last..];
-                if !no_empty || !tail.is_empty() {
-                    out.push(Value::Bytes(tail.to_vec()));
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Array(
-                    self.heap.alloc_array(out),
-                ))))
-            }
-            b"preg_grep" => {
-                let pat = arg_b(self, 0);
-                let arr_val = spec
-                    .args
-                    .get(1)
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let Ok(re) = PcreRegex::compile_php(&pat) else {
-                    self.heap.release_value(&arr_val);
-                    return Ok(Some(BuiltinOutcome::Value(Value::Bool(false))));
-                };
-                let mut out = PhpArray::new();
-                if let Value::Array(aid) = arr_val {
-                    let entries: Vec<(ArrayKey, Value)> = self
-                        .heap
-                        .array(aid)
-                        .raw_entries()
-                        .iter()
-                        .flatten()
-                        .cloned()
-                        .collect();
-                    for (k, v) in entries {
-                        let s = v.to_echo_bytes(&self.heap);
-                        if re.find_at(&s, 0).ok().flatten().is_some() {
-                            let cv = self.heap.clone_deref(&v);
-                            out.insert(k, cv);
-                        }
-                    }
-                    self.heap.release_array(aid);
-                } else {
-                    self.heap.release_value(&arr_val);
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Array(
-                    self.heap.alloc_array(out),
-                ))))
-            }
-            _ => Ok(None),
-        }
+#[rustfmt::skip]
+pub(crate) const FUNCTIONS: &[NativeDecl] = &[
+    ("preg_match(string $pattern, string $subject, mixed &$matches = null, int $flags = 0, int $offset = 0)", preg_match),
+    ("preg_match_all(string $pattern, string $subject, mixed &$matches = null, int $flags = 0, int $offset = 0)", preg_match_all),
+    ("preg_replace(array|string $pattern, array|string $replacement, array|string $subject, int $limit = -1, mixed &$count = null)", |vm, c| preg_replace(vm, c, false)),
+    ("preg_filter(array|string $pattern, array|string $replacement, array|string $subject, int $limit = -1, mixed &$count = null)", |vm, c| preg_replace(vm, c, true)),
+    ("preg_replace_callback(array|string $pattern, callable $callback, array|string $subject, int $limit = -1, mixed &$count = null, int $flags = 0)", preg_replace_callback),
+    ("preg_replace_callback_array(array $pattern, array|string $subject, int $limit = -1, mixed &$count = null, int $flags = 0)", preg_replace_callback_array),
+    ("preg_split(string $pattern, string $subject, int $limit = -1, int $flags = 0)", preg_split),
+    ("preg_quote(string $str, ?string $delimiter = null)", preg_quote),
+    ("preg_grep(string $pattern, array $array, int $flags = 0)", preg_grep),
+    ("preg_last_error()", |vm, _| Ok(Value::Int(vm.last_pcre_error))),
+    ("preg_last_error_msg()", |vm, _| Ok(string(match vm.last_pcre_error {
+        0 => "No error",
+        2 => "Backtrack limit exhausted",
+        3 => "Recursion limit exhausted",
+        4 => "Malformed UTF-8 characters, possibly incorrectly encoded",
+        5 => "The offset did not correspond to the beginning of a valid UTF-8 code point",
+        6 => "JIT stack exhausted",
+        _ => "Internal error",
+    }))),
+];
+
+thread_local! {
+    /// Patterns depend on nothing but their text, so requests can share them.
+    static CACHE: RefCell<HashMap<Vec<u8>, Rc<Regex>>> = RefCell::new(HashMap::new());
+}
+
+/// Splits `/pattern/flags` and compiles it.
+fn parse(text: &[u8]) -> Result<Regex, String> {
+    let start = text
+        .iter()
+        .position(|b| !b.is_ascii_whitespace() && *b != 0x0b);
+    let Some(start) = start else {
+        return Err("Empty regular expression".into());
+    };
+    let open = text[start];
+    if open.is_ascii_alphanumeric() || open == b'\\' || open == 0 {
+        return Err("Delimiter must not be alphanumeric, backslash, or NUL byte".into());
     }
-
-    fn match_span_value(
-        &mut self,
-        subject: &[u8],
-        span: Option<(usize, usize)>,
-        flags: i64,
-    ) -> Value {
-        if (flags & PREG_OFFSET_CAPTURE) != 0 {
-            let mut pair = PhpArray::new();
-            match span {
-                Some((s, e)) => {
-                    pair.push(Value::Bytes(subject[s..e].to_vec()));
-                    pair.push(Value::Int(s as i64));
-                }
-                None => {
-                    pair.push(Value::Bytes(Vec::new()));
-                    pair.push(Value::Int(-1));
-                }
+    let close = match open {
+        b'(' => b')',
+        b'[' => b']',
+        b'{' => b'}',
+        b'<' => b'>',
+        b => b,
+    };
+    let body = &text[start + 1..];
+    let (mut depth, mut i) = (0usize, 0);
+    let end = loop {
+        match body.get(i) {
+            None => {
+                let kind = if open == close { "" } else { "matching " };
+                let close = char::from(close);
+                return Err(format!("No ending {kind}delimiter '{close}' found"));
             }
-            Value::Array(self.heap.alloc_array(pair))
-        } else {
-            match span {
-                Some((s, e)) => Value::Bytes(subject[s..e].to_vec()),
-                None => Value::Bytes(Vec::new()),
+            Some(b'\\') => i += 1,
+            Some(&b) if b == close => {
+                if depth == 0 {
+                    break i;
+                }
+                depth -= 1;
             }
+            Some(&b) if b == open => depth += 1,
+            Some(_) => {}
         }
+        i += 1;
+    };
+    let mut options = 0;
+    for &b in &body[end + 1..] {
+        options |= match b {
+            b'i' => pcre::CASELESS,
+            b'm' => pcre::MULTILINE,
+            b's' => pcre::DOTALL,
+            b'x' => pcre::EXTENDED,
+            b'n' => pcre::NO_AUTO_CAPTURE,
+            b'A' => pcre::ANCHORED,
+            b'D' => pcre::DOLLAR_ENDONLY,
+            b'U' => pcre::UNGREEDY,
+            b'J' => pcre::DUPNAMES,
+            b'u' => pcre::UTF | pcre::UCP,
+            b'S' | b'X' | b' ' | b'\n' | b'\r' => 0,
+            0 => return Err("NUL byte is not a valid modifier".into()),
+            b => return Err(format!("Unknown modifier '{}'", char::from(b))),
+        };
     }
+    Regex::new(&body[..end], options).map_err(|e| format!("Compilation failed: {e}"))
+}
 
-    fn build_single_match_array(
-        &mut self,
-        re: &PcreRegex,
-        subject: &[u8],
-        m: &PcreMatch,
-        flags: i64,
-    ) -> PhpArray {
-        let mut arr = PhpArray::new();
-        let named = re.named_groups();
-        for (idx, span) in m.groups.iter().enumerate() {
-            for (gname, gnum) in named {
-                if *gnum == idx {
-                    let v = self.match_span_value(subject, *span, flags);
-                    arr.insert(ArrayKey::Bytes(gname.as_bytes().to_vec()), v);
+fn compile(vm: &mut Vm, c: &mut Call, pattern: &[u8]) -> Option<Rc<Regex>> {
+    if let Some(regex) = CACHE.with_borrow(|cache| cache.get(pattern).cloned()) {
+        return Some(regex);
+    }
+    match parse(pattern) {
+        Ok(regex) => {
+            let regex = Rc::new(regex);
+            CACHE.with_borrow_mut(|cache| {
+                if cache.len() >= CACHED_PATTERNS {
+                    cache.clear();
                 }
-            }
-            let v = self.match_span_value(subject, *span, flags);
-            arr.insert(ArrayKey::Int(idx as i64), v);
+                cache.insert(pattern.to_vec(), regex.clone());
+            });
+            Some(regex)
         }
-        arr
+        Err(message) => {
+            c.warn(vm, message);
+            vm.last_pcre_error = INTERNAL_ERROR;
+            None
+        }
     }
 }
 
-fn expand_pcre_replacement(repl: &[u8], subj: &[u8], m: &PcreMatch, out: &mut Vec<u8>) {
-    let mut i = 0;
-    while i < repl.len() {
-        if (repl[i] == b'$' || repl[i] == b'\\') && i + 1 < repl.len() {
-            let next = repl[i + 1];
-            if next == b'\\' || next == b'$' {
-                out.push(next);
-                i += 2;
-                continue;
+/// All matches of a pattern in a subject, one after another.
+struct Matches<'a> {
+    search: Search<'a>,
+    subject: &'a [u8],
+    utf: bool,
+    at: usize,
+    after_empty: bool,
+}
+
+impl<'a> Matches<'a> {
+    fn new(vm: &Vm, regex: &'a Regex, subject: &'a [u8], at: usize) -> Self {
+        let limit = |name| {
+            let n = vm.ini.get(name).and_then(|v| v.trim().parse().ok());
+            n.unwrap_or(u32::MAX)
+        };
+        let (steps, depth) = (limit("pcre.backtrack_limit"), limit("pcre.recursion_limit"));
+        Self {
+            search: Search::new(regex, subject, steps, depth),
+            subject,
+            utf: regex.is_utf(),
+            at,
+            after_empty: false,
+        }
+    }
+
+    /// The span of the next match, or PHP's error code.
+    fn next(&mut self) -> Result<Option<(usize, usize)>, i64> {
+        loop {
+            let found = self.search.find(self.at, self.after_empty);
+            let found = found.map_err(|e| match e {
+                MatchError::MatchLimit => 2,
+                MatchError::DepthLimit => 3,
+                MatchError::BadUtf8 => 4,
+                MatchError::BadOffset => 5,
+                MatchError::Other => INTERNAL_ERROR,
+            })?;
+            if found {
+                let (start, end) = self.search.group(0).ok_or(INTERNAL_ERROR)?;
+                self.after_empty = start == end;
+                self.at = end;
+                return Ok(Some((start, end)));
             }
-            if next.is_ascii_digit() {
-                let mut num = (next - b'0') as usize;
-                i += 2;
-                if i < repl.len() && repl[i].is_ascii_digit() {
-                    let two = num * 10 + (repl[i] - b'0') as usize;
-                    if two < m.groups.len() {
-                        num = two;
-                        i += 1;
-                    }
-                }
-                if let Some(Some((s, e))) = m.groups.get(num) {
-                    out.extend_from_slice(&subj[*s..*e]);
-                }
-                continue;
+            if !self.after_empty || self.at >= self.subject.len() {
+                return Ok(None);
             }
-            if repl[i] == b'$'
-                && next == b'{'
-                && let Some(close) = repl[i + 2..].iter().position(|&b| b == b'}')
-                && let Ok(txt) = std::str::from_utf8(&repl[i + 2..i + 2 + close])
-                && let Ok(num) = txt.parse::<usize>()
-            {
-                if let Some(Some((s, e))) = m.groups.get(num) {
-                    out.extend_from_slice(&subj[*s..*e]);
-                }
-                i += 3 + close;
-                continue;
+            // Nothing but the empty match here: go on with the next character.
+            self.after_empty = false;
+            self.at += 1;
+            while self.utf && self.subject.get(self.at).is_some_and(|b| b & 0xc0 == 0x80) {
+                self.at += 1;
             }
         }
-        out.push(repl[i]);
-        i += 1;
     }
+
+    /// What a group matched, in the form the flags ask for.
+    fn capture(&self, vm: &mut Vm, i: usize, flags: i64) -> Value {
+        let span = self.search.group(i);
+        let value = match span {
+            Some((start, end)) => string(&self.subject[start..end]),
+            None if flags & UNMATCHED_AS_NULL != 0 => Value::Null,
+            None => string(""),
+        };
+        if flags & OFFSET_CAPTURE == 0 {
+            return value;
+        }
+        with_offset(vm, value, span.map_or(-1, |(start, _)| start as i64))
+    }
+
+    /// The groups of the last match by number and name.
+    fn captures(&self, vm: &mut Vm, regex: &Regex, flags: i64) -> PhpArray {
+        let count = if flags & UNMATCHED_AS_NULL != 0 {
+            regex.groups()
+        } else {
+            self.search.found()
+        };
+        let mut out = PhpArray::new();
+        for i in 0..count {
+            if let Some((name, _)) = regex.names().iter().find(|(_, group)| *group == i) {
+                // Groups that share a name: the one that matched counts.
+                let key = ArrayKey::from_value(&string(name.clone()));
+                if out.get(&key).is_none() || self.search.group(i).is_some() {
+                    let value = self.capture(vm, i, flags);
+                    if let Some(old) = out.insert(key, value) {
+                        vm.heap.release_value(&old);
+                    }
+                }
+            }
+            let value = self.capture(vm, i, flags);
+            out.insert(ArrayKey::Int(i as i64), value);
+        }
+        out
+    }
+}
+
+fn with_offset(vm: &mut Vm, value: Value, offset: i64) -> Value {
+    let mut pair = PhpArray::new();
+    pair.push(value);
+    pair.push(Value::Int(offset));
+    array_value(vm, pair)
+}
+
+/// `$offset`, which counts from the end if negative. `None` if it is beyond the end.
+fn start_offset(c: &Call, len: usize) -> Option<usize> {
+    let offset = c.int(4, 0);
+    let from_end = usize::try_from(offset.unsigned_abs()).unwrap_or(usize::MAX);
+    if offset < 0 {
+        return Some(len.saturating_sub(from_end));
+    }
+    (from_end <= len).then_some(from_end)
+}
+
+fn preg_match(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let (pattern, subject) = (c.bytes(0).to_vec(), c.bytes(1).to_vec());
+    let Some(regex) = compile(vm, c, &pattern) else {
+        return Ok(Value::Bool(false));
+    };
+    let flags = c.int(3, 0);
+    if flags & 0xff != 0 {
+        return Err(c.value_error(vm, 3, "flags", "must be a PREG_* constant"));
+    }
+    vm.last_pcre_error = 0;
+    let mut captures = PhpArray::new();
+    let result = match start_offset(c, subject.len()) {
+        None => Err(INTERNAL_ERROR),
+        Some(at) => {
+            let mut matches = Matches::new(vm, &regex, &subject, at);
+            let found = matches.next();
+            if let Ok(Some(_)) = found
+                && c.has(2)
+            {
+                captures = matches.captures(vm, &regex, flags);
+            }
+            found
+        }
+    };
+    let captures = array_value(vm, captures);
+    c.assign(vm, 2, captures);
+    Ok(match result {
+        Ok(found) => Value::Int(i64::from(found.is_some())),
+        Err(code) => {
+            vm.last_pcre_error = code;
+            Value::Bool(false)
+        }
+    })
+}
+
+fn preg_match_all(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let (pattern, subject) = (c.bytes(0).to_vec(), c.bytes(1).to_vec());
+    let Some(regex) = compile(vm, c, &pattern) else {
+        return Ok(Value::Bool(false));
+    };
+    let flags = c.int(3, 0);
+    let order = match flags & 0xff {
+        0 => PATTERN_ORDER,
+        n @ (PATTERN_ORDER | SET_ORDER) => n,
+        _ => return Err(c.value_error(vm, 3, "flags", "must be a PREG_* constant")),
+    };
+    vm.last_pcre_error = 0;
+    let wanted = c.has(2);
+    let mut sets = PhpArray::new();
+    let mut columns: Vec<PhpArray> = Vec::new();
+    if order == PATTERN_ORDER {
+        columns.resize_with(regex.groups(), PhpArray::new);
+    }
+    let mut count = 0i64;
+    let mut error = None;
+    match start_offset(c, subject.len()) {
+        None => error = Some(INTERNAL_ERROR),
+        Some(at) => {
+            let mut matches = Matches::new(vm, &regex, &subject, at);
+            loop {
+                match matches.next() {
+                    Ok(Some(_)) => count += 1,
+                    Ok(None) => break,
+                    Err(code) => {
+                        error = Some(code);
+                        break;
+                    }
+                }
+                if !wanted {
+                    continue;
+                }
+                if order == SET_ORDER {
+                    let set = matches.captures(vm, &regex, flags);
+                    let set = array_value(vm, set);
+                    sets.push(set);
+                } else {
+                    for (i, column) in columns.iter_mut().enumerate() {
+                        column.push(matches.capture(vm, i, flags));
+                    }
+                }
+                if count % 256 == 0 {
+                    vm.reserve_memory(c.frames, 4096)?;
+                }
+            }
+        }
+    }
+    if wanted {
+        let mut out = sets;
+        for (i, column) in columns.into_iter().enumerate() {
+            let column = array_value(vm, column);
+            if let Some((name, _)) = regex.names().iter().find(|(_, group)| *group == i) {
+                let key = ArrayKey::from_value(&string(name.clone()));
+                vm.heap.retain_value(&column);
+                if let Some(old) = out.insert(key, column.clone()) {
+                    vm.heap.release_value(&old);
+                }
+            }
+            out.insert(ArrayKey::Int(i as i64), column);
+        }
+        let out = array_value(vm, out);
+        c.assign(vm, 2, out);
+    }
+    match error {
+        Some(code) => {
+            vm.last_pcre_error = code;
+            Ok(Value::Bool(false))
+        }
+        None => Ok(Value::Int(count)),
+    }
+}
+
+/// `$1`, `${1}` or `\1` at the start of `text`: the group and the length.
+fn group_reference(text: &[u8]) -> Option<(usize, usize)> {
+    let braces = text.starts_with(b"${");
+    let digits = &text[if braces { 2 } else { 1 }..];
+    let len = digits
+        .iter()
+        .take(2)
+        .take_while(|b| b.is_ascii_digit())
+        .count();
+    let group = std::str::from_utf8(&digits[..len]).ok()?.parse().ok()?;
+    match (braces, digits.get(len)) {
+        (false, _) => Some((group, len + 1)),
+        (true, Some(b'}')) => Some((group, len + 3)),
+        (true, _) => None,
+    }
+}
+
+enum Replacement<'a> {
+    Text(&'a [u8]),
+    Callback(&'a Value, i64),
+}
+
+impl Replacement<'_> {
+    fn write(
+        &self,
+        vm: &mut Vm,
+        c: &mut Call,
+        regex: &Regex,
+        matches: &Matches,
+        out: &mut Vec<u8>,
+    ) -> Result<(), Fail> {
+        let mut rest = match self {
+            Replacement::Text(text) => *text,
+            Replacement::Callback(callback, flags) => {
+                let captures = matches.captures(vm, regex, *flags);
+                let captures = array_value(vm, captures);
+                let result = c.invoke(vm, callback, vec![captures])?;
+                let result = vm.stringify(c.frames, result, c.host)?;
+                out.extend_from_slice(&result);
+                return Ok(());
+            }
+        };
+        while let Some(at) = rest.iter().position(|b| matches!(b, b'\\' | b'$')) {
+            out.extend_from_slice(&rest[..at]);
+            rest = &rest[at..];
+            if let Some((group, len)) = group_reference(rest) {
+                if let Some((start, end)) = matches.search.group(group) {
+                    out.extend_from_slice(&matches.subject[start..end]);
+                }
+                rest = &rest[len..];
+            } else if rest[0] == b'\\' && matches!(rest.get(1), Some(b'\\' | b'$')) {
+                out.push(rest[1]);
+                rest = &rest[2..];
+            } else {
+                out.push(rest[0]);
+                rest = &rest[1..];
+            }
+        }
+        out.extend_from_slice(rest);
+        Ok(())
+    }
+}
+
+/// `subject` with matches replaced. `None` after an error, which is on record then.
+fn replace(
+    vm: &mut Vm,
+    c: &mut Call,
+    pattern: &[u8],
+    with: &Replacement,
+    subject: Vec<u8>,
+    count: &mut i64,
+) -> Result<Option<Vec<u8>>, Fail> {
+    let limit = c.int(
+        if c.name == "preg_replace_callback_array" {
+            2
+        } else {
+            3
+        },
+        -1,
+    );
+    let Some(regex) = compile(vm, c, pattern) else {
+        return Ok(None);
+    };
+    let mut out: Option<Vec<u8>> = None;
+    let (mut copied, mut done, mut checked) = (0, 0i64, 0);
+    let mut matches = Matches::new(vm, &regex, &subject, 0);
+    while limit < 0 || done < limit {
+        match matches.next() {
+            Ok(Some((start, end))) => {
+                let out = out.get_or_insert_with(|| Vec::with_capacity(subject.len()));
+                out.extend_from_slice(&subject[copied..start]);
+                with.write(vm, c, &regex, &matches, out)?;
+                copied = end;
+                done += 1;
+                if out.len() > checked {
+                    vm.reserve_memory(c.frames, out.len())?;
+                    checked = out.capacity();
+                }
+            }
+            Ok(None) => break,
+            Err(code) => {
+                vm.last_pcre_error = code;
+                return Ok(None);
+            }
+        }
+    }
+    drop(matches);
+    *count += done;
+    Ok(Some(match out {
+        Some(mut out) => {
+            out.extend_from_slice(&subject[copied..]);
+            out
+        }
+        None => subject,
+    }))
+}
+
+/// Apply every pattern to each subject. `filter`: leave out subjects nothing matched in.
+fn replace_in_subjects(
+    vm: &mut Vm,
+    c: &mut Call,
+    subject: usize,
+    filter: bool,
+    steps: &[(Vec<u8>, Replacement)],
+    total: &mut i64,
+) -> NativeResult {
+    let mut one = |vm: &mut Vm, c: &mut Call, mut text: Vec<u8>| -> Result<Option<Vec<u8>>, Fail> {
+        let mut count = 0;
+        for (pattern, with) in steps {
+            match replace(vm, c, pattern, with, text, &mut count)? {
+                Some(next) => text = next,
+                None => return Ok(None),
+            }
+        }
+        *total += count;
+        Ok((!filter || count > 0).then_some(text))
+    };
+    if let Value::Array(id) = c.args[subject] {
+        let mut out = PhpArray::new();
+        for (key, v) in entries(vm, id) {
+            let before = text(vm, c, &v)?;
+            if let Some(after) = one(vm, c, before)? {
+                out.insert(key, string(after));
+            }
+        }
+        return Ok(array_value(vm, out));
+    }
+    let before = c.bytes(subject).to_vec();
+    Ok(one(vm, c, before)?.map_or(Value::Null, string))
+}
+
+/// An argument that is a string or an array of them.
+fn strings(vm: &mut Vm, c: &mut Call, i: usize) -> Result<Vec<Vec<u8>>, Fail> {
+    match c.args[i] {
+        Value::Array(id) => {
+            let list = entries(vm, id);
+            list.iter().map(|(_, v)| text(vm, c, v)).collect()
+        }
+        _ => Ok(vec![c.bytes(i).to_vec()]),
+    }
+}
+
+fn preg_replace(vm: &mut Vm, c: &mut Call, filter: bool) -> NativeResult {
+    let many = matches!(c.args[1], Value::Array(_));
+    if many && !matches!(c.args[0], Value::Array(_)) {
+        let msg = format!(
+            "{}(): Argument #1 ($pattern) must be of type array when argument #2 ($replacement) is an array, string given",
+            c.name
+        );
+        return Err(c.throw(vm, b"TypeError", msg));
+    }
+    vm.last_pcre_error = 0;
+    let patterns = strings(vm, c, 0)?;
+    let with = strings(vm, c, 1)?;
+    let steps: Vec<_> = patterns
+        .into_iter()
+        .enumerate()
+        .map(|(i, pattern)| {
+            let with = with.get(if many { i } else { 0 });
+            (pattern, Replacement::Text(with.map_or(b"", |t| t)))
+        })
+        .collect();
+    let mut count = 0;
+    let out = replace_in_subjects(vm, c, 2, filter, &steps, &mut count)?;
+    c.assign(vm, 4, Value::Int(count));
+    Ok(out)
+}
+
+fn preg_replace_callback(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    vm.last_pcre_error = 0;
+    let (callback, flags) = (c.args[1].clone(), c.int(5, 0));
+    let patterns = strings(vm, c, 0)?;
+    let steps: Vec<_> = patterns
+        .into_iter()
+        .map(|pattern| (pattern, Replacement::Callback(&callback, flags)))
+        .collect();
+    let mut count = 0;
+    let out = replace_in_subjects(vm, c, 2, false, &steps, &mut count)?;
+    c.assign(vm, 4, Value::Int(count));
+    Ok(out)
+}
+
+fn preg_replace_callback_array(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let Value::Array(id) = c.args[0] else {
+        return Ok(Value::Null);
+    };
+    let (list, flags) = (entries(vm, id), c.int(4, 0));
+    let mut callbacks = Vec::new();
+    for (key, callback) in &list {
+        let ArrayKey::Bytes(pattern) = key else {
+            let msg = "preg_replace_callback_array(): Argument #1 ($pattern) must contain only string patterns as keys";
+            return Err(c.throw(vm, b"TypeError", msg));
+        };
+        let callback = vm.heap.deref_value(callback).clone();
+        if !vm.is_callable_from(c.frames, &callback, c.host)? {
+            let msg = "preg_replace_callback_array(): Argument #1 ($pattern) must contain only valid callbacks";
+            return Err(c.throw(vm, b"TypeError", msg));
+        }
+        callbacks.push((pattern.clone(), callback));
+    }
+    vm.last_pcre_error = 0;
+    let steps: Vec<_> = callbacks
+        .iter()
+        .map(|(pattern, callback)| (pattern.clone(), Replacement::Callback(callback, flags)))
+        .collect();
+    let mut count = 0;
+    let out = replace_in_subjects(vm, c, 1, false, &steps, &mut count)?;
+    c.assign(vm, 3, Value::Int(count));
+    Ok(out)
+}
+
+fn preg_split(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let (pattern, subject) = (c.bytes(0).to_vec(), c.bytes(1).to_vec());
+    let Some(regex) = compile(vm, c, &pattern) else {
+        return Ok(Value::Bool(false));
+    };
+    vm.last_pcre_error = 0;
+    let flags = c.int(3, 0);
+    let mut left = match c.int(2, -1) {
+        0 => -1,
+        n => n,
+    };
+    let mut out = PhpArray::new();
+    let add = |vm: &mut Vm, out: &mut PhpArray, start: usize, end: usize| {
+        if start == end && flags & SPLIT_NO_EMPTY != 0 {
+            return false;
+        }
+        let mut piece = string(&subject[start..end]);
+        if flags & SPLIT_OFFSET_CAPTURE != 0 {
+            piece = with_offset(vm, piece, start as i64);
+        }
+        out.push(piece);
+        true
+    };
+    let mut matches = Matches::new(vm, &regex, &subject, 0);
+    let mut last = 0;
+    while left != 1 {
+        let (start, end) = match matches.next() {
+            Ok(Some(span)) => span,
+            Ok(None) => break,
+            Err(code) => {
+                vm.last_pcre_error = code;
+                let out = array_value(vm, out);
+                vm.heap.release_value(&out);
+                return Ok(Value::Bool(false));
+            }
+        };
+        if add(vm, &mut out, last, start) && left > 0 {
+            left -= 1;
+        }
+        if flags & SPLIT_DELIM_CAPTURE != 0 {
+            for i in 1..matches.search.found() {
+                let (start, end) = matches.search.group(i).unwrap_or_default();
+                add(vm, &mut out, start, end);
+            }
+        }
+        last = end;
+        if out.len().is_multiple_of(256) {
+            vm.reserve_memory(c.frames, 4096)?;
+        }
+    }
+    add(vm, &mut out, last, subject.len());
+    Ok(array_value(vm, out))
+}
+
+fn preg_quote(_: &mut Vm, c: &mut Call) -> NativeResult {
+    let delimiter = c.bytes(1).first().copied();
+    let text = c.bytes(0);
+    let mut out = Vec::with_capacity(text.len() + text.len() / 8);
+    for &b in text {
+        match b {
+            0 => out.extend_from_slice(b"\\000"),
+            b if b".\\+*?[^]$(){}=!<>|:-#".contains(&b) || Some(b) == delimiter => {
+                out.extend_from_slice(&[b'\\', b]);
+            }
+            b => out.push(b),
+        }
+    }
+    Ok(string(out))
+}
+
+fn preg_grep(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let pattern = c.bytes(0).to_vec();
+    let Some(regex) = compile(vm, c, &pattern) else {
+        return Ok(Value::Bool(false));
+    };
+    vm.last_pcre_error = 0;
+    let Value::Array(id) = c.args[1] else {
+        return Ok(Value::Bool(false));
+    };
+    let invert = c.int(2, 0) & GREP_INVERT != 0;
+    let mut out = PhpArray::new();
+    for (key, v) in entries(vm, id) {
+        let subject = text(vm, c, &v)?;
+        match Matches::new(vm, &regex, &subject, 0).next() {
+            Ok(found) => {
+                if found.is_some() != invert {
+                    out.insert(key, keep(vm, &v));
+                }
+            }
+            Err(code) => {
+                vm.last_pcre_error = code;
+                break;
+            }
+        }
+    }
+    Ok(array_value(vm, out))
 }

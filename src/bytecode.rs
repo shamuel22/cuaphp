@@ -8,6 +8,9 @@ use crate::value::Value;
 pub const MAX_REGISTERS: u32 = 65_536;
 
 /// Register index inside a VM call frame.
+/// Marks the names of variables written as `$GLOBALS['name']`.
+pub const GLOBAL_SCOPE: &[u8] = b"\0GLOBALS\0";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Reg(pub u32);
 
@@ -476,10 +479,16 @@ pub enum Instruction {
         prop: NameRef,
         src_slot: Reg,
     },
-    /// Alias `dst_slot` to the variable named by `name`.
+    /// Alias `dst_slot` to the variable named by `name`. In this and the next two instructions, a
+    /// name that starts with [`GLOBAL_SCOPE`] is one of the global scope.
     BindDynVar {
         dst_slot: Reg,
         name: Reg,
+    },
+    /// Make the variable named by `name` an alias of `src_slot`.
+    SetDynVarRef {
+        name: Reg,
+        src_slot: Reg,
     },
     /// `unset($$name)`.
     UnsetDynVar {
@@ -1440,6 +1449,10 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                 }
                 Instruction::BindDynVar {
                     dst_slot: dst,
+                    name,
+                }
+                | Instruction::SetDynVarRef {
+                    src_slot: dst,
                     name,
                 }
                 | Instruction::ReadDynVar { dst, name, .. } => {

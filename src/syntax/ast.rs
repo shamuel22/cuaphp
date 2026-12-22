@@ -323,6 +323,8 @@ pub enum ExprKind {
     Paren(Box<Expr>),
     /// `$$name`, `${expr}`.
     DynVariable(Box<Expr>),
+    /// Name of a variable of the global scope: `$GLOBALS[expr]` is a `DynVariable` of this.
+    GlobalName(Box<Expr>),
     PropertyFetch {
         object: Box<Expr>,
         name: Name,

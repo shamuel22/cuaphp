@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use phpx_zlib::{ZlibFormat, compress as zlib_compress, decompress as zlib_decompress};
 
 use crate::bytecode::CallSpec;
-use crate::heap::{ArrayKey, ObjectId, ObjectInstance, PhpArray, normalize_class_name};
+use crate::heap::{ObjectId, ObjectInstance, PhpArray, normalize_class_name};
 use crate::host::{Diagnostic, Host};
 use crate::source::SourceFile;
 use crate::stdlib::BuiltinOutcome;
@@ -347,45 +347,6 @@ impl Vm {
             }
 
             // --- Output buffering (`ob_*`) ---
-            b"ob_start" => {
-                self.ob_stack.push(Vec::new());
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(true))))
-            }
-            b"ob_get_level" => Ok(Some(BuiltinOutcome::Value(Value::Int(
-                self.ob_stack.len() as i64
-            )))),
-            b"ob_get_contents" => {
-                let out = self
-                    .ob_stack
-                    .last()
-                    .map_or(Value::Bool(false), |b| Value::Bytes(b.clone()));
-                Ok(Some(BuiltinOutcome::Value(out)))
-            }
-            b"ob_get_clean" => {
-                let out = self.ob_stack.pop().map_or(Value::Bool(false), Value::Bytes);
-                Ok(Some(BuiltinOutcome::Value(out)))
-            }
-            b"ob_end_clean" => Ok(Some(BuiltinOutcome::Value(Value::Bool(
-                self.ob_stack.pop().is_some(),
-            )))),
-            b"ob_end_flush" => {
-                if let Some(buf) = self.ob_stack.pop() {
-                    let _ = self.write_output(&buf, host);
-                    Ok(Some(BuiltinOutcome::Value(Value::Bool(true))))
-                } else {
-                    Ok(Some(BuiltinOutcome::Value(Value::Bool(false))))
-                }
-            }
-            b"ob_flush" => {
-                if let Some(data) = self.ob_stack.pop() {
-                    let _ = self.write_output(&data, host);
-                    self.ob_stack.push(Vec::new());
-                    Ok(Some(BuiltinOutcome::Value(Value::Bool(true))))
-                } else {
-                    Ok(Some(BuiltinOutcome::Value(Value::Bool(false))))
-                }
-            }
-
             // --- Lifecycle & Composer/Laravel Runtime Helpers ---
             b"register_shutdown_function" => {
                 if let Some(first) = spec.args.first() {
@@ -489,41 +450,6 @@ impl Vm {
                 let res = self.invoke_callable_returning_value(frames, cb, vals, host)?;
                 Ok(Some(BuiltinOutcome::Value(res)))
             }
-            b"array_reverse" => {
-                let av = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let mut out = PhpArray::new();
-                if let Value::Array(aid) = av {
-                    let entries: Vec<(ArrayKey, Value)> = self
-                        .heap
-                        .array(aid)
-                        .raw_entries()
-                        .iter()
-                        .rev()
-                        .flatten()
-                        .cloned()
-                        .collect();
-                    for (k, v) in entries {
-                        let cv = self.heap.clone_deref(&v);
-                        match k {
-                            ArrayKey::Int(_) => {
-                                out.push(cv);
-                            }
-                            ArrayKey::Bytes(_) => {
-                                out.insert(k, cv);
-                            }
-                        }
-                    }
-                    self.heap.release_array(aid);
-                } else {
-                    self.heap.release_value(&av);
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Array(
-                    self.heap.alloc_array(out),
-                ))))
-            }
             b"array_search" => {
                 let needle = spec
                     .args
@@ -555,16 +481,6 @@ impl Vm {
                 }
                 self.heap.release_value(&needle);
                 Ok(Some(BuiltinOutcome::Value(found)))
-            }
-            b"chr" => {
-                let c = (arg_i(self, 0, 0) & 0xff) as u8;
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(vec![c]))))
-            }
-            b"ord" => {
-                let b = arg_b(self, 0);
-                Ok(Some(BuiltinOutcome::Value(Value::Int(
-                    b.first().map_or(0, |&c| i64::from(c)),
-                ))))
             }
             b"php_uname" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
                 b"Linux localhost x86_64".to_vec(),

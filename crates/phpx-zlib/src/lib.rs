@@ -84,6 +84,10 @@ pub enum ZlibFormat {
     RawDeflate,
 }
 
+fn input_len(data: &[u8]) -> Result<c_uint, String> {
+    c_uint::try_from(data.len()).map_err(|_| "Input is larger than 4 GiB".to_string())
+}
+
 pub fn compress(data: &[u8], format: ZlibFormat, level: i32) -> Result<Vec<u8>, String> {
     let window_bits = match format {
         ZlibFormat::Gzip => 15 + 16,
@@ -91,7 +95,11 @@ pub fn compress(data: &[u8], format: ZlibFormat, level: i32) -> Result<Vec<u8>, 
         ZlibFormat::RawDeflate => -15,
     };
     let lvl = if level < 0 { -1 } else { level.clamp(0, 9) };
+    let avail_in = input_len(data)?;
     let mut strm = z_stream::default();
+    // SAFETY: `strm` is a zeroed stream, for which zlib uses its own allocator, and stays in place
+    // until the matching `End` call: zlib keeps a pointer to it. The version is NUL-terminated,
+    // and zlib checks the size of the structure.
     let rc = unsafe {
         deflateInit2_(
             &mut strm,
@@ -109,13 +117,15 @@ pub fn compress(data: &[u8], format: ZlibFormat, level: i32) -> Result<Vec<u8>, 
     }
 
     strm.next_in = data.as_ptr();
-    strm.avail_in = data.len() as c_uint;
+    strm.avail_in = avail_in;
     let mut out = Vec::with_capacity(data.len().max(64));
     let mut chunk = [0u8; 8192];
 
     loop {
         strm.next_out = chunk.as_mut_ptr();
         strm.avail_out = chunk.len() as c_uint;
+        // SAFETY: `next_in` and `next_out` are valid for `avail_in` and `avail_out` bytes; zlib
+        // moves them together. `data` and `chunk` outlive the call.
         let ret = unsafe { deflate(&mut strm, Z_FINISH) };
         let produced = chunk.len() - strm.avail_out as usize;
         out.extend_from_slice(&chunk[..produced]);
@@ -123,10 +133,12 @@ pub fn compress(data: &[u8], format: ZlibFormat, level: i32) -> Result<Vec<u8>, 
             break;
         }
         if ret != Z_OK {
+            // SAFETY: initialized above, ended once, not used afterwards.
             unsafe { deflateEnd(&mut strm) };
             return Err(format!("deflate failed with code {ret}"));
         }
     }
+    // SAFETY: initialized above, ended once, not used afterwards.
     unsafe { deflateEnd(&mut strm) };
     Ok(out)
 }
@@ -137,7 +149,11 @@ pub fn decompress(data: &[u8], format: ZlibFormat) -> Result<Vec<u8>, String> {
         ZlibFormat::Zlib => 15 + 32,
         ZlibFormat::RawDeflate => -15,
     };
+    let avail_in = input_len(data)?;
     let mut strm = z_stream::default();
+    // SAFETY: `strm` is a zeroed stream, for which zlib uses its own allocator, and stays in place
+    // until the matching `End` call: zlib keeps a pointer to it. The version is NUL-terminated,
+    // and zlib checks the size of the structure.
     let rc = unsafe {
         inflateInit2_(
             &mut strm,
@@ -151,16 +167,19 @@ pub fn decompress(data: &[u8], format: ZlibFormat) -> Result<Vec<u8>, String> {
     }
 
     strm.next_in = data.as_ptr();
-    strm.avail_in = data.len() as c_uint;
+    strm.avail_in = avail_in;
     let mut out = Vec::new();
     let mut chunk = [0u8; 8192];
 
     loop {
         strm.next_out = chunk.as_mut_ptr();
         strm.avail_out = chunk.len() as c_uint;
+        // SAFETY: `next_in` and `next_out` are valid for `avail_in` and `avail_out` bytes; zlib
+        // moves them together. `data` and `chunk` outlive the call.
         let ret = unsafe { inflate(&mut strm, 0) };
         let produced = chunk.len() - strm.avail_out as usize;
         if out.len() + produced > MAX_DECOMPRESS_BYTES {
+            // SAFETY: initialized above, ended once, not used afterwards.
             unsafe { inflateEnd(&mut strm) };
             return Err("Decompressed output exceeds safety limit".to_string());
         }
@@ -169,10 +188,12 @@ pub fn decompress(data: &[u8], format: ZlibFormat) -> Result<Vec<u8>, String> {
             break;
         }
         if ret != Z_OK {
+            // SAFETY: initialized above, ended once, not used afterwards.
             unsafe { inflateEnd(&mut strm) };
             return Err(format!("inflate failed with code {ret}"));
         }
     }
+    // SAFETY: initialized above, ended once, not used afterwards.
     unsafe { inflateEnd(&mut strm) };
     Ok(out)
 }

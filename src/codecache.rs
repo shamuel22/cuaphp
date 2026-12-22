@@ -25,7 +25,7 @@ use crate::source::SourceFile;
 
 /// Changes whenever the layout of an entry or the meaning of its bytes does. The build
 /// fingerprint covers forgotten bumps.
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const MAGIC: &[u8; 8] = b"PHPXBC\r\n";
 /// Magic, key, checksum of the payload, payload length.
 const HEADER: usize = 8 + 32 + 32 + 8;

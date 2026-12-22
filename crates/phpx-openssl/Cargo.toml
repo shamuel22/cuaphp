@@ -7,3 +7,10 @@ license = "MIT"
 description = "Minimal audited OpenSSL TLS client FFI boundary for PHPX"
 
 [dependencies]
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+undocumented_unsafe_blocks = "deny"

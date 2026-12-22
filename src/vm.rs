@@ -6,14 +6,16 @@ use std::sync::Arc;
 
 mod access;
 mod calls;
+mod reflect;
 pub mod startup;
 pub(crate) mod throwables;
 
 pub use crate::budget::ExecutionBudget;
 use crate::budget::{CHECK_INTERVAL, LimitKind, Meter};
 use crate::bytecode::{
-    CallSpec, ClassKind, ConstId, Constant, FetchMode, FuncId, FuncRef, FunctionChunk, IncludeKind,
-    Instruction, NameRef, Program, Reg, TypeHint, UnitId, Visibility, verify_program,
+    CallSpec, ClassKind, ConstId, Constant, FetchMode, FuncId, FuncRef, FunctionChunk,
+    GLOBAL_SCOPE, IncludeKind, Instruction, NameRef, Program, Reg, TypeHint, UnitId, Visibility,
+    verify_program,
 };
 use crate::capability::Capabilities;
 use crate::codecache::{CodeCache, FileId};
@@ -275,7 +277,7 @@ pub struct Vm {
     pub(crate) raw_request_body: Vec<u8>,
     pub(crate) pdo: PdoRegistry,
     pub(crate) http: HttpContext,
-    pub(crate) ob_stack: Vec<Vec<u8>>,
+    pub(crate) ob_stack: Vec<crate::ext_output::OutputBuffer>,
     pub(crate) shutdown_callbacks: Vec<Value>,
     pub(crate) error_handlers: Vec<Value>,
     pub(crate) default_timezone: String,
@@ -287,7 +289,7 @@ pub struct Vm {
     /// Exception travelling through native Rust frames (see `raise`).
     pending_throw: Option<Value>,
     /// Values parked by native code while user code runs, kept visible to the cycle collector.
-    native_roots: Vec<Value>,
+    pub(crate) native_roots: Vec<Value>,
     /// `static $var` cells of plain functions and methods: `(function, declaring class, index)`.
     fn_statics: HashMap<(FuncRef, Option<Vec<u8>>, u32), RefId>,
     /// Array constants materialized once per constant-pool entry (shared copy-on-write).
@@ -331,6 +333,10 @@ pub struct Vm {
     declared_classes: HashSet<(UnitId, u32)>,
     pub(crate) last_error: Option<PhpError>,
     pub(crate) locale: Vec<u8>,
+    pub(crate) random: crate::ext_math::Random,
+    /// String `strtok()` is cutting up, and how far it is.
+    pub(crate) strtok: Option<(Vec<u8>, usize)>,
+    pub(crate) last_uniqid: u64,
     code_cache: Option<Arc<CodeCache>>,
     /// Declarations made before the script started, and the unit of the first of their files.
     preloaded: Option<(Arc<startup::Preloaded>, usize)>,
@@ -345,6 +351,14 @@ pub struct Vm {
 
 /// Both operands of the running instruction, if they are plain integers.
 #[inline]
+/// Splits a variable's name from the mark of `$GLOBALS['name']`.
+fn global_name(name: &[u8]) -> (bool, &[u8]) {
+    match name.strip_prefix(GLOBAL_SCOPE) {
+        Some(name) => (true, name),
+        None => (false, name),
+    }
+}
+
 fn int_operands(frames: &[CallFrame], lhs: Reg, rhs: Reg) -> Option<(i64, i64)> {
     let regs = &frames.last()?.regs;
     match (&regs[lhs.0 as usize], &regs[rhs.0 as usize]) {
@@ -430,6 +444,9 @@ impl Vm {
             declared_classes: HashSet::new(),
             last_error: None,
             locale: b"C".to_vec(),
+            random: Default::default(),
+            strtok: None,
+            last_uniqid: 0,
             code_cache: None,
             preloaded: None,
             trial: None,
@@ -696,7 +713,7 @@ impl Vm {
         host: &mut dyn Host,
     ) -> std::io::Result<()> {
         if let Some(buf) = self.ob_stack.last_mut() {
-            buf.extend_from_slice(bytes);
+            buf.data.extend_from_slice(bytes);
             Ok(())
         } else if self.http.is_web && !self.http.headers_sent {
             self.http.pending_body.extend_from_slice(bytes);
@@ -1102,10 +1119,9 @@ impl Vm {
             }
         }
         // Flush any remaining active output buffers to host.
-        for buf in std::mem::take(&mut self.ob_stack) {
-            if !buf.is_empty() {
-                let _ = self.write_output(&buf, host);
-            }
+        while !self.ob_stack.is_empty() {
+            let outcome = self.empty_buffer(frames, host, true, true);
+            self.note_shutdown_outcome(&mut result, outcome, host);
         }
         self.error_handler_masks.clear();
         let handlers = std::mem::take(&mut self.error_handlers);
@@ -1311,7 +1327,7 @@ impl Vm {
 
     /// Report a comparison of values nested too deeply to be finite.
     #[inline]
-    fn finish_compare(&mut self, frames: &[CallFrame]) -> Result<(), Diagnostic> {
+    pub(crate) fn finish_compare(&mut self, frames: &[CallFrame]) -> Result<(), Diagnostic> {
         if self.heap.take_compare_overflow() {
             let msg = "Nesting level too deep - recursive dependency?".to_string();
             return Err(self.fatal_here(frames, msg));
@@ -1749,7 +1765,7 @@ impl Vm {
                             format!("Only arrays and Traversables can be unpacked, {given} given");
                         return Err(self.raise_error(frames, b"TypeError", msg));
                     }
-                    let items = self.iterate(frames, host, v)?;
+                    let items = self.iterate_all(frames, host, v)?;
                     let id = self.literal_array(frames, arr);
                     for (k, v) in items {
                         let old = match k {
@@ -1943,41 +1959,57 @@ impl Vm {
                 Instruction::BindDynVar { dst_slot, name } => {
                     let v = self.read_deref(frames, name);
                     let name = self.stringify(frames, v, host)?;
-                    if name == b"this" {
+                    let (outer, name) = global_name(&name);
+                    let scopes = if outer { 1 } else { frames.len() };
+                    if !outer && name == b"this" {
                         return Err(self.error(frames, "Cannot re-assign $this"));
                     }
-                    let scope = self.scope_of(frames, &name);
-                    let cell = self.ensure_frame_var_ref(frames, scope, &name);
+                    let scope = self.scope_of(&frames[..scopes], name);
+                    let cell = self.ensure_frame_var_ref(frames, scope, name);
                     if matches!(self.heap.ref_val(cell), Value::Undefined) {
                         self.heap.set_ref_val(cell, Value::Null);
                     }
                     self.rebind_slot(frames, dst_slot, Value::Ref(cell));
                 }
+                Instruction::SetDynVarRef { name, src_slot } => {
+                    let v = self.read_deref(frames, name);
+                    let name = self.stringify(frames, v, host)?;
+                    let (outer, name) = global_name(&name);
+                    if !outer && name == b"this" {
+                        return Err(self.error(frames, "Cannot re-assign $this"));
+                    }
+                    let cell = self.ensure_var_ref(frames, src_slot);
+                    self.heap.retain_ref(cell);
+                    let scopes = if outer { 1 } else { frames.len() };
+                    self.bind_var(&mut frames[..scopes], name, cell);
+                }
                 Instruction::UnsetDynVar { name } => {
                     let v = self.read_deref(frames, name);
                     let name = self.stringify(frames, v, host)?;
-                    let top = frames.len() - 1;
+                    let (outer, name) = global_name(&name);
+                    let scopes = if outer { 1 } else { frames.len() };
+                    let top = scopes - 1;
                     if frames[top].shares_scope {
                         // Unbound in the including files as well.
                         let cell = self.heap.alloc_ref(Value::Undefined);
-                        if let Some(r) = self.var_slot(frames[top].func_ref, &name) {
+                        if let Some(r) = self.var_slot(frames[top].func_ref, name) {
                             self.heap.retain_ref(cell);
                             let slot = &mut frames[top].regs[r.0 as usize];
                             let old = std::mem::replace(slot, Value::Ref(cell));
                             self.heap.release_value(&old);
                         }
-                        self.share_variable(frames, top, &name, cell);
+                        self.share_variable(frames, top, name, cell);
                         self.heap.release_ref(cell);
                         continue;
                     }
-                    let scope = self.scope_of(frames, &name);
-                    let slot = self.var_slot(frames[scope].func_ref, &name);
+                    let scope = self.scope_of(&frames[..scopes], name);
+                    let slot = self.var_slot(frames[scope].func_ref, name);
                     let old = match slot {
                         Some(r) => std::mem::replace(
                             &mut frames[scope].regs[r.0 as usize],
                             Value::Undefined,
                         ),
-                        None => match frames[scope].extra_vars.remove(&name) {
+                        None => match frames[scope].extra_vars.remove(name) {
                             Some(cell) => Value::Ref(cell),
                             None => Value::Undefined,
                         },
@@ -1987,16 +2019,24 @@ impl Vm {
                 Instruction::ReadDynVar { dst, name, quiet } => {
                     let v = self.read_deref(frames, name);
                     let name = self.stringify(frames, v, host)?;
-                    let val = match self.find_var(frames, &name) {
-                        Value::Undefined => {
-                            if !quiet {
-                                let var = String::from_utf8_lossy(&name);
-                                let msg = format!("Undefined variable ${var}");
-                                self.emit_warning(host, msg, unit_id, line);
+                    let (outer, name) = global_name(&name);
+                    let scopes = if outer { 1 } else { frames.len() };
+                    let val = if outer && name.is_empty() {
+                        let all = self.visible_variables(&frames[..1]);
+                        Value::Array(self.heap.alloc_array(all))
+                    } else {
+                        match self.find_var(&frames[..scopes], name) {
+                            Value::Undefined => {
+                                if !quiet {
+                                    let var = String::from_utf8_lossy(name);
+                                    let kind = if outer { "global " } else { "" };
+                                    let msg = format!("Undefined {kind}variable ${var}");
+                                    self.emit_warning(host, msg, unit_id, line);
+                                }
+                                Value::Null
                             }
-                            Value::Null
+                            v => v,
                         }
-                        v => v,
                     };
                     self.write_temp(frames, dst, val);
                 }
@@ -2310,23 +2350,8 @@ impl Vm {
                         continue;
                     }
                     let f = frames.last().unwrap();
-                    let lv = f.regs[lhs.0 as usize].to_float(&self.heap);
-                    let rv = f.regs[rhs.0 as usize].to_float(&self.heap);
-                    let res = lv.powf(rv);
-                    let out = if res.fract() == 0.0
-                        && res >= i64::MIN as f64
-                        && res <= i64::MAX as f64
-                        && matches!(
-                            (
-                                self.heap.deref_value(&f.regs[lhs.0 as usize]),
-                                self.heap.deref_value(&f.regs[rhs.0 as usize])
-                            ),
-                            (Value::Int(_), Value::Int(e)) if *e >= 0
-                        ) {
-                        Value::Int(res as i64)
-                    } else {
-                        Value::Float(res)
-                    };
+                    let (a, b) = (&f.regs[lhs.0 as usize], &f.regs[rhs.0 as usize]);
+                    let out = self.pow_values(a, b);
                     self.write_temp(frames, dst, out);
                 }
                 Instruction::BitAnd { dst, lhs, rhs } => {
@@ -2453,73 +2478,12 @@ impl Vm {
                 }
                 Instruction::CastArray { dst, src } => {
                     let v = self.read_deref(frames, src);
-                    let out = match v {
-                        Value::Array(id) => Value::Array(id),
-                        Value::Null | Value::Undefined => {
-                            Value::Array(self.heap.alloc_array(PhpArray::new()))
-                        }
-                        Value::Object(oid) => {
-                            let arr = self.mangled_properties(oid);
-                            self.heap.release_object(oid);
-                            Value::Array(self.heap.alloc_array(arr))
-                        }
-                        other => {
-                            let mut arr = PhpArray::new();
-                            arr.push(other);
-                            Value::Array(self.heap.alloc_array(arr))
-                        }
-                    };
+                    let out = self.cast_to_array(v);
                     self.write_temp(frames, dst, out);
                 }
                 Instruction::CastObject { dst, src } => {
                     let v = self.read_deref(frames, src);
-                    let out = match v {
-                        Value::Object(oid) => Value::Object(oid),
-                        Value::Array(aid) => {
-                            let entries: Vec<(ArrayKey, Value)> = self
-                                .heap
-                                .array(aid)
-                                .raw_entries()
-                                .iter()
-                                .flatten()
-                                .cloned()
-                                .collect();
-                            let mut prop_order = Vec::new();
-                            let mut props = crate::tables::PropMap::new();
-                            for (k, ev) in entries {
-                                let pname = match k {
-                                    ArrayKey::Int(n) => n.to_string().into_bytes(),
-                                    ArrayKey::Bytes(b) => b,
-                                };
-                                let cv = self.heap.clone_deref(&ev);
-                                prop_order.push(pname.clone());
-                                props.insert(pname, cv);
-                            }
-                            self.heap.release_array(aid);
-                            let oid = self.heap.alloc_object(ObjectInstance {
-                                class_name: b"stdClass".to_vec(),
-                                prop_order,
-                                props,
-                                destroyed: false,
-                            });
-                            Value::Object(oid)
-                        }
-                        other => {
-                            let mut props = crate::tables::PropMap::new();
-                            let mut prop_order = Vec::new();
-                            if !matches!(other, Value::Null | Value::Undefined) {
-                                prop_order.push(b"scalar".to_vec());
-                                props.insert(b"scalar".to_vec(), other);
-                            }
-                            let oid = self.heap.alloc_object(ObjectInstance {
-                                class_name: b"stdClass".to_vec(),
-                                prop_order,
-                                props,
-                                destroyed: false,
-                            });
-                            Value::Object(oid)
-                        }
-                    };
+                    let out = self.cast_to_object(v);
                     self.write_temp(frames, dst, out);
                 }
                 Instruction::DefineConst { name, val } => {
@@ -3191,6 +3155,9 @@ impl Vm {
                             line,
                         ));
                     }
+                    if self.ob_stack.last().is_some_and(|b| b.is_full()) {
+                        self.empty_buffer(frames, host, false, true)?;
+                    }
                 }
                 Instruction::Exit { status } => {
                     let code = match status {
@@ -3471,6 +3438,7 @@ impl Vm {
         }
         roots.extend(self.autoloaders.iter().cloned());
         roots.extend(self.shutdown_callbacks.iter().cloned());
+        roots.extend(self.ob_stack.iter().filter_map(|b| b.callback.clone()));
         roots.extend(self.error_handlers.iter().cloned());
         roots.extend(self.exception_handlers.iter().cloned());
         roots.extend(self.constants.values().cloned());
@@ -4616,7 +4584,7 @@ impl Vm {
     }
 
     /// Allocate an instance with default property values, without running its constructor.
-    fn allocate_instance(&mut self, cdef: &ClassDef) -> ObjectId {
+    pub(crate) fn allocate_instance(&mut self, cdef: &ClassDef) -> ObjectId {
         let mut prop_order = Vec::with_capacity(cdef.properties.len());
         let mut props = crate::tables::PropMap::with_capacity(cdef.properties.len());
         for p in cdef.properties.iter().filter(|p| !p.is_static) {
@@ -4756,7 +4724,12 @@ impl Vm {
         self.classes.get(ckey)?.methods.get(mlower).cloned()
     }
 
-    fn can_access(&self, frames: &[CallFrame], owner_class: &[u8], vis: Visibility) -> bool {
+    pub(crate) fn can_access(
+        &self,
+        frames: &[CallFrame],
+        owner_class: &[u8],
+        vis: Visibility,
+    ) -> bool {
         match vis {
             Visibility::Public => true,
             Visibility::Private => frames
@@ -4947,7 +4920,7 @@ impl Vm {
         self.class_is_instance_of(class_name, b"Throwable")
     }
 
-    fn class_is_instance_of(&self, actual: &[u8], target: &[u8]) -> bool {
+    pub(crate) fn class_is_instance_of(&self, actual: &[u8], target: &[u8]) -> bool {
         if actual.eq_ignore_ascii_case(target) {
             return true;
         }
@@ -5018,7 +4991,7 @@ impl Vm {
 
     /// Whether a value satisfies the `callable` type. Unknown plain function names are accepted
     /// (built-ins have no registry) and fail when called.
-    fn is_callable_value(&self, val: &Value) -> bool {
+    pub(crate) fn is_callable_value(&self, val: &Value) -> bool {
         let has_method = |class: &[u8], method: &[u8], magic: &[u8]| {
             let ckey = normalize_class_name(class);
             match self.classes.get(&ckey) {
@@ -5693,7 +5666,7 @@ impl Vm {
     }
 
     /// Array of references to the properties of an object visible from the current scope.
-    fn property_references(&mut self, frames: &[CallFrame], oid: ObjectId) -> Value {
+    pub(crate) fn property_references(&mut self, frames: &[CallFrame], oid: ObjectId) -> Value {
         let ckey = normalize_class_name(&self.heap.object(oid).class_name);
         let mut arr = PhpArray::new();
         for key in self.heap.object(oid).prop_order.clone() {
@@ -5934,7 +5907,7 @@ impl Vm {
         }
     }
 
-    fn ensure_array_pos_ref(&mut self, array_id: ArrayId, pos: usize) -> RefId {
+    pub(crate) fn ensure_array_pos_ref(&mut self, array_id: ArrayId, pos: usize) -> RefId {
         if let Some((_, Value::Ref(rid))) = self.heap.array(array_id).entry_at(pos) {
             return *rid;
         }
@@ -5974,7 +5947,7 @@ impl Vm {
             }
             let src = self.take_temp(frames, arg.reg);
             let items = if self.is_iterable(&src) {
-                self.iterate(frames, host, src)
+                self.iterate_all(frames, host, src)
             } else {
                 let given = given_type_name(&src, &self.heap);
                 self.heap.release_value(&src);
@@ -6739,13 +6712,6 @@ impl Vm {
             return Ok(outcome);
         }
         let val = match lower {
-            b"spl_autoload_register" => {
-                if let Some(first) = spec.args.first() {
-                    let cb = self.read_deref(frames, first.reg);
-                    self.autoloaders.push(cb);
-                }
-                Ok(Value::Bool(true))
-            }
             b"gc_collect_cycles" => {
                 let collected = self.run_cycle_gc(frames, host, false)?;
                 Ok(Value::Int(collected as i64))
@@ -6776,43 +6742,6 @@ impl Vm {
                 };
                 Ok(Value::Bool(found))
             }
-            b"count" => {
-                let count = if let Some(first) = spec.args.first() {
-                    let v = self.read_deref(frames, first.reg);
-                    let c = match &v {
-                        Value::Array(id) => self.heap.array(*id).len() as i64,
-                        Value::Object(oid) => {
-                            let cname = self.heap.object(*oid).class_name.clone();
-                            let ckey = normalize_class_name(&cname);
-                            if let Some(m) = self
-                                .classes
-                                .get(&ckey)
-                                .and_then(|c| c.methods.get(b"count".as_slice()).cloned())
-                            {
-                                let r = self.invoke_method_returning_value(
-                                    frames,
-                                    m,
-                                    Some(*oid),
-                                    cname,
-                                    Vec::new(),
-                                    host,
-                                )?;
-                                let n = r.to_int(&self.heap);
-                                self.heap.release_value(&r);
-                                n
-                            } else {
-                                1
-                            }
-                        }
-                        _ => 1,
-                    };
-                    self.heap.release_value(&v);
-                    c
-                } else {
-                    0
-                };
-                Ok(Value::Int(count))
-            }
             b"strlen" => {
                 let len = spec.args.first().map_or(0, |a| {
                     frames.last().unwrap().regs[a.reg.0 as usize]
@@ -6820,172 +6749,6 @@ impl Vm {
                         .len() as i64
                 });
                 Ok(Value::Int(len))
-            }
-            b"strncmp" => {
-                let a = spec
-                    .args
-                    .first()
-                    .map(|x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
-                    })
-                    .unwrap_or_default();
-                let b = spec
-                    .args
-                    .get(1)
-                    .map(|x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
-                    })
-                    .unwrap_or_default();
-                let n = spec
-                    .args
-                    .get(2)
-                    .map_or(0, |x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_int(&self.heap)
-                    })
-                    .max(0) as usize;
-                let sa = &a[..a.len().min(n)];
-                let sb = &b[..b.len().min(n)];
-                let cmp = match sa.cmp(sb) {
-                    Ordering::Less => -1,
-                    Ordering::Equal => 0,
-                    Ordering::Greater => 1,
-                };
-                Ok(Value::Int(cmp))
-            }
-            b"substr" => {
-                let s = spec
-                    .args
-                    .first()
-                    .map(|x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
-                    })
-                    .unwrap_or_default();
-                let offset = spec.args.get(1).map_or(0, |x| {
-                    frames.last().unwrap().regs[x.reg.0 as usize].to_int(&self.heap)
-                });
-                let len_opt = spec
-                    .args
-                    .get(2)
-                    .map(|x| frames.last().unwrap().regs[x.reg.0 as usize].to_int(&self.heap));
-                let slen = s.len() as i64;
-                let start = if offset < 0 {
-                    (slen + offset).max(0) as usize
-                } else {
-                    (offset as usize).min(s.len())
-                };
-                let end = match len_opt {
-                    None => s.len(),
-                    Some(l) if l < 0 => (slen + l).max(start as i64) as usize,
-                    Some(l) => (start + l as usize).min(s.len()),
-                };
-                Ok(Value::Bytes(s[start..end].to_vec()))
-            }
-            b"ltrim" => {
-                let s = spec
-                    .args
-                    .first()
-                    .map(|x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
-                    })
-                    .unwrap_or_default();
-                let chars = spec
-                    .args
-                    .get(1)
-                    .map(|x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
-                    })
-                    .unwrap_or_else(|| b" \t\n\r\x00\x0b".to_vec());
-                let start = s.iter().position(|b| !chars.contains(b)).unwrap_or(s.len());
-                Ok(Value::Bytes(s[start..].to_vec()))
-            }
-            b"rtrim" => {
-                let s = spec
-                    .args
-                    .first()
-                    .map(|x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
-                    })
-                    .unwrap_or_default();
-                let chars = spec
-                    .args
-                    .get(1)
-                    .map(|x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
-                    })
-                    .unwrap_or_else(|| b" \t\n\r\x00\x0b".to_vec());
-                let end = s
-                    .iter()
-                    .rposition(|b| !chars.contains(b))
-                    .map_or(0, |i| i + 1);
-                Ok(Value::Bytes(s[..end].to_vec()))
-            }
-            b"trim" => {
-                let s = spec
-                    .args
-                    .first()
-                    .map(|x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
-                    })
-                    .unwrap_or_default();
-                let chars = spec
-                    .args
-                    .get(1)
-                    .map(|x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
-                    })
-                    .unwrap_or_else(|| b" \t\n\r\x00\x0b".to_vec());
-                let start = s.iter().position(|b| !chars.contains(b)).unwrap_or(s.len());
-                let end = s[start..]
-                    .iter()
-                    .rposition(|b| !chars.contains(b))
-                    .map_or(start, |i| start + i + 1);
-                Ok(Value::Bytes(s[start..end].to_vec()))
-            }
-            b"dirname" => {
-                let p = spec
-                    .args
-                    .first()
-                    .map(|x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
-                    })
-                    .unwrap_or_default();
-                let levels = spec
-                    .args
-                    .get(1)
-                    .map_or(1, |x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_int(&self.heap)
-                    })
-                    .max(1);
-                let mut cur = PathBuf::from(String::from_utf8_lossy(&p).into_owned());
-                for _ in 0..levels {
-                    if let Some(parent) = cur.parent() {
-                        cur = if parent.as_os_str().is_empty() {
-                            PathBuf::from(".")
-                        } else {
-                            parent.to_path_buf()
-                        };
-                    }
-                }
-                Ok(Value::Bytes(
-                    cur.to_string_lossy().into_owned().into_bytes(),
-                ))
-            }
-            b"define" => {
-                let cname = spec
-                    .args
-                    .first()
-                    .map(|x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
-                    })
-                    .unwrap_or_default();
-                let val = spec
-                    .args
-                    .get(1)
-                    .map_or(Value::Null, |x| self.read_deref(frames, x.reg));
-                if let Some(old) = self.constants.insert(cname, val) {
-                    self.heap.release_value(&old);
-                }
-                Ok(Value::Bool(true))
             }
             b"defined" => {
                 let cname = spec
@@ -6996,25 +6759,6 @@ impl Vm {
                     })
                     .unwrap_or_default();
                 Ok(Value::Bool(self.constant(&cname).is_some()))
-            }
-            b"array_key_exists" => {
-                let key = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |x| self.read_deref(frames, x.reg));
-                let arr_val = spec
-                    .args
-                    .get(1)
-                    .map_or(Value::Null, |x| self.read_deref(frames, x.reg));
-                let found = if let Value::Array(id) = arr_val {
-                    let k = ArrayKey::from_value(&key);
-                    self.heap.array(id).get(&k).is_some()
-                } else {
-                    false
-                };
-                self.heap.release_value(&key);
-                self.heap.release_value(&arr_val);
-                Ok(Value::Bool(found))
             }
             b"is_array" => Ok(Value::Bool(spec.args.first().is_some_and(|x| {
                 matches!(
@@ -7130,7 +6874,7 @@ fn visibility_name(vis: Visibility) -> &'static str {
 }
 
 /// Why a class-like of this kind cannot be instantiated, as spelled in engine messages.
-fn uninstantiable_kind(kind: ClassKind) -> Option<&'static str> {
+pub(crate) fn uninstantiable_kind(kind: ClassKind) -> Option<&'static str> {
     match kind {
         ClassKind::Class | ClassKind::FinalClass => None,
         ClassKind::AbstractClass => Some("abstract class"),
@@ -7170,7 +6914,7 @@ fn builtin_class_ancestors(class: &str) -> &'static [&'static str] {
     }
 }
 
-fn is_builtin_class(name: &[u8]) -> bool {
+pub(crate) fn is_builtin_class(name: &[u8]) -> bool {
     let key = normalize_class_name(name);
     !builtin_class_ancestors(&key).is_empty()
         || crate::prelude::file_of(&key).is_some()

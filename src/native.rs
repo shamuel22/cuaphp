@@ -192,8 +192,18 @@ fn table() -> &'static NameMap<&'static [u8], Native> {
     TABLE.get_or_init(|| {
         [
             crate::dump::FUNCTIONS,
+            crate::ext_array::FUNCTIONS,
+            crate::ext_class::FUNCTIONS,
+            crate::ext_files::FUNCTIONS,
+            crate::ext_format::FUNCTIONS,
             crate::ext_fs::FUNCTIONS,
+            crate::ext_math::FUNCTIONS,
+            crate::ext_output::FUNCTIONS,
+            crate::ext_pack::FUNCTIONS,
+            crate::ext_password::FUNCTIONS,
+            crate::ext_pcre::FUNCTIONS,
             crate::ext_runtime::FUNCTIONS,
+            crate::ext_serialize::FUNCTIONS,
             crate::ext_string::FUNCTIONS,
             crate::vm::throwables::FUNCTIONS,
         ]
@@ -445,6 +455,11 @@ impl Vm {
             let bound = match &param.hint {
                 // Output parameters accept anything.
                 None => Some(val.clone()),
+                Some(h) if takes_callback(h) => {
+                    let absent = matches!(val, Value::Null) && matches!(h, TypeHint::Nullable(_));
+                    let usable = absent || self.is_callable_from(frames, &val, host)?;
+                    usable.then(|| val.clone())
+                }
                 // Scalar parameters of internal functions accept null (deprecated in PHP 8.1).
                 Some(h) if !strict && matches!(val, Value::Null) => {
                     let kept = self.coerce_typed(&val, h, false, None, None);
@@ -504,7 +519,7 @@ impl Vm {
                             native.name,
                             i + 1,
                             param.label(),
-                            self.describe_bad_callback(&val)
+                            self.describe_bad_callback(frames, &val)
                         );
                         self.release_all(args);
                         return Err(Fail::Throw(self.alloc_exc(b"TypeError", msg, unit, line)));
@@ -526,18 +541,61 @@ impl Vm {
         Ok((args, slots))
     }
 
-    pub(crate) fn describe_bad_callback(&self, val: &Value) -> String {
-        match val {
-            Value::Bytes(b) => format!(
-                "function \"{}\" not found or invalid function name",
-                String::from_utf8_lossy(b)
-            ),
-            Value::Array(id) if self.heap.array(*id).len() != 2 => {
-                "array callback must have exactly two members".to_string()
+    pub(crate) fn describe_bad_callback(&self, frames: &[CallFrame], val: &Value) -> String {
+        let shown = String::from_utf8_lossy;
+        let (class, object, method) = match val {
+            Value::Bytes(b) => match b.windows(2).position(|w| w == b"::") {
+                Some(at) => (b[..at].to_vec(), false, b[at + 2..].to_vec()),
+                None => {
+                    return format!(
+                        "function \"{}\" not found or invalid function name",
+                        shown(b)
+                    );
+                }
+            },
+            Value::Array(id) => {
+                let arr = self.heap.array(*id);
+                let part = |i| {
+                    arr.get(&crate::heap::ArrayKey::Int(i))
+                        .map(|v| self.heap.deref_value(v))
+                };
+                let (Some(first), Some(second), 2) = (part(0), part(1), arr.len()) else {
+                    return "array callback must have exactly two members".to_string();
+                };
+                let (class, object) = match first {
+                    Value::Bytes(b) => (b.clone(), false),
+                    Value::Object(oid) => (self.heap.object(*oid).class_name.clone(), true),
+                    _ => {
+                        return "first array member is not a valid class name or object"
+                            .to_string();
+                    }
+                };
+                let Value::Bytes(method) = second else {
+                    return "second array member is not a valid method".to_string();
+                };
+                (class, object, method.clone())
             }
-            Value::Array(_) => "class or method not found".to_string(),
-            _ => "no array or string given".to_string(),
+            _ => return "no array or string given".to_string(),
+        };
+        let Some(def) = self.class_def(&class) else {
+            return format!("class \"{}\" not found", shown(&class));
+        };
+        let name = shown(&def.name).into_owned();
+        let Some(m) = def.methods.get(&method.to_ascii_lowercase()) else {
+            return format!("class {name} does not have a method \"{}\"", shown(&method));
+        };
+        let full = format!("{name}::{}()", shown(&m.name));
+        if !self.can_access(frames, &m.owner_class, m.visibility) {
+            let vis = format!("{:?}", m.visibility).to_ascii_lowercase();
+            return format!("cannot access {vis} method {full}");
         }
+        if m.is_abstract {
+            return format!("cannot call abstract method {full}");
+        }
+        if !object && !m.is_static {
+            return format!("non-static method {full} cannot be called statically");
+        }
+        "class or method not found".to_string()
     }
 }
 
@@ -588,6 +646,25 @@ impl Call<'_, '_> {
         }
     }
 
+    /// Array of a by-reference argument, taken out of `args` and separated from its copies.
+    pub(crate) fn own_array(&mut self, vm: &mut Vm, i: usize) -> crate::heap::ArrayId {
+        let arg = std::mem::replace(&mut self.args[i], Value::Null);
+        match self.slots.get(i).copied().flatten() {
+            Some(slot) => {
+                vm.heap.release_value(&arg);
+                vm.separate_var_array_clean(self.frames, slot)
+            }
+            None => {
+                let Value::Array(id) = arg else {
+                    unreachable!("declared as array")
+                };
+                let id = vm.heap.separate_array(id);
+                self.args[i] = Value::Array(id);
+                id
+            }
+        }
+    }
+
     /// Script output (through the output buffers).
     pub(crate) fn write(&mut self, vm: &mut Vm, bytes: &[u8]) -> Result<(), Fail> {
         vm.write_output(bytes, self.host).map_err(|err| {
@@ -621,6 +698,13 @@ impl Call<'_, '_> {
     pub(crate) fn value_error(&self, vm: &mut Vm, i: usize, param: &str, what: &str) -> Fail {
         let msg = format!("{}(): Argument #{} (${param}) {what}", self.name, i + 1);
         self.throw(vm, b"ValueError", msg)
+    }
+
+    /// Call another built-in with the first argument of this one.
+    pub(crate) fn invoke_held(&mut self, vm: &mut Vm, name: &str) -> NativeResult {
+        vm.heap.retain_value(&self.args[0]);
+        let arg = self.args[0].clone();
+        self.invoke(vm, &string(name), vec![arg])
     }
 
     /// Call a PHP callable with owned arguments.

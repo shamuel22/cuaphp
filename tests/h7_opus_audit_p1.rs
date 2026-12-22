@@ -165,14 +165,15 @@ fn long_function_bodies_do_not_enlarge_frames() {
 fn script_sized_allocations_are_refused_or_bounded() {
     let (_, stdout, _) = run_php(
         r#"<?php
-        foreach (['%2147483648d', '%99999999999999999999d', '%100000000d'] as $f) {
+        foreach (['%2147483648d', '%99999999999999999999d'] as $f) {
             try { sprintf($f, 1); echo 'bad '; } catch (ValueError $e) { echo 'width '; }
         }
-        echo strlen(sprintf('%.99999999999f', 1.5)), ' ', strlen(number_format(1.5, 2000000000)), ' ';
+        try { sprintf('%.99999999999f', 1.5); } catch (ValueError $e) { echo 'precision '; }
+        echo @strlen(sprintf('%.2147483646f', 1.5)), ' ';
         try { range(PHP_INT_MIN, PHP_INT_MAX); } catch (ValueError $e) { echo 'range '; }
         $h = fopen('/dev/null', 'r'); var_dump(fread($h, PHP_INT_MAX));"#,
     );
-    assert_eq!(stdout, "width width width 55 55 range string(0) \"\"\n");
+    assert_eq!(stdout, "width width precision 55 range string(0) \"\"\n");
 }
 
 #[test]

@@ -67,3 +67,43 @@ fn offsets() {
 fn throwables() {
     check("throwables");
 }
+
+#[test]
+fn round_urls_sorting() {
+    check("round_urls_sorting");
+}
+
+#[test]
+fn globals_array() {
+    check("globals_array");
+}
+
+#[test]
+fn string_functions() {
+    check("string_functions");
+}
+
+#[test]
+fn str_replace() {
+    check("str_replace");
+}
+
+#[test]
+fn files_and_streams() {
+    check("files_and_streams");
+}
+
+#[test]
+fn packing_and_passwords() {
+    check("packing_and_passwords");
+}
+
+#[test]
+fn output_buffers() {
+    check("output_buffers");
+}
+
+#[test]
+fn regex() {
+    check("regex");
+}

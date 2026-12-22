@@ -666,17 +666,9 @@ impl Vm {
                 0,
             )))))),
             b"bin2hex" => Some(BuiltinOutcome::Value(Value::Bytes(to_hex(&arg_b(0))))),
-            b"hex2bin" => match from_hex(&arg_b(0)) {
-                Some(b) => Some(BuiltinOutcome::Value(Value::Bytes(b))),
-                None => Some(BuiltinOutcome::Value(Value::Bool(false))),
-            },
             b"base64_encode" => Some(BuiltinOutcome::Value(Value::Bytes(base64_encode(&arg_b(
                 0,
             ))))),
-            b"base64_decode" => match base64_decode(&arg_b(0)) {
-                Some(b) => Some(BuiltinOutcome::Value(Value::Bytes(b))),
-                None => Some(BuiltinOutcome::Value(Value::Bool(false))),
-            },
             b"random_bytes" | b"openssl_random_pseudo_bytes" => {
                 let len = arg_int(0, 0);
                 if len < 1 {

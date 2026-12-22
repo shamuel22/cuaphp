@@ -1,0 +1,27 @@
+string(10) "Service/S1"
+string(2) "11"
+int(6)
+array(2) {
+  ["k"]=>
+  string(2) "xx"
+  ["z"]=>
+  string(3) "cxx"
+}
+int(4)
+string(4) "qqrr"
+int(4)
+string(3) "abc"
+string(0) ""
+string(3) "222"
+str_replace(): Argument #2 ($replace) must be of type string when argument #1 ($search) is a string
+
+Warning: Array to string conversion in %DIR%/str_replace.php on line 8
+array(3) {
+  ["x"]=>
+  string(5) "Arrby"
+  ["y"]=>
+  string(0) ""
+  ["z"]=>
+  string(1) "5"
+}
+string(3) "cbt"

@@ -1865,9 +1865,17 @@ impl<'a> Parser<'a> {
                 let end = self.expect_kind(&TokenKind::RBracket)?;
                 let span = lhs.span.merge(end);
                 lhs = Expr {
-                    kind: ExprKind::Index {
-                        target: Box::new(lhs),
-                        key,
+                    kind: match (&lhs.kind, key) {
+                        (ExprKind::Variable(name), Some(key)) if name == b"GLOBALS" => {
+                            ExprKind::DynVariable(Box::new(Expr {
+                                span: key.span,
+                                kind: ExprKind::GlobalName(key),
+                            }))
+                        }
+                        (_, key) => ExprKind::Index {
+                            target: Box::new(lhs),
+                            key,
+                        },
                     },
                     span,
                 };

@@ -66,6 +66,7 @@ unsafe extern "C" {
     fn SSL_get_error(ssl: *const SSL, ret: c_int) -> c_int;
     fn SSL_get_verify_result(ssl: *const SSL) -> c_long;
     fn ERR_get_error() -> c_ulong;
+    fn ERR_clear_error();
     fn ERR_error_string_n(e: c_ulong, buf: *mut c_char, len: usize);
 }
 
@@ -114,6 +115,19 @@ fn last_openssl_error(fallback: &str) -> String {
     } else {
         parts.join("; ")
     }
+}
+
+/// Drops errors left by earlier calls, which `SSL_get_error` would otherwise blame on the next one.
+fn clear_openssl_errors() {
+    // SAFETY: only touches the calling thread's error queue.
+    unsafe { ERR_clear_error() };
+}
+
+/// Why a call on a blocking socket has to be repeated. A signal interrupted it (`None`), or the
+/// socket's timeout ran out: repeating it then would ignore the timeout.
+fn retry_reason() -> Option<io::Error> {
+    let error = io::Error::last_os_error();
+    (error.kind() != io::ErrorKind::Interrupted).then(|| io::ErrorKind::WouldBlock.into())
 }
 
 /// Owned TLS client stream wrapping an already-connected `TcpStream`.
@@ -302,6 +316,7 @@ impl Read for TlsStream {
         }
         let len = buf.len().min(c_int::MAX as usize) as c_int;
         loop {
+            clear_openssl_errors();
             // SAFETY: `self.ssl` is valid and `buf` has at least `len` writable bytes.
             let n = unsafe { SSL_read(self.ssl, buf.as_mut_ptr().cast::<c_void>(), len) };
             if n > 0 {
@@ -311,7 +326,10 @@ impl Read for TlsStream {
             let err = unsafe { SSL_get_error(self.ssl, n) };
             match err {
                 SSL_ERROR_ZERO_RETURN => return Ok(0),
-                SSL_ERROR_WANT_READ | SSL_ERROR_WANT_WRITE => continue,
+                SSL_ERROR_WANT_READ | SSL_ERROR_WANT_WRITE => match retry_reason() {
+                    None => continue,
+                    Some(timeout) => return Err(timeout),
+                },
                 SSL_ERROR_SYSCALL => {
                     let os_err = io::Error::last_os_error();
                     if os_err.raw_os_error().unwrap_or(0) == 0 {
@@ -334,6 +352,7 @@ impl Write for TlsStream {
         }
         let len = buf.len().min(c_int::MAX as usize) as c_int;
         loop {
+            clear_openssl_errors();
             // SAFETY: `self.ssl` is valid and `buf` has at least `len` readable bytes.
             let n = unsafe { SSL_write(self.ssl, buf.as_ptr().cast::<c_void>(), len) };
             if n > 0 {
@@ -342,7 +361,10 @@ impl Write for TlsStream {
             // SAFETY: `self.ssl` is valid.
             let err = unsafe { SSL_get_error(self.ssl, n) };
             match err {
-                SSL_ERROR_WANT_READ | SSL_ERROR_WANT_WRITE => continue,
+                SSL_ERROR_WANT_READ | SSL_ERROR_WANT_WRITE => match retry_reason() {
+                    None => continue,
+                    Some(timeout) => return Err(timeout),
+                },
                 SSL_ERROR_SYSCALL => return Err(io::Error::last_os_error()),
                 _ => {
                     return Err(io::Error::other(last_openssl_error("SSL_write failed")));

@@ -33,7 +33,8 @@ fn index() -> &'static HashMap<String, (usize, String)> {
                     .trim_start_matches("final ");
                 let decl = line
                     .strip_prefix("class ")
-                    .or_else(|| line.strip_prefix("interface "));
+                    .or_else(|| line.strip_prefix("interface "))
+                    .or_else(|| line.strip_prefix("enum "));
                 let Some(name) = decl.and_then(|d| d.split(' ').next()) else {
                     continue;
                 };

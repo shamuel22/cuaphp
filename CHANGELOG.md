@@ -33,6 +33,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - All built-in functions check their arguments against PHP's signatures, with the same `TypeError`, `ArgumentCountError`, and deprecation messages. All constants of the implemented extensions are predefined.
 - A frozen corpus of 14,069 official PHPT tests with a pass baseline (`tools/compat/phpt_corpus.py`, counts in `COMPATIBILITY.md`), and recorded-output language tests (`tests/language_fixtures.rs`).
 - H8 optimizations, all off by default (`docs/OPTIMIZATIONS.md`): a content-addressed, verified bytecode cache (`--code-cache`), preloading of functions and classes (`--preload`), and a bootstrap file whose resulting state each request starts from (`--bootstrap`, `--snapshot`). Files whose result could differ between requests turn the option off and say why. The differential, HTTP, isolation, and PHPT suites pass with each option and with all together (`tools/compat/matrix.py`).
+- About 290 more standard-library functions: arrays and sorting, strings, formatting, HTML entities, URLs, CSV, math and random numbers, `serialize()`, `pack()`, `sscanf()`, `password_*()` (bcrypt), output buffer callbacks, class and variable inspection, file status, `glob()`, and directory handles. The official PHPT tests that pass rise from 3,225 to 5,331 of 14,069.
+- `preg_*` functions with all of PHP's flags, array patterns and subjects, `preg_filter()`, `preg_replace_callback_array()`, warnings, error codes, and `pcre.backtrack_limit`. Compiled patterns are kept between calls.
+- `$GLOBALS`, including writes and references through it.
 - Controlled benchmarks against PHP with OPcache and PHP-FPM, including the unfavourable results (`tools/bench/`, `reports/h8-benchmarks.md`).
 - A→B→A isolation tests on one reused worker process (`tests/h7_service.rs`), budget and queue-worker tests (`tests/h7_budgets.rs`), and a CI job comparing PHPX with PHP 8.5.14 built from source.
 
@@ -43,8 +46,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Scripts have no instruction limit by default. Previously they stopped after 10,000,000 instructions.
 
 ### Fixed
+- **TLS to PostgreSQL ignored the elapsed-time limit.** A server that stopped answering held the request until the supervisor killed the worker.
+- `array_slice()` ignored `$preserve_keys`, `array_keys()` its filter, and `explode()` its limit. `extract()` could crash if it overwrote its own argument.
+- Inputs over 4 GiB to zlib functions were cut off without an error.
+- Functions whose result is much longer than their input end with the memory-limit error instead of terminating the process.
 - `yield` outside a function and in the `finally` block of a destroyed generator crashed the process. `foreach` by reference over an iterator never ended.
-- **Host memory exhaustion:** `var_dump()`, `print_r()`, and `var_export()` of objects or arrays that contain themselves recursed without end and grew their output far beyond `memory_limit`. They now print `*RECURSION*`, stop at the memory limit, and match PHP's visibility labels. As a second line of defence, the allocator refuses to grow past twice the memory limit plus 64 MiB. Cyclic interface declarations and comparisons of cyclic values also end with an error instead of looping (`tests/rc_memory_safety.rs`).
+- **Host memory exhaustion:** `var_dump()`, `print_r()`, and `var_export()` of objects or arrays that contain themselves recursed without end and grew their output far beyond `memory_limit`. They now print `*RECURSION*`, stop at the memory limit, and match PHP's visibility labels. As a second line of defence, the allocator refuses to grow past four times the memory limit plus 64 MiB. Cyclic interface declarations and comparisons of cyclic values also end with an error instead of looping (`tests/rc_memory_safety.rs`).
 - A SQLite lock wait could end up to a millisecond before the elapsed-time deadline and throw a catchable `database is locked` exception instead of the time-limit error.
 - Object handles (`#1`) are reused as in PHP, and closures are named `{closure:function():line}`.
 - Very long operator chains no longer overflow the native stack.

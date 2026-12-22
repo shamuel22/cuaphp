@@ -1,0 +1,15 @@
+[5:ONE][8:THREE]
+abcdef
+string(1) "y"
+string(1) "x"
+int(0)
+bool(false)
+kept
+fixed
+Notice: ob_end_clean(): Failed to discard buffer of default output handler (0) in %DIR%/output_buffers.php on line 6
+bool(false)
+Array
+(
+    [0] => default output handler
+)
+unfinished

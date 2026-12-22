@@ -95,17 +95,19 @@ const FILE_APPEND: i64 = 8;
 
 /// What a stream reads from and writes to.
 #[derive(Debug)]
-enum Backend {
+pub(crate) enum Backend {
     File(File),
     Memory(io::Cursor<Vec<u8>>),
     /// The script's output (`php://output`) or the process's stdout.
     Output,
     Stderr,
+    /// Names in a directory, and how many have been read.
+    Dir(Vec<Vec<u8>>, usize),
 }
 
 #[derive(Debug)]
 pub(crate) struct Stream {
-    backend: Backend,
+    pub(crate) backend: Backend,
     readable: bool,
     writable: bool,
     append: bool,
@@ -118,7 +120,7 @@ pub(crate) struct Stream {
 const READ_CHUNK: usize = 8192;
 
 impl Stream {
-    fn new(backend: Backend, readable: bool, writable: bool) -> Self {
+    pub(crate) fn new(backend: Backend, readable: bool, writable: bool) -> Self {
         Self {
             backend,
             readable,
@@ -141,7 +143,7 @@ impl Stream {
         let res = match &mut self.backend {
             Backend::File(f) => f.read(&mut self.buf[start..]),
             Backend::Memory(m) => m.read(&mut self.buf[start..]),
-            Backend::Output | Backend::Stderr => Ok(0),
+            Backend::Output | Backend::Stderr | Backend::Dir(..) => Ok(0),
         };
         let n = *res.as_ref().unwrap_or(&0);
         self.buf.truncate(start + n);
@@ -150,6 +152,21 @@ impl Stream {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// The rest of the current line with its end; empty at the end of the file.
+    pub(crate) fn line(&mut self) -> Vec<u8> {
+        let mut scanned = 0;
+        loop {
+            let window = &self.buf[self.pos..];
+            if let Some(i) = window[scanned..].iter().position(|b| *b == b'\n') {
+                return self.take(scanned + i + 1);
+            }
+            scanned = window.len();
+            if !matches!(self.fill(), Ok(true)) {
+                return self.take(usize::MAX);
+            }
+        }
     }
 
     fn available(&self) -> usize {
@@ -479,7 +496,7 @@ impl Vm {
 }
 
 /// Take the stream out of the table for the duration of `op`, so `op` can use the VM.
-fn with_stream<T>(
+pub(crate) fn with_stream<T>(
     vm: &mut Vm,
     c: &mut Call,
     op: impl FnOnce(&mut Vm, &mut Call, &mut Stream) -> Result<T, Fail>,
@@ -623,6 +640,7 @@ fn fwrite(vm: &mut Vm, c: &mut Call) -> NativeResult {
             }
             Backend::Output => vm.write_output(&data, c.host),
             Backend::Stderr => c.host.write_stderr(&data),
+            Backend::Dir(..) => Err(io::ErrorKind::Unsupported.into()),
         };
         Ok(match res {
             Ok(()) => Value::Int(data.len() as i64),
@@ -740,7 +758,7 @@ fn get_resource_id(vm: &mut Vm, c: &mut Call) -> NativeResult {
 }
 
 /// Check a path before a metadata operation, warning when the profile denies it.
-fn permitted(vm: &mut Vm, c: &mut Call, path: &str, write: bool) -> bool {
+pub(crate) fn permitted(vm: &mut Vm, c: &mut Call, path: &str, write: bool) -> bool {
     match vm.caps.check_path(Path::new(path), write) {
         Ok(()) => true,
         Err(e) => {
@@ -803,7 +821,7 @@ fn is_writable(vm: &mut Vm, c: &mut Call) -> NativeResult {
 }
 
 /// Run a filesystem change, warning `func(path): reason` on failure.
-fn change(
+pub(crate) fn change(
     vm: &mut Vm,
     c: &mut Call,
     paths: &[&str],

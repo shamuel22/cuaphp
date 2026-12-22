@@ -566,4 +566,19 @@ try {{
         out,
         "req:42\nca:tls_ok\nfull:phpx_tls\nca_rejected:08006\npw_rejected:28P01\n"
     );
+
+    // The elapsed-time limit also ends a wait for a reply inside TLS.
+    let started = Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+        .args(["--max-wall-time=1", "-r"])
+        .arg(format!(
+            "$p = new PDO('pgsql:host=127.0.0.1;port={port};dbname=postgres;sslmode=require', 'phpx_tls', 's3cr3t_scram_pass');
+             echo 'connected'; $p->query('SELECT pg_sleep(30)'); echo 'after';"
+        ))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.stdout, b"connected", "{stderr}");
+    assert!(stderr.contains("Maximum wall-clock time"), "{stderr}");
+    assert!(started.elapsed() < Duration::from_secs(10));
 }

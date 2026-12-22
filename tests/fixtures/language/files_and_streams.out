@@ -1,0 +1,36 @@
+["id","name"]
+["1","Ann \"A\""]
+["2","two\nlines"]
+[null]
+["3","x;y"]
+27
+19
+"a b","c""d","e,f",,,1.5,1
+plain,"tab	","nl
+"
+Array
+(
+    [0] => a.csv
+    [1] => out.csv
+)
+array(0) {
+}
+bool(true)
+bool(false)
+. .. a.csv b.txt out.csv
+100600 43 dir
+bool(true)
+string(5) "b.txt"
+bool(false)
+Array
+(
+    [dirname] => /x
+    [basename] => y.tar.gz
+    [extension] => gz
+    [filename] => y.tar
+)
+
+bool(true)
+int(26)
+bool(false)
+bool(true)

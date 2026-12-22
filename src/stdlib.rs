@@ -16,10 +16,8 @@ pub(crate) enum BuiltinOutcome {
     Undefined,
 }
 
-/// Largest single string a built-in may produce from script-controlled sizes.
-const MAX_BUILTIN_STRING: usize = 64 * 1024 * 1024;
 /// Longest string built when there is no memory limit.
-const MAX_UNLIMITED_STRING: usize = 1 << 31;
+pub(crate) const MAX_UNLIMITED_STRING: usize = 1 << 31;
 
 impl Vm {
     pub(crate) fn try_construct_builtin_object(
@@ -1218,9 +1216,6 @@ impl Vm {
         if let Some(res) = self.try_invoke_date_builtin(lower, spec, frames) {
             return Ok(Some(res));
         }
-        if let Some(res) = self.try_invoke_pcre_builtin(lower, spec, frames, host)? {
-            return Ok(Some(res));
-        }
         if let Some(res) = self.try_invoke_text_and_misc_builtin(lower, spec, frames, host)? {
             return Ok(Some(res));
         }
@@ -1337,60 +1332,6 @@ impl Vm {
             )))),
 
             // --- String Functions ---
-            b"explode" => {
-                let delim = self.arg_bytes(spec, frames, 0);
-                let subject = self.arg_bytes(spec, frames, 1);
-                let mut arr = PhpArray::new();
-                if delim.is_empty() {
-                    return Ok(Some(BuiltinOutcome::Throw(self.alloc_exc(
-                        b"ValueError",
-                        "explode(): Argument #1 ($separator) must not be empty".to_string(),
-                        unit_id,
-                        line,
-                    ))));
-                }
-                let mut start = 0;
-                let mut i = 0;
-                while i + delim.len() <= subject.len() {
-                    if &subject[i..i + delim.len()] == delim.as_slice() {
-                        arr.push(Value::Bytes(subject[start..i].to_vec()));
-                        i += delim.len();
-                        start = i;
-                    } else {
-                        i += 1;
-                    }
-                }
-                arr.push(Value::Bytes(subject[start..].to_vec()));
-                Ok(Some(BuiltinOutcome::Value(Value::Array(
-                    self.heap.alloc_array(arr),
-                ))))
-            }
-            b"implode" | b"join" => {
-                let (sep, arr_arg_idx) = if spec.args.len() == 1 {
-                    (Vec::new(), 0)
-                } else {
-                    (self.arg_bytes(spec, frames, 0), 1)
-                };
-                let arr_val = spec
-                    .args
-                    .get(arr_arg_idx)
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let mut out = Vec::new();
-                if let Value::Array(id) = arr_val {
-                    let mut first = true;
-                    for (_, v) in self.heap.array(id).raw_entries().iter().flatten() {
-                        if !first {
-                            out.extend_from_slice(&sep);
-                        }
-                        first = false;
-                        out.extend_from_slice(&v.to_echo_bytes(&self.heap));
-                    }
-                    self.heap.release_array(id);
-                } else {
-                    self.heap.release_value(&arr_val);
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(out))))
-            }
             b"strtolower" => {
                 let s = self.arg_bytes(spec, frames, 0);
                 Ok(Some(BuiltinOutcome::Value(Value::Bytes(
@@ -1410,69 +1351,8 @@ impl Vm {
                     hay.ends_with(&needle),
                 ))))
             }
-            b"strpos" => {
-                let hay = self.arg_bytes(spec, frames, 0);
-                let needle = self.arg_bytes(spec, frames, 1);
-                let offset = self.arg_int(spec, frames, 2, 0).max(0) as usize;
-                if needle.is_empty() {
-                    return Ok(Some(BuiltinOutcome::Value(Value::Int(
-                        offset.min(hay.len()) as i64,
-                    ))));
-                }
-                let found = hay
-                    .get(offset..)
-                    .and_then(|sub| {
-                        sub.windows(needle.len())
-                            .position(|w| w == needle.as_slice())
-                    })
-                    .map(|p| (p + offset) as i64);
-                Ok(Some(BuiltinOutcome::Value(
-                    found.map_or(Value::Bool(false), Value::Int),
-                )))
-            }
-            b"str_repeat" => {
-                let s = self.arg_bytes(spec, frames, 0);
-                let times = self.arg_int(spec, frames, 1, 0).max(0) as usize;
-                let len = s.len().saturating_mul(times);
-                self.reserve_memory(frames, len)?;
-                if len > MAX_UNLIMITED_STRING {
-                    // Without a memory limit.
-                    return Err(self.limit_error(frames, crate::budget::LimitKind::Memory, len));
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(s.repeat(times)))))
-            }
-            b"sprintf" => {
-                let fmt = self.arg_bytes(spec, frames, 0);
-                match format_sprintf(&fmt, spec, frames, &self.heap) {
-                    Ok(out) => Ok(Some(BuiltinOutcome::Value(Value::Bytes(out)))),
-                    Err(msg) => Ok(Some(BuiltinOutcome::Throw(self.alloc_exc(
-                        b"ValueError",
-                        msg.to_string(),
-                        unit_id,
-                        line,
-                    )))),
-                }
-            }
-            b"htmlspecialchars" => {
-                let s = self.arg_bytes(spec, frames, 0);
-                let mut out = Vec::with_capacity(s.len());
-                for b in s {
-                    match b {
-                        b'&' => out.extend_from_slice(b"&amp;"),
-                        b'<' => out.extend_from_slice(b"&lt;"),
-                        b'>' => out.extend_from_slice(b"&gt;"),
-                        b'"' => out.extend_from_slice(b"&quot;"),
-                        b'\'' => out.extend_from_slice(b"&#039;"),
-                        other => out.push(other),
-                    }
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(out))))
-            }
             b"intval" => Ok(Some(BuiltinOutcome::Value(Value::Int(
                 self.arg_int(spec, frames, 0, 0),
-            )))),
-            b"strval" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
-                self.arg_bytes(spec, frames, 0),
             )))),
             b"boolval" => {
                 let b = spec.args.first().is_some_and(|a| {
@@ -1480,101 +1360,8 @@ impl Vm {
                 });
                 Ok(Some(BuiltinOutcome::Value(Value::Bool(b))))
             }
-            b"number_format" => {
-                let n = spec.args.first().map_or(0.0, |a| {
-                    frames.last().unwrap().regs[a.reg.0 as usize].to_float(&self.heap)
-                });
-                let dec = self
-                    .arg_int(spec, frames, 1, 0)
-                    .clamp(0, MAX_FLOAT_DECIMALS) as usize;
-                let sep = |idx: usize, default: &[u8]| match spec.args.get(idx) {
-                    Some(_) => self.arg_bytes(spec, frames, idx),
-                    None => default.to_vec(),
-                };
-                let out = number_format(n, dec, &sep(2, b"."), &sep(3, b","));
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(out))))
-            }
 
             // --- Array Functions ---
-            b"array_keys" => {
-                let arr_val = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let mut out = PhpArray::new();
-                if let Value::Array(id) = arr_val {
-                    for (k, _) in self.heap.array(id).raw_entries().iter().flatten() {
-                        out.push(k.to_value());
-                    }
-                    self.heap.release_array(id);
-                } else {
-                    self.heap.release_value(&arr_val);
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Array(
-                    self.heap.alloc_array(out),
-                ))))
-            }
-            b"array_values" => {
-                let arr_val = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let mut out = PhpArray::new();
-                if let Value::Array(id) = arr_val {
-                    let vals: Vec<Value> = self
-                        .heap
-                        .array(id)
-                        .raw_entries()
-                        .iter()
-                        .flatten()
-                        .map(|(_, v)| v.clone())
-                        .collect();
-                    for v in vals {
-                        out.push(self.heap.clone_deref(&v));
-                    }
-                    self.heap.release_array(id);
-                } else {
-                    self.heap.release_value(&arr_val);
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Array(
-                    self.heap.alloc_array(out),
-                ))))
-            }
-            b"array_merge" => {
-                let mut out = PhpArray::new();
-                for a in &spec.args {
-                    let av = self.read_deref(frames, a.reg);
-                    if let Value::Array(id) = av {
-                        let entries: Vec<(ArrayKey, Value)> = self
-                            .heap
-                            .array(id)
-                            .raw_entries()
-                            .iter()
-                            .flatten()
-                            .cloned()
-                            .collect();
-                        for (k, v) in entries {
-                            let cv = self.heap.clone_deref(&v);
-                            match k {
-                                ArrayKey::Int(_) => {
-                                    out.push(cv);
-                                }
-                                ArrayKey::Bytes(_) => {
-                                    if let Some(old) = out.insert(k, cv) {
-                                        self.heap.release_value(&old);
-                                    }
-                                }
-                            }
-                        }
-                        self.heap.release_array(id);
-                    } else {
-                        self.heap.release_value(&av);
-                    }
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Array(
-                    self.heap.alloc_array(out),
-                ))))
-            }
             b"array_is_list" => {
                 let av = spec
                     .args
@@ -1622,209 +1409,6 @@ impl Vm {
                 self.heap.release_value(&needle);
                 Ok(Some(BuiltinOutcome::Value(Value::Bool(found))))
             }
-            b"array_map" => {
-                let cb = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let arr_val = spec
-                    .args
-                    .get(1)
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let mut out = PhpArray::new();
-                if let Value::Array(id) = arr_val {
-                    let entries: Vec<(ArrayKey, Value)> = self
-                        .heap
-                        .array(id)
-                        .raw_entries()
-                        .iter()
-                        .flatten()
-                        .cloned()
-                        .collect();
-                    self.heap.release_array(id);
-                    for (k, v) in entries {
-                        self.heap.retain_value(&cb);
-                        let arg_v = self.heap.clone_deref(&v);
-                        let mapped = self.invoke_callable_returning_value(
-                            frames,
-                            cb.clone(),
-                            vec![arg_v],
-                            host,
-                        )?;
-                        out.insert(k, mapped);
-                    }
-                } else {
-                    self.heap.release_value(&arr_val);
-                }
-                self.heap.release_value(&cb);
-                Ok(Some(BuiltinOutcome::Value(Value::Array(
-                    self.heap.alloc_array(out),
-                ))))
-            }
-            b"array_filter" => {
-                let arr_val = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let cb_opt = spec.args.get(1).map(|a| self.read_deref(frames, a.reg));
-                let mut out = PhpArray::new();
-                if let Value::Array(id) = arr_val {
-                    let entries: Vec<(ArrayKey, Value)> = self
-                        .heap
-                        .array(id)
-                        .raw_entries()
-                        .iter()
-                        .flatten()
-                        .cloned()
-                        .collect();
-                    self.heap.release_array(id);
-                    for (k, v) in entries {
-                        let keep = if let Some(cb) = &cb_opt {
-                            self.heap.retain_value(cb);
-                            let arg_v = self.heap.clone_deref(&v);
-                            let res = self.invoke_callable_returning_value(
-                                frames,
-                                cb.clone(),
-                                vec![arg_v],
-                                host,
-                            )?;
-                            let b = res.to_bool(&self.heap);
-                            self.heap.release_value(&res);
-                            b
-                        } else {
-                            v.to_bool(&self.heap)
-                        };
-                        if keep {
-                            let cv = self.heap.clone_deref(&v);
-                            out.insert(k, cv);
-                        }
-                    }
-                } else {
-                    self.heap.release_value(&arr_val);
-                }
-                if let Some(cb) = cb_opt {
-                    self.heap.release_value(&cb);
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Array(
-                    self.heap.alloc_array(out),
-                ))))
-            }
-            b"array_slice" => {
-                let arr_val = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let offset = self.arg_int(spec, frames, 1, 0);
-                let len_opt = spec
-                    .args
-                    .get(2)
-                    .map(|a| frames.last().unwrap().regs[a.reg.0 as usize].to_int(&self.heap));
-                let mut out = PhpArray::new();
-                if let Value::Array(id) = arr_val {
-                    let entries: Vec<(ArrayKey, Value)> = self
-                        .heap
-                        .array(id)
-                        .raw_entries()
-                        .iter()
-                        .flatten()
-                        .cloned()
-                        .collect();
-                    let n = entries.len() as i64;
-                    let start = if offset < 0 {
-                        (n + offset).max(0) as usize
-                    } else {
-                        (offset as usize).min(entries.len())
-                    };
-                    let end = match len_opt {
-                        None => entries.len(),
-                        Some(l) if l < 0 => (n + l).max(start as i64) as usize,
-                        Some(l) => (start + l as usize).min(entries.len()),
-                    };
-                    for (k, v) in &entries[start..end] {
-                        let cv = self.heap.clone_deref(v);
-                        match k {
-                            ArrayKey::Int(_) => {
-                                out.push(cv);
-                            }
-                            ArrayKey::Bytes(_) => {
-                                out.insert(k.clone(), cv);
-                            }
-                        }
-                    }
-                    self.heap.release_array(id);
-                } else {
-                    self.heap.release_value(&arr_val);
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Array(
-                    self.heap.alloc_array(out),
-                ))))
-            }
-            b"array_push" => {
-                if let Some(first) = spec.args.first()
-                    && let Some(slot) = first.ref_slot
-                {
-                    let id = self.separate_var_array_clean(frames, slot);
-                    for a in spec.args.iter().skip(1) {
-                        let v = self.read_deref(frames, a.reg);
-                        self.heap.array_mut(id).push(v);
-                    }
-                    return Ok(Some(BuiltinOutcome::Value(Value::Int(
-                        self.heap.array(id).len() as i64,
-                    ))));
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Int(0))))
-            }
-            b"array_pop" => {
-                if let Some(first) = spec.args.first()
-                    && let Some(slot) = first.ref_slot
-                {
-                    let id = self.separate_var_array_clean(frames, slot);
-                    let last_key = self
-                        .heap
-                        .array(id)
-                        .raw_entries()
-                        .iter()
-                        .rev()
-                        .flatten()
-                        .next()
-                        .map(|(k, _)| k.clone());
-                    let popped = last_key
-                        .and_then(|k| self.heap.array_mut(id).remove(&k))
-                        .unwrap_or(Value::Null);
-                    return Ok(Some(BuiltinOutcome::Value(popped)));
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Null)))
-            }
-            b"range" => {
-                let start = self.arg_int(spec, frames, 0, 0);
-                let end = self.arg_int(spec, frames, 1, 0);
-                let step = self.arg_int(spec, frames, 2, 1).unsigned_abs().max(1);
-                let count = (end.abs_diff(start) / step).saturating_add(1);
-                if count > 1_000_000 {
-                    return Ok(Some(BuiltinOutcome::Throw(
-                        self.alloc_exc(
-                            b"ValueError",
-                            "range(): Requested range exceeds 1,000,000 element safety limit"
-                                .to_string(),
-                            unit_id,
-                            line,
-                        ),
-                    )));
-                }
-                let mut out = PhpArray::new();
-                for i in 0..count as i64 {
-                    // `i * step` never exceeds the distance between the bounds.
-                    let offset = i.wrapping_mul(step as i64);
-                    out.push(Value::Int(if start <= end {
-                        start.wrapping_add(offset)
-                    } else {
-                        start.wrapping_sub(offset)
-                    }));
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Array(
-                    self.heap.alloc_array(out),
-                ))))
-            }
 
             // --- Introspection & Runtime ---
             b"get_class" => {
@@ -1838,48 +1422,6 @@ impl Vm {
                 };
                 self.heap.release_value(&v);
                 Ok(Some(BuiltinOutcome::Value(res)))
-            }
-            b"method_exists" => {
-                let target = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let mname = self.arg_bytes(spec, frames, 1);
-                let ml: Vec<u8> = mname.iter().map(u8::to_ascii_lowercase).collect();
-                let cname = match &target {
-                    Value::Object(oid) => Some(self.heap.object(*oid).class_name.clone()),
-                    Value::Bytes(b) => Some(b.clone()),
-                    _ => None,
-                };
-                self.heap.release_value(&target);
-                let exists = cname.is_some_and(|c| {
-                    self.classes
-                        .get(&normalize_class_name(&c))
-                        .is_some_and(|def| def.methods.contains_key(&ml))
-                });
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(exists))))
-            }
-            b"property_exists" => {
-                let target = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let pname = self.arg_bytes(spec, frames, 1);
-                let exists = match &target {
-                    Value::Object(oid) => {
-                        let obj = self.heap.object(*oid);
-                        obj.props.contains_key(&pname)
-                            || self
-                                .find_prop_def(&normalize_class_name(&obj.class_name), &pname)
-                                .is_some()
-                    }
-                    Value::Bytes(b) => self
-                        .find_prop_def(&normalize_class_name(b), &pname)
-                        .is_some(),
-                    _ => false,
-                };
-                self.heap.release_value(&target);
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(exists))))
             }
             b"enum_exists" => {
                 let cname = self.arg_bytes(spec, frames, 0);
@@ -1977,22 +1519,6 @@ impl Vm {
                     .cloned()
                     .unwrap_or_else(|| Value::Bytes(b"cli".to_vec())),
             ))),
-            b"abs" => {
-                let v = spec
-                    .args
-                    .first()
-                    .map_or(Value::Int(0), |a| self.read_deref(frames, a.reg));
-                let out = match v {
-                    Value::Int(n) => Value::Int(n.abs()),
-                    Value::Float(f) => Value::Float(f.abs()),
-                    other => {
-                        let n = other.to_int(&self.heap);
-                        self.heap.release_value(&other);
-                        Value::Int(n.abs())
-                    }
-                };
-                Ok(Some(BuiltinOutcome::Value(out)))
-            }
             b"max" => {
                 let mut best: Option<Value> = None;
                 for a in &spec.args {
@@ -2362,30 +1888,16 @@ impl Vm {
 /// Signatures of the functions `dispatch_builtin` and its helpers implement, sorted by name.
 #[rustfmt::skip]
 pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
-    "abs(int|float $num)",
-    "array_filter(array $array, ?callable $callback = ?, int $mode = ?)",
     "array_is_list(array $array)",
-    "array_key_exists(mixed $key, array $array)",
-    "array_keys(array $array, mixed $filter_value = ?, bool $strict = ?)",
-    "array_map(?callable $callback, array $array, array ...$arrays)",
-    "array_merge(array ...$arrays)",
-    "array_pop(array &$array)",
-    "array_push(array &$array, mixed ...$values)",
-    "array_reverse(array $array, bool $preserve_keys = ?)",
     "array_search(mixed $needle, array $haystack, bool $strict = ?)",
-    "array_slice(array $array, int $offset, ?int $length = ?, bool $preserve_keys = ?)",
-    "array_values(array $array)",
-    "base64_decode(string $string, bool $strict = ?)",
     "base64_encode(string $string)",
     "basename(string $path, string $suffix = ?)",
     "bin2hex(string $string)",
     "boolval(mixed $value)",
     "call_user_func(callable $callback, mixed ...$args)",
     "call_user_func_array(callable $callback, array $args)",
-    "chr(int $codepoint)",
     "class_alias(string $class, string $alias, bool $autoload = ?)",
     "class_exists(string $class, bool $autoload = ?)",
-    "count(Countable|array $value, int $mode = ?)",
     "crc32(string $string)",
     "ctype_alnum(mixed $text)",
     "ctype_alpha(mixed $text)",
@@ -2401,11 +1913,8 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "date(string $format, ?int $timestamp = ?)",
     "date_default_timezone_get()",
     "date_default_timezone_set(string $timezoneId)",
-    "define(string $constant_name, mixed $value, bool $case_insensitive = ?)",
     "defined(string $constant_name)",
-    "dirname(string $path, int $levels = ?)",
     "enum_exists(string $enum, bool $autoload = ?)",
-    "explode(string $separator, string $string, int $limit = ?)",
     "extension_loaded(string $extension)",
     "filter_var(mixed $value, int $filter = ?, array|int $options = ?)",
     "function_exists(string $function)",
@@ -2429,11 +1938,8 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "header(string $header, bool $replace = ?, int $response_code = ?)",
     "headers_list()",
     "headers_sent(mixed &$filename = ?, mixed &$line = ?)",
-    "hex2bin(string $string)",
     "hrtime(bool $as_number = ?)",
-    "htmlspecialchars(string $string, int $flags = ?, ?string $encoding = ?, bool $double_encode = ?)",
     "http_response_code(int $response_code = ?)",
-    "implode(array|string $separator, ?array $array = ?)",
     "in_array(mixed $needle, array $haystack, bool $strict = ?)",
     "interface_exists(string $interface, bool $autoload = ?)",
     "intval(mixed $value, int $base = ?)",
@@ -2445,12 +1951,10 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "is_numeric(mixed $value)",
     "is_object(mixed $value)",
     "is_string(mixed $value)",
-    "join(array|string $separator, ?array $array = ?)",
     "json_decode(string $json, ?bool $associative = ?, int $depth = ?, int $flags = ?)",
     "json_encode(mixed $value, int $flags = ?, int $depth = ?)",
     "json_last_error()",
     "json_last_error_msg()",
-    "ltrim(string $string, string $characters = ?)",
     "max(mixed $value, mixed ...$values)",
     "mb_check_encoding(array|string|null $value = ?, ?string $encoding = ?)",
     "mb_chr(int $codepoint, ?string $encoding = ?)",
@@ -2467,67 +1971,37 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "mb_strtoupper(string $string, ?string $encoding = ?)",
     "mb_substr(string $string, int $start, ?int $length = ?, ?string $encoding = ?)",
     "md5(string $string, bool $binary = ?)",
-    "method_exists(mixed $object_or_class, string $method)",
     "microtime(bool $as_float = ?)",
     "mime_content_type(mixed $filename)",
     "min(mixed $value, mixed ...$values)",
     "mktime(int $hour, ?int $minute = ?, ?int $second = ?, ?int $month = ?, ?int $day = ?, ?int $year = ?)",
-    "number_format(float $num, int $decimals = ?, ?string $decimal_separator = ?, ?string $thousands_separator = ',')",
-    "ob_end_clean()",
-    "ob_end_flush()",
-    "ob_flush()",
-    "ob_get_clean()",
-    "ob_get_contents()",
-    "ob_get_level()",
-    "ob_start(mixed $callback = ?, int $chunk_size = ?, int $flags = ?)",
     "openssl_digest(string $data, string $digest_algo, bool $binary = ?)",
     "openssl_random_pseudo_bytes(int $length, mixed &$strong_result = ?)",
-    "ord(string $character)",
     "php_sapi_name()",
     "php_uname(string $mode = ?)",
     "phpinfo(int $flags = ?)",
     "phpversion(?string $extension = ?)",
-    "preg_grep(string $pattern, array $array, int $flags = ?)",
-    "preg_last_error()",
-    "preg_last_error_msg()",
-    "preg_match(string $pattern, string $subject, mixed &$matches = ?, int $flags = ?, int $offset = ?)",
-    "preg_match_all(string $pattern, string $subject, mixed &$matches = ?, int $flags = ?, int $offset = ?)",
-    "preg_quote(string $str, ?string $delimiter = ?)",
-    "preg_replace(array|string $pattern, array|string $replacement, array|string $subject, int $limit = ?, mixed &$count = ?)",
-    "preg_replace_callback(array|string $pattern, callable $callback, array|string $subject, int $limit = ?, mixed &$count = ?, int $flags = ?)",
-    "preg_split(string $pattern, string $subject, int $limit = ?, int $flags = ?)",
-    "property_exists(mixed $object_or_class, string $property)",
     "random_bytes(int $length)",
     "random_int(int $min, int $max)",
-    "range(string|int|float $start, string|int|float $end, int|float $step = ?)",
     "register_shutdown_function(callable $callback, mixed ...$args)",
-    "rtrim(string $string, string $characters = ?)",
     "session_destroy()",
     "session_id(?string $id = ?)",
     "session_start(array $options = ?)",
     "setcookie(string $name, string $value = ?, array|int $expires_or_options = ?, string $path = ?, string $domain = ?, bool $secure = ?, bool $httponly = ?)",
     "sha1(string $string, bool $binary = ?)",
-    "spl_autoload_register(?callable $callback = ?, bool $throw = ?, bool $prepend = ?)",
     "spl_object_hash(object $object)",
     "spl_object_id(object $object)",
-    "sprintf(string $format, mixed ...$values)",
     "str_contains(string $haystack, string $needle)",
     "str_ends_with(string $haystack, string $needle)",
-    "str_repeat(string $string, int $times)",
     "str_starts_with(string $haystack, string $needle)",
     "strlen(string $string)",
-    "strncmp(string $string1, string $string2, int $length)",
-    "strpos(string $haystack, string $needle, int $offset = ?)",
     "strtolower(string $string)",
     "strtotime(string $datetime, ?int $baseTimestamp = ?)",
     "strtoupper(string $string)",
-    "strval(mixed $value)",
-    "substr(string $string, int $offset, ?int $length = ?)",
     "sys_get_temp_dir()",
     "time()",
     "token_get_all(string $code, int $flags = ?)",
     "token_name(int $id)",
-    "trim(string $string, string $characters = ?)",
     "version_compare(string $version1, string $version2, ?string $operator = ?)",
     "zend_version()",
 ];
@@ -2544,9 +2018,6 @@ pub fn builtin_function_names() -> Vec<&'static str> {
     all
 }
 
-/// Digits after which PHP stops honouring a requested float precision.
-const MAX_FLOAT_DECIMALS: i64 = 53;
-
 /// `rawurlencode()` (RFC 3986), as applied to cookie values.
 fn url_encode(raw: &[u8]) -> String {
     let mut out = String::with_capacity(raw.len());
@@ -2558,121 +2029,4 @@ fn url_encode(raw: &[u8]) -> String {
         }
     }
     out
-}
-
-/// `number_format()`: round half away from zero and group the integer digits.
-fn number_format(n: f64, dec: usize, point: &[u8], thousands: &[u8]) -> Vec<u8> {
-    let scale = 10f64.powi(dec as i32);
-    let scaled = (n * scale).round();
-    // Beyond 2^53 there is no fraction left to round.
-    let rounded = if scaled.abs() < 9_007_199_254_740_992.0 {
-        scaled / scale
-    } else {
-        n
-    };
-    let digits = format!("{:.dec$}", rounded.abs());
-    let (int, frac) = digits.split_once('.').unwrap_or((&digits, ""));
-    let mut out = Vec::with_capacity(digits.len() + digits.len() / 3 + 1);
-    if rounded < 0.0 {
-        out.push(b'-');
-    }
-    if !rounded.is_finite() {
-        out.extend_from_slice(int.to_ascii_lowercase().as_bytes());
-        return out;
-    }
-    for (i, d) in int.bytes().enumerate() {
-        if i > 0 && (int.len() - i).is_multiple_of(3) {
-            out.extend_from_slice(thousands);
-        }
-        out.push(d);
-    }
-    if !frac.is_empty() {
-        out.extend_from_slice(point);
-        out.extend_from_slice(frac.as_bytes());
-    }
-    out
-}
-
-fn format_sprintf(
-    fmt: &[u8],
-    spec: &CallSpec,
-    frames: &[CallFrame],
-    heap: &crate::heap::Heap,
-) -> Result<Vec<u8>, &'static str> {
-    let mut out = Vec::with_capacity(fmt.len());
-    let mut i = 0;
-    let mut arg_idx = 1usize;
-    while i < fmt.len() {
-        if fmt[i] == b'%' && i + 1 < fmt.len() {
-            i += 1;
-            if fmt[i] == b'%' {
-                out.push(b'%');
-                i += 1;
-                continue;
-            }
-            // Optional zero-pad/width/precision (e.g., `%02d`, `%.2f`)
-            let mut pad_char = b' ';
-            if fmt[i] == b'0' {
-                pad_char = b'0';
-                i += 1;
-            }
-            let mut width: usize = 0;
-            while i < fmt.len() && fmt[i].is_ascii_digit() {
-                width = width
-                    .saturating_mul(10)
-                    .saturating_add((fmt[i] - b'0') as usize);
-                i += 1;
-            }
-            if width >= i32::MAX as usize {
-                return Err("Width must be greater than zero and less than 2147483647");
-            }
-            let mut prec: Option<usize> = None;
-            if i < fmt.len() && fmt[i] == b'.' {
-                i += 1;
-                let mut p = 0usize;
-                while i < fmt.len() && fmt[i].is_ascii_digit() {
-                    p = p
-                        .saturating_mul(10)
-                        .saturating_add((fmt[i] - b'0') as usize);
-                    i += 1;
-                }
-                prec = Some(p);
-            }
-            if i >= fmt.len() {
-                break;
-            }
-            let conv = fmt[i];
-            i += 1;
-            let val = spec
-                .args
-                .get(arg_idx)
-                .map(|a| &frames.last().unwrap().regs[a.reg.0 as usize]);
-            arg_idx += 1;
-            let formatted = match conv {
-                b's' => val.map_or_else(Vec::new, |v| v.to_echo_bytes(heap)),
-                b'd' | b'i' => val.map_or(0, |v| v.to_int(heap)).to_string().into_bytes(),
-                b'f' | b'F' => {
-                    let f = val.map_or(0.0, |v| v.to_float(heap));
-                    let p = prec.unwrap_or(6).min(MAX_FLOAT_DECIMALS as usize);
-                    format!("{f:.p$}").into_bytes()
-                }
-                b'x' => format!("{:x}", val.map_or(0, |v| v.to_int(heap))).into_bytes(),
-                b'X' => format!("{:X}", val.map_or(0, |v| v.to_int(heap))).into_bytes(),
-                _ => vec![b'%', conv],
-            };
-            if out.len().saturating_add(width.max(formatted.len())) > MAX_BUILTIN_STRING {
-                return Err("sprintf(): Result exceeds maximum 64 MiB safety limit");
-            }
-            if formatted.len() < width {
-                for _ in 0..(width - formatted.len()) {
-                    out.push(pad_char);
-                }
-            }
-            out.extend_from_slice(&formatted);
-        } else {
-            out.push(fmt[i]);
-            i += 1;
-        }
-    }
-    Ok(out)
 }

@@ -128,6 +128,8 @@ pub struct PhpArray {
     index: KeyIndex,
     next_int_key: i64,
     len: usize,
+    /// Position of the element `current()` returns, or of the first one after it.
+    cursor: usize,
 }
 
 impl Default for PhpArray {
@@ -143,6 +145,7 @@ impl PhpArray {
             index: KeyIndex::List,
             next_int_key: i64::MIN,
             len: 0,
+            cursor: 0,
         }
     }
 
@@ -222,6 +225,57 @@ impl PhpArray {
         self.entries.push(Some((key, val)));
         self.len += 1;
         None
+    }
+
+    /// Remove the last element. Its key is free for `push` again.
+    pub fn pop(&mut self) -> Option<Value> {
+        while matches!(self.entries.last(), Some(None)) {
+            self.entries.pop();
+        }
+        let (key, val) = self.entries.pop()??;
+        if let KeyIndex::Hash(index) = &mut self.index {
+            index.remove(&key);
+        }
+        self.len -= 1;
+        if let ArrayKey::Int(k) = key
+            && k.checked_add(1) == Some(self.next_int_key)
+        {
+            self.next_int_key = k;
+        }
+        Some(val)
+    }
+
+    /// Element the internal pointer is at.
+    pub fn current(&self) -> Option<&(ArrayKey, Value)> {
+        self.entries.get(self.cursor..)?.iter().flatten().next()
+    }
+
+    fn current_position(&self) -> Option<usize> {
+        let rest = self.entries.get(self.cursor..)?;
+        Some(self.cursor + rest.iter().position(Option::is_some)?)
+    }
+
+    /// Move the internal pointer to the next element.
+    pub fn advance(&mut self) {
+        self.cursor = self
+            .current_position()
+            .map_or(self.entries.len(), |at| at + 1);
+    }
+
+    /// Move the internal pointer to the previous element, or past the end if there is none.
+    pub fn step_back(&mut self) {
+        let before = self.current_position().unwrap_or(0);
+        let previous = self.entries[..before].iter().rposition(Option::is_some);
+        self.cursor = previous.unwrap_or(self.entries.len());
+    }
+
+    pub fn rewind(&mut self) {
+        self.cursor = 0;
+    }
+
+    /// Move the internal pointer to the last element.
+    pub fn wind(&mut self) {
+        self.cursor = self.entries.iter().rposition(Option::is_some).unwrap_or(0);
     }
 
     /// Whether `push` has a key left to use.

@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use crate::bytecode::ClassKind;
 use crate::heap::{ArrayKey, PhpArray};
 use crate::ini::IniSettings;
 use crate::native::{Call, NativeDecl, NativeResult, array_value, string};
@@ -69,6 +70,106 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
         for cb in vm.autoloaders.clone() {
             vm.heap.retain_value(&cb);
             out.push(cb);
+        }
+        Ok(array_value(vm, out))
+    }),
+    (
+        "spl_autoload_register(?callable $callback = null, bool $throw = true, bool $prepend = false)",
+        autoload_register,
+    ),
+    (
+        "spl_autoload_unregister(callable $callback)",
+        autoload_unregister,
+    ),
+    ("get_declared_classes()", |vm, _| {
+        Ok(declared(vm, |k| {
+            !matches!(k, ClassKind::Interface | ClassKind::Trait)
+        }))
+    }),
+    ("get_declared_interfaces()", |vm, _| {
+        Ok(declared(vm, |k| k == ClassKind::Interface))
+    }),
+    ("get_declared_traits()", |vm, _| {
+        Ok(declared(vm, |k| k == ClassKind::Trait))
+    }),
+    (
+        "json_validate(string $json, int $depth = 512, int $flags = 0)",
+        json_validate,
+    ),
+    (
+        "getopt(string $short_options, array $long_options = [], mixed &$rest_index = null)",
+        getopt,
+    ),
+    ("getdate(?int $timestamp = null)", getdate),
+    ("checkdate(int $month, int $day, int $year)", checkdate),
+    ("idate(string $format, ?int $timestamp = null)", |vm, c| {
+        if c.bytes(0).len() != 1 {
+            return Err(c.value_error(vm, 0, "format", "must be one character"));
+        }
+        if !b"BdhHiILmNosStUwWyYzZ".contains(&c.bytes(0)[0]) {
+            return Err(c.value_error(vm, 0, "format", "must be a valid date format token"));
+        }
+        let args = c
+            .args
+            .iter()
+            .filter(|v| !matches!(v, Value::Undefined | Value::Null));
+        let args = args.cloned().collect();
+        let v = c.invoke(vm, &string("date"), args)?;
+        Ok(Value::Int(v.to_int(&vm.heap)))
+    }),
+    (
+        "parse_ini_string(string $ini_string, bool $process_sections = false, int $scanner_mode = INI_SCANNER_NORMAL)",
+        |vm, c| {
+            let text = c.text(0);
+            parse_ini(vm, c, &text)
+        },
+    ),
+    (
+        "parse_ini_file(string $filename, bool $process_sections = false, int $scanner_mode = INI_SCANNER_NORMAL)",
+        |vm, c| {
+            if c.bytes(0).is_empty() {
+                return Err(c.value_error(vm, 0, "filename", "must not be empty"));
+            }
+            match c.invoke_held(vm, "file_get_contents")? {
+                Value::Bytes(text) => parse_ini(vm, c, &String::from_utf8_lossy(&text)),
+                _ => Ok(Value::Bool(false)),
+            }
+        },
+    ),
+    ("get_include_path()", |vm, _| {
+        Ok(string(vm.ini.get("include_path").unwrap_or(".")))
+    }),
+    ("get_cfg_var(string $option)", |vm, c| {
+        let name = c.text(0);
+        let v = vm
+            .ini
+            .configured()
+            .find(|(k, _)| *k == name)
+            .map(|(_, v)| string(v));
+        Ok(v.unwrap_or(Value::Bool(false)))
+    }),
+    ("php_ini_loaded_file()", |_, _| Ok(Value::Bool(false))),
+    ("php_ini_scanned_files()", |_, _| Ok(Value::Bool(false))),
+    ("gethostname()", |_, _| {
+        let name = std::fs::read_to_string("/proc/sys/kernel/hostname");
+        Ok(name.map_or(Value::Bool(false), |n| string(n.trim())))
+    }),
+    ("getmyuid()", |_, _| {
+        Ok(Value::Int(phpx_os::effective_uid().into()))
+    }),
+    ("gettimeofday(bool $as_float = false)", |vm, c| {
+        let now = crate::ext_date::now_unix_float();
+        if c.boolean(0, false) {
+            return Ok(Value::Float(now));
+        }
+        let mut out = PhpArray::new();
+        for (k, v) in [
+            ("sec", now as i64),
+            ("usec", (now.fract() * 1e6) as i64),
+            ("minuteswest", 0),
+            ("dsttime", 0),
+        ] {
+            out.insert(ArrayKey::Bytes(k.into()), Value::Int(v));
         }
         Ok(array_value(vm, out))
     }),
@@ -359,4 +460,379 @@ fn getenv(vm: &mut Vm, c: &mut Call) -> NativeResult {
         }
     }
     Ok(array_value(vm, out))
+}
+
+fn autoload_register(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    if !c.given(0) {
+        // The default loader looks for files on the include path, which PHPX does not have.
+        return Ok(Value::Bool(true));
+    }
+    let f = c.args[0].clone();
+    if vm.autoloaders.iter().any(|a| same_callback(vm, a, &f)) {
+        return Ok(Value::Bool(true));
+    }
+    let f = std::mem::replace(&mut c.args[0], Value::Null);
+    let at = if c.boolean(2, false) {
+        0
+    } else {
+        vm.autoloaders.len()
+    };
+    vm.autoloaders.insert(at, f);
+    Ok(Value::Bool(true))
+}
+
+fn autoload_unregister(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let f = c.args[0].clone();
+    let at = vm.autoloaders.iter().position(|a| same_callback(vm, a, &f));
+    if let Some(at) = at {
+        let old = vm.autoloaders.remove(at);
+        vm.heap.release_value(&old);
+    }
+    Ok(Value::Bool(at.is_some()))
+}
+
+fn same_callback(vm: &Vm, a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Bytes(a), Value::Bytes(b)) => a.eq_ignore_ascii_case(b),
+        _ => a.php_identical(b, &vm.heap),
+    }
+}
+
+/// Names of the declared classes of some kind, in order of declaration.
+fn declared(vm: &mut Vm, wanted: fn(ClassKind) -> bool) -> Value {
+    let mut out = PhpArray::new();
+    for name in vm.declared_names(wanted) {
+        out.push(Value::Bytes(name));
+    }
+    array_value(vm, out)
+}
+
+fn json_validate(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let depth = if c.has(1) { c.int(1, 512) } else { 512 };
+    if depth < 1 {
+        return Err(c.value_error(vm, 1, "depth", "must be greater than 0"));
+    }
+    let flags = c.int(2, 0);
+    if flags & !(1 << 20) != 0 {
+        let what = "must be a valid flag (allowed flags: JSON_INVALID_UTF8_IGNORE)";
+        return Err(c.value_error(vm, 2, "flags", what));
+    }
+    let args = vec![
+        Value::Bytes(c.bytes(0).to_vec()),
+        Value::Bool(true),
+        Value::Int(depth),
+        Value::Int(flags),
+    ];
+    let v = c.invoke(vm, &string("json_decode"), args)?;
+    vm.heap.release_value(&v);
+    Ok(Value::Bool(vm.last_json_error == 0))
+}
+
+/// `getopt()`: options of the command line, in the order they were given.
+fn getopt(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let short = c.bytes(0).to_vec();
+    let long: Vec<Vec<u8>> = match c.args.get(1) {
+        Some(Value::Array(id)) => {
+            let live = vm.heap.array(*id).raw_entries().iter().flatten();
+            live.map(|(_, v)| v.to_echo_bytes(&vm.heap)).collect()
+        }
+        _ => Vec::new(),
+    };
+    // 0: no value, 1: required, 2: optional.
+    let colons = |rest: &[u8]| rest.iter().take(2).take_while(|b| **b == b':').count();
+    let args: Vec<Vec<u8>> = vm.cli_args.iter().map(|a| a.clone().into_bytes()).collect();
+    let mut found: Vec<(Vec<u8>, Value)> = Vec::new();
+    let mut i = 1;
+    while let Some(arg) = args.get(i) {
+        if arg == b"--" {
+            i += 1;
+            break;
+        }
+        if let Some(body) = arg.strip_prefix(b"--") {
+            let eq = body.iter().position(|b| *b == b'=');
+            let name = &body[..eq.unwrap_or(body.len())];
+            let spec = long.iter().find_map(|l| {
+                let bare = l.iter().position(|b| *b == b':').unwrap_or(l.len());
+                (&l[..bare] == name).then(|| colons(&l[bare..]))
+            });
+            i += 1;
+            match (spec, eq) {
+                (None, _) => {}
+                (Some(0), _) => found.push((name.to_vec(), Value::Bool(false))),
+                (Some(_), Some(eq)) => found.push((name.to_vec(), string(&body[eq + 1..]))),
+                (Some(1), None) => {
+                    if let Some(v) = args.get(i) {
+                        found.push((name.to_vec(), string(v.clone())));
+                        i += 1;
+                    }
+                }
+                (Some(_), None) => found.push((name.to_vec(), Value::Bool(false))),
+            }
+            continue;
+        }
+        let Some(mut body) = arg.strip_prefix(b"-").filter(|b| !b.is_empty()) else {
+            break;
+        };
+        i += 1;
+        while let Some((&letter, rest)) = body.split_first() {
+            body = rest;
+            let at = short.iter().position(|b| *b == letter && letter != b':');
+            let Some(spec) = at.map(|at| colons(&short[at + 1..])) else {
+                continue;
+            };
+            let v = match spec {
+                0 => Value::Bool(false),
+                _ if !rest.is_empty() => {
+                    body = b"";
+                    string(rest.strip_prefix(b"=").unwrap_or(rest))
+                }
+                1 => match args.get(i) {
+                    Some(v) => {
+                        i += 1;
+                        string(v.clone())
+                    }
+                    None => continue,
+                },
+                _ => Value::Bool(false),
+            };
+            found.push((vec![letter], v));
+        }
+    }
+    let mut out = PhpArray::new();
+    for (name, v) in found {
+        let key = ArrayKey::from_value(&Value::Bytes(name));
+        match out.get(&key).cloned() {
+            None => {
+                out.insert(key, v);
+            }
+            Some(Value::Array(list)) => {
+                vm.heap.array_mut(list).push(v);
+            }
+            Some(first) => {
+                let mut list = PhpArray::new();
+                list.push(first);
+                list.push(v);
+                let list = array_value(vm, list);
+                out.insert(key, list);
+            }
+        }
+    }
+    if c.args.len() > 2 {
+        c.assign(vm, 2, Value::Int(i as i64));
+    }
+    Ok(array_value(vm, out))
+}
+
+fn getdate(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let ts = if c.given(0) {
+        c.int(0, 0)
+    } else {
+        crate::ext_date::now_unix_secs()
+    };
+    let mut out = PhpArray::new();
+    for (name, format, number) in [
+        ("seconds", "s", true),
+        ("minutes", "i", true),
+        ("hours", "G", true),
+        ("mday", "j", true),
+        ("wday", "w", true),
+        ("mon", "n", true),
+        ("year", "Y", true),
+        ("yday", "z", true),
+        ("weekday", "l", false),
+        ("month", "F", false),
+    ] {
+        let v = c.invoke(vm, &string("date"), vec![string(format), Value::Int(ts)])?;
+        let v = if number {
+            Value::Int(v.to_int(&vm.heap))
+        } else {
+            v
+        };
+        out.insert(ArrayKey::Bytes(name.into()), v);
+    }
+    out.insert(ArrayKey::Int(0), Value::Int(ts));
+    Ok(array_value(vm, out))
+}
+
+fn checkdate(_: &mut Vm, c: &mut Call) -> NativeResult {
+    let (m, d, y) = (c.int(0, 0), c.int(1, 0), c.int(2, 0));
+    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let days = match m {
+        2 => 28 + i64::from(leap),
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => 0,
+    };
+    Ok(Value::Bool(
+        (1..=32767).contains(&y) && (1..=days).contains(&d),
+    ))
+}
+
+/// `parse_ini_string()`, for the part of the format configuration files use.
+fn parse_ini(vm: &mut Vm, c: &mut Call, text: &str) -> NativeResult {
+    const RAW: i64 = 1;
+    const TYPED: i64 = 2;
+    let (sections, mode) = (c.boolean(1, false), c.int(2, 0));
+    if !(0..=2).contains(&mode) {
+        let what = "must be one of INI_SCANNER_NORMAL, INI_SCANNER_RAW, or INI_SCANNER_TYPED";
+        return Err(c.value_error(vm, 2, "scanner_mode", what));
+    }
+    let mut out = PhpArray::new();
+    let mut section: Option<ArrayKey> = None;
+    let mut lines = text.lines().enumerate();
+    while let Some((n, line)) = lines.next() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[') {
+            let Some(end) = rest.find(']') else {
+                c.raise(vm, crate::vm::E_WARNING, format!("syntax error, unexpected end of file, expecting ']' in Unknown on line {}\n", n + 1));
+                return Ok(Value::Bool(false));
+            };
+            if sections {
+                let name = rest[..end].trim_matches(['"', '\'']);
+                let key = ArrayKey::from_value(&string(name));
+                if out.get(&key).is_none() {
+                    let empty = array_value(vm, PhpArray::new());
+                    out.insert(key.clone(), empty);
+                }
+                section = Some(key);
+            }
+            continue;
+        }
+        let (name, mut value) = match line.split_once('=') {
+            Some((k, v)) => (k.trim(), v.trim().to_string()),
+            None => (line, String::new()),
+        };
+        // A quoted value may go on for several lines.
+        if mode != RAW && value.starts_with('"') {
+            while value[1..].replace("\\\"", "").find('"').is_none() {
+                let Some((_, more)) = lines.next() else { break };
+                value.push('\n');
+                value.push_str(more);
+            }
+        }
+        let v = ini_value(vm, &value, mode == RAW, mode == TYPED);
+        let target = match section.as_ref().and_then(|s| out.get(s)) {
+            Some(Value::Array(id)) => Some(*id),
+            _ => None,
+        };
+        let (base, sub) = match name.split_once('[') {
+            Some((base, sub)) => (
+                base.trim(),
+                Some(sub.trim_end_matches(']').trim_matches(['"', '\''])),
+            ),
+            None => (name, None),
+        };
+        let key = ArrayKey::from_value(&string(base));
+        let existing = match target {
+            Some(id) => vm.heap.array(id).get(&key).cloned(),
+            None => out.get(&key).cloned(),
+        };
+        let v = match sub {
+            None => v,
+            Some(sub) => {
+                let (list, fresh) = match existing {
+                    Some(Value::Array(id)) => (id, false),
+                    _ => (vm.heap.alloc_array(PhpArray::new()), true),
+                };
+                let old = if sub.is_empty() {
+                    vm.heap.array_mut(list).push(v);
+                    None
+                } else {
+                    vm.heap
+                        .array_mut(list)
+                        .insert(ArrayKey::from_value(&string(sub)), v)
+                };
+                if let Some(old) = old {
+                    vm.heap.release_value(&old);
+                }
+                if !fresh {
+                    continue;
+                }
+                Value::Array(list)
+            }
+        };
+        let old = match target {
+            Some(id) => vm.heap.array_mut(id).insert(key, v),
+            None => out.insert(key, v),
+        };
+        if let Some(old) = old {
+            vm.heap.release_value(&old);
+        }
+    }
+    Ok(array_value(vm, out))
+}
+
+fn ini_value(vm: &Vm, text: &str, raw: bool, typed: bool) -> Value {
+    if let Some(rest) = text.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => break,
+                '\\' if !raw && matches!(chars.peek(), Some('"' | '\\' | '\'')) => {
+                    out.extend(chars.next());
+                }
+                ch => out.push(ch),
+            }
+        }
+        return string(if raw { out } else { interpolate(vm, &out) });
+    }
+    if let Some(rest) = text.strip_prefix('\'') {
+        return string(rest.split('\'').next().unwrap_or_default());
+    }
+    let bare = text.split(';').next().unwrap_or_default().trim_end();
+    if raw {
+        return string(bare);
+    }
+    let bare = interpolate(vm, bare);
+    match bare.to_ascii_lowercase().as_str() {
+        "true" | "on" | "yes" => {
+            return if typed {
+                Value::Bool(true)
+            } else {
+                string("1")
+            };
+        }
+        "false" | "off" | "no" | "none" => {
+            return if typed {
+                Value::Bool(false)
+            } else {
+                string("")
+            };
+        }
+        "null" => return if typed { Value::Null } else { string("") },
+        _ => {}
+    }
+    if typed
+        && let Ok(n) = bare.parse::<i64>()
+        && n.to_string() == bare
+    {
+        return Value::Int(n);
+    }
+    match vm.constant(bare.as_bytes()) {
+        Some(v) if !typed => string(v.to_echo_bytes(&vm.heap)),
+        Some(v @ (Value::Int(_) | Value::Bool(_) | Value::Float(_) | Value::Bytes(_))) => v,
+        _ => string(bare),
+    }
+}
+
+/// Replace `${name}` by a directive or an environment variable.
+fn interpolate(vm: &Vm, text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("${") {
+        let Some((name, tail)) = after.split_once('}') else {
+            break;
+        };
+        let (name, default) = name.split_once(":-").unwrap_or((name, ""));
+        out.push_str(before);
+        let v = vm.ini.get(name).map(str::to_string);
+        let v = v.or_else(|| vm.caps.env_var(name));
+        out.push_str(v.as_deref().unwrap_or(default));
+        rest = tail;
+    }
+    out + rest
 }

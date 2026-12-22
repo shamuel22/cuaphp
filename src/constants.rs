@@ -28,7 +28,6 @@ fn value(c: &Const) -> Value {
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn all() -> impl Iterator<Item = (&'static str, Value)> {
     CONSTANTS.iter().map(|(name, c)| (*name, value(c)))
 }
