@@ -1,0 +1,562 @@
+257 0 "12" 12
+257 3 "12" 12
+257 0 " 12 " 12
+257 3 " 12 " 12
+257 0 "-7" -7
+257 3 "-7" -7
+257 0 "+7" 7
+257 3 "+7" 7
+257 0 "007" false
+257 3 "007" 7
+257 0 "0" 0
+257 3 "0" 0
+257 0 "-0" 0
+257 3 "-0" 0
+257 0 "1.0" false
+257 3 "1.0" false
+257 0 "1e3" false
+257 3 "1e3" false
+257 0 "" false
+257 3 "" false
+257 0 "x" false
+257 3 "x" false
+257 0 "9223372036854775807" 9223372036854775807
+257 3 "9223372036854775807" 9223372036854775807
+257 0 "9223372036854775808" false
+257 3 "9223372036854775808" false
+257 0 "0x1f" false
+257 3 "0x1f" 31
+257 0 "017" false
+257 3 "017" 15
+257 0 "0o17" false
+257 3 "0o17" 15
+257 0 true 1
+257 3 true 1
+257 0 null false
+257 3 null false
+257 0 1 1
+257 3 1 1
+257 0 1.5 false
+257 3 1.5 false
+258 0 "1" true
+258 134217728 "1" true
+258 0 "TRUE" true
+258 134217728 "TRUE" true
+258 0 "on" true
+258 134217728 "on" true
+258 0 "yes" true
+258 134217728 "yes" true
+258 0 "0" false
+258 134217728 "0" false
+258 0 "false" false
+258 134217728 "false" false
+258 0 "off" false
+258 134217728 "off" false
+258 0 "no" false
+258 134217728 "no" false
+258 0 "" false
+258 134217728 "" false
+258 0 "maybe" false
+258 134217728 "maybe" null
+258 0 null false
+258 134217728 null false
+258 0 false false
+258 134217728 false false
+259 0 "1.5" 1.5
+259 8192 "1.5" 1.5
+259 0 "-1.5e3" -1500
+259 8192 "-1.5e3" -1500
+259 0 ".5" 0.5
+259 8192 ".5" 0.5
+259 0 "5." 5
+259 8192 "5." 5
+259 0 "." false
+259 8192 "." false
+259 0 "1e" false
+259 8192 "1e" false
+259 0 "1,000.5" false
+259 8192 "1,000.5" 1000.5
+259 0 "1,00.5" false
+259 8192 "1,00.5" false
+259 0 "1'000" false
+259 8192 "1'000" 1000
+259 0 "NAN" false
+259 8192 "NAN" false
+259 0 "INF" false
+259 8192 "INF" false
+259 0 "1e999" false
+259 8192 "1e999" false
+259 0 "" false
+259 8192 "" false
+259 0 "+3" 3
+259 8192 "+3" 3
+259 0 "0x1" false
+259 8192 "0x1" false
+275 0 "127.0.0.1" "127.0.0.1"
+275 1048576 "127.0.0.1" "127.0.0.1"
+275 2097152 "127.0.0.1" false
+275 8388608 "127.0.0.1" "127.0.0.1"
+275 4194304 "127.0.0.1" false
+275 536870912 "127.0.0.1" false
+275 0 "10.0.0.1" "10.0.0.1"
+275 1048576 "10.0.0.1" "10.0.0.1"
+275 2097152 "10.0.0.1" false
+275 8388608 "10.0.0.1" false
+275 4194304 "10.0.0.1" "10.0.0.1"
+275 536870912 "10.0.0.1" false
+275 0 "256.1.1.1" false
+275 1048576 "256.1.1.1" false
+275 2097152 "256.1.1.1" false
+275 8388608 "256.1.1.1" false
+275 4194304 "256.1.1.1" false
+275 536870912 "256.1.1.1" false
+275 0 "1.2.3" false
+275 1048576 "1.2.3" false
+275 2097152 "1.2.3" false
+275 8388608 "1.2.3" false
+275 4194304 "1.2.3" false
+275 536870912 "1.2.3" false
+275 0 "01.2.3.4" false
+275 1048576 "01.2.3.4" false
+275 2097152 "01.2.3.4" false
+275 8388608 "01.2.3.4" false
+275 4194304 "01.2.3.4" false
+275 536870912 "01.2.3.4" false
+275 0 "::1" "::1"
+275 1048576 "::1" false
+275 2097152 "::1" "::1"
+275 8388608 "::1" "::1"
+275 4194304 "::1" false
+275 536870912 "::1" false
+275 0 "fe80::1" "fe80::1"
+275 1048576 "fe80::1" false
+275 2097152 "fe80::1" "fe80::1"
+275 8388608 "fe80::1" "fe80::1"
+275 4194304 "fe80::1" false
+275 536870912 "fe80::1" false
+275 0 "2001:db8::1" "2001:db8::1"
+275 1048576 "2001:db8::1" false
+275 2097152 "2001:db8::1" "2001:db8::1"
+275 8388608 "2001:db8::1" "2001:db8::1"
+275 4194304 "2001:db8::1" "2001:db8::1"
+275 536870912 "2001:db8::1" false
+275 0 "fc00::1" "fc00::1"
+275 1048576 "fc00::1" false
+275 2097152 "fc00::1" "fc00::1"
+275 8388608 "fc00::1" false
+275 4194304 "fc00::1" "fc00::1"
+275 536870912 "fc00::1" false
+275 0 "::ffff:1.2.3.4" "::ffff:1.2.3.4"
+275 1048576 "::ffff:1.2.3.4" false
+275 2097152 "::ffff:1.2.3.4" "::ffff:1.2.3.4"
+275 8388608 "::ffff:1.2.3.4" "::ffff:1.2.3.4"
+275 4194304 "::ffff:1.2.3.4" false
+275 536870912 "::ffff:1.2.3.4" false
+275 0 "8.8.8.8" "8.8.8.8"
+275 1048576 "8.8.8.8" "8.8.8.8"
+275 2097152 "8.8.8.8" false
+275 8388608 "8.8.8.8" "8.8.8.8"
+275 4194304 "8.8.8.8" "8.8.8.8"
+275 536870912 "8.8.8.8" "8.8.8.8"
+275 0 "2606:4700::1111" "2606:4700::1111"
+275 1048576 "2606:4700::1111" false
+275 2097152 "2606:4700::1111" "2606:4700::1111"
+275 8388608 "2606:4700::1111" "2606:4700::1111"
+275 4194304 "2606:4700::1111" "2606:4700::1111"
+275 536870912 "2606:4700::1111" "2606:4700::1111"
+275 0 "100.64.0.1" "100.64.0.1"
+275 1048576 "100.64.0.1" "100.64.0.1"
+275 2097152 "100.64.0.1" false
+275 8388608 "100.64.0.1" "100.64.0.1"
+275 4194304 "100.64.0.1" "100.64.0.1"
+275 536870912 "100.64.0.1" false
+275 0 "192.0.2.1" "192.0.2.1"
+275 1048576 "192.0.2.1" "192.0.2.1"
+275 2097152 "192.0.2.1" false
+275 8388608 "192.0.2.1" "192.0.2.1"
+275 4194304 "192.0.2.1" "192.0.2.1"
+275 536870912 "192.0.2.1" false
+275 0 ":::" false
+275 1048576 ":::" false
+275 2097152 ":::" false
+275 8388608 ":::" false
+275 4194304 ":::" false
+275 536870912 ":::" false
+275 0 "" false
+275 1048576 "" false
+275 2097152 "" false
+275 8388608 "" false
+275 4194304 "" false
+275 536870912 "" false
+274 0 "a@b.co" "a@b.co"
+274 1048576 "a@b.co" "a@b.co"
+274 0 "a@localhost" false
+274 1048576 "a@localhost" false
+274 0 "a.b+c@d-e.org" "a.b+c@d-e.org"
+274 1048576 "a.b+c@d-e.org" "a.b+c@d-e.org"
+274 0 ".a@b.co" false
+274 1048576 ".a@b.co" false
+274 0 "a..b@c.co" false
+274 1048576 "a..b@c.co" false
+274 0 "a@b..co" false
+274 1048576 "a@b..co" false
+274 0 "a@-b.co" false
+274 1048576 "a@-b.co" false
+274 0 "\"a b\"@c.co" false
+274 1048576 "\"a b\"@c.co" false
+274 0 "a@[127.0.0.1]" "a@[127.0.0.1]"
+274 1048576 "a@[127.0.0.1]" "a@[127.0.0.1]"
+274 0 "a b@c.co" false
+274 1048576 "a b@c.co" false
+274 0 "a@b.c1" "a@b.c1"
+274 1048576 "a@b.c1" "a@b.c1"
+274 0 "a@b.1c" false
+274 1048576 "a@b.1c" false
+274 0 "\u00e9@b.co" false
+274 1048576 "\u00e9@b.co" "\u00e9@b.co"
+274 0 "@b.co" false
+274 1048576 "@b.co" false
+274 0 "a@" false
+274 1048576 "a@" false
+274 0 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@b.co" false
+274 1048576 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa@b.co" false
+273 0 "http:\/\/a.b\/c?d#e" "http:\/\/a.b\/c?d#e"
+273 262144 "http:\/\/a.b\/c?d#e" "http:\/\/a.b\/c?d#e"
+273 524288 "http:\/\/a.b\/c?d#e" "http:\/\/a.b\/c?d#e"
+273 0 "https:\/\/user:pw@host:80\/" "https:\/\/user:pw@host:80\/"
+273 262144 "https:\/\/user:pw@host:80\/" "https:\/\/user:pw@host:80\/"
+273 524288 "https:\/\/user:pw@host:80\/" false
+273 0 "http:\/\/a_b.c" false
+273 262144 "http:\/\/a_b.c" false
+273 524288 "http:\/\/a_b.c" false
+273 0 "http:\/\/-a.b" false
+273 262144 "http:\/\/-a.b" false
+273 524288 "http:\/\/-a.b" false
+273 0 "http:\/\/[::1]\/x" "http:\/\/[::1]\/x"
+273 262144 "http:\/\/[::1]\/x" "http:\/\/[::1]\/x"
+273 524288 "http:\/\/[::1]\/x" false
+273 0 "ftp:\/\/x" "ftp:\/\/x"
+273 262144 "ftp:\/\/x" false
+273 524288 "ftp:\/\/x" false
+273 0 "mailto:a@b" "mailto:a@b"
+273 262144 "mailto:a@b" "mailto:a@b"
+273 524288 "mailto:a@b" false
+273 0 "file:\/\/\/x" "file:\/\/\/x"
+273 262144 "file:\/\/\/x" "file:\/\/\/x"
+273 524288 "file:\/\/\/x" false
+273 0 "\/\/a.b" false
+273 262144 "\/\/a.b" false
+273 524288 "\/\/a.b" false
+273 0 "a.b" false
+273 262144 "a.b" false
+273 524288 "a.b" false
+273 0 "http:\/\/" false
+273 262144 "http:\/\/" false
+273 524288 "http:\/\/" false
+273 0 "http:\/\/a b" false
+273 262144 "http:\/\/a b" false
+273 524288 "http:\/\/a b" false
+273 0 "javascript:alert(1)" false
+273 262144 "javascript:alert(1)" false
+273 524288 "javascript:alert(1)" false
+273 0 "http:\/\/\u00e9.b" false
+273 262144 "http:\/\/\u00e9.b" false
+273 524288 "http:\/\/\u00e9.b" false
+273 0 "x:\/\/y" "x:\/\/y"
+273 262144 "x:\/\/y" false
+273 524288 "x:\/\/y" false
+277 0 "a.b" "a.b"
+277 1048576 "a.b" "a.b"
+277 0 "a_b" "a_b"
+277 1048576 "a_b" false
+277 0 "" ""
+277 1048576 "" false
+277 0 "a..b" false
+277 1048576 "a..b" false
+277 0 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" false
+277 1048576 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" false
+277 0 "a.b." "a.b."
+277 1048576 "a.b." "a.b."
+277 0 "-a.b" "-a.b"
+277 1048576 "-a.b" false
+277 0 "1.2" "1.2"
+277 1048576 "1.2" "1.2"
+276 0 "01-23-45-67-89-ab" "01-23-45-67-89-ab"
+276 0 "01:23:45:67:89:AB" "01:23:45:67:89:AB"
+276 0 "0123.4567.89ab" "0123.4567.89ab"
+276 0 "01-23:45-67-89-ab" false
+276 0 "01-23-45-67-89" false
+276 0 "xx-23-45-67-89-ab" false
+a&amp;b&lt;&#039;&quot;&eacute;
+514 0 61253343622533452532326325323725323625363025303125453925323035253243332e326531253230253430253542253544253543253246253346253235
+514 524 61253343622533452532326325323725323625323035253243332e326531253230253430253542253544253543253246253346253235
+514 4096 61253343622533452532326325323725323625363025303125453925323035253243332e326531253230253430253542253544253543253246253346253235
+514 24576 61253343622533452532326325323725323625363025303125453925323035253243332e326531253230253430253542253544253543253246253346253235
+514 128 61253343622533452532326325323725323625363025303125453925323035253243332e326531253230253430253542253544253543253246253346253235
+514 112 61253343622533452532326325323725323625363025303125453925323035253243332e326531253230253430253542253544253543253246253346253235
+515 0 61262336303b62262336323b262333343b63262333393b262333383b602623313be920352c332e32653120405b5d5c2f3f25
+515 524 61262336303b62262336323b262333343b63262333393b262333383b20352c332e32653120405b5d5c2f3f25
+515 4096 61262336303b62262336323b262333343b63262333393b262333383b602623313be920352c332e32653120405b5d5c2f3f25
+515 24576 61262336303b62262336323b262333343b63262333393b262333383b602623313be920352c332e32653120405b5d5c2f3f25
+515 128 61262336303b62262336323b262333343b63262333393b262333383b602623313be920352c332e32653120405b5d5c2f3f25
+515 112 61262336303b62262336323b262333343b63262333393b262333383b602623313b26233233333b20352c332e32653120405b5d5c2f3f25
+516 0 613c623e226327266001e920352c332e32653120405b5d5c2f3f25
+516 524 613c623e2263272620352c332e32653120405b5d5c2f3f25
+516 4096 613c623e226327266001e920352c332e32653120405b5d5c2f3f25
+516 24576 613c623e226327266001e920352c332e32653120405b5d5c2f3f25
+516 128 613c623e226327266001e920352c332e32653120405b5d5c2f3f25
+516 112 613c623e226327262333383b602623313b26233233333b20352c332e32653120405b5d5c2f3f25
+517 0 61626327266035332e326531405b5d3f25
+517 524 61626327266035332e326531405b5d3f25
+517 4096 61626327266035332e326531405b5d3f25
+517 24576 61626327266035332e326531405b5d3f25
+517 128 61626327266035332e326531405b5d3f25
+517 112 61626327266035332e326531405b5d3f25
+518 0 613c623e2263272660352c332e326531405b5d5c2f3f25
+518 524 613c623e2263272660352c332e326531405b5d5c2f3f25
+518 4096 613c623e2263272660352c332e326531405b5d5c2f3f25
+518 24576 613c623e2263272660352c332e326531405b5d5c2f3f25
+518 128 613c623e2263272660352c332e326531405b5d5c2f3f25
+518 112 613c623e2263272660352c332e326531405b5d5c2f3f25
+519 0 35333231
+519 524 35333231
+519 4096 35333231
+519 24576 35333231
+519 128 35333231
+519 112 35333231
+520 0 35333231
+520 524 35333231
+520 4096 35332e3231
+520 24576 352c33326531
+520 128 35333231
+520 112 35333231
+522 0 
+522 524 
+522 4096 
+522 24576 
+522 128 
+522 112 
+523 0 613c623e5c22635c27266001e920352c332e32653120405b5d5c5c2f3f25
+523 524 613c623e5c22635c27266001e920352c332e32653120405b5d5c5c2f3f25
+523 4096 613c623e5c22635c27266001e920352c332e32653120405b5d5c5c2f3f25
+523 24576 613c623e5c22635c27266001e920352c332e32653120405b5d5c5c2f3f25
+523 128 613c623e5c22635c27266001e920352c332e32653120405b5d5c5c2f3f25
+523 112 613c623e5c22635c27266001e920352c332e32653120405b5d5c5c2f3f25
+range 9
+range ok 8
+float range false
+decimal 1.5
+regexp "abc"
+regexp regexp ValueError: filter_var(): "regexp" option is missing
+callback ["A",["B"]]
+array [1,false,[3]]
+array refused false
+scalar refused false
+forced [1]
+throws throws Filter\FilterFailedException: filter validation failed: filter int not satisfied by 'x'
+many {"a":1,"b":null,"c":[2],"d":null}
+many {"a":1}
+hash md5 "d41d8cd98f00b204e9800998ecf8427e"
+hmac md5 "cd32bedd46aa63cffa3023f050fc78e3"
+hash md5 "0cc175b9c0f1b6a831c399e269772661"
+hmac md5 "323f3972f407357657933d9fc4131653"
+hash md5 "4c2f0744a13a493d594b83d2750988b9"
+hmac md5 "41ad43d568e95af104aa7fa14d474308"
+hash sha1 "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+hmac sha1 "3a84a218ee6665209bb70e84525dd837645a1965"
+hash sha1 "86f7e437faa5a7fce15d1ddcb9eaeaea377667b8"
+hmac sha1 "1f554be53544c169c9044b9e998b1a6247ffed72"
+hash sha1 "e264b7d2b76b71a7c3bd39749620f479f096bf08"
+hmac sha1 "c75405666545a2cedd06ea485c77ea7885382e19"
+hash sha224 "d14a028c2a3a2bc9476102bb288234c415a2b01f828ea62ac5b3e42f"
+hmac sha224 "889809d8fca4c77d032cf0954299a6c5628405ab79f29c221717177d"
+hash sha224 "abd37534c7d9a2efb9465de931cd7055ffdb8879563ae98078d6d6d5"
+hmac sha224 "38757e17486bd89d26962c62713164e0aec1f937b2e48ba0e956a4bb"
+hash sha224 "6104cd544a8b3de3eaea9f13122c34ad0c2cdc0c5df020431346905f"
+hmac sha224 "2ec951218813a422af69830f164ad3e9a013d5c64ac43d121c3f7d2d"
+hash sha256 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+hmac sha256 "8bb990c40a7d61cb97597a942125025be50ac8beb74436e3735b98893a7f6620"
+hash sha256 "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+hmac sha256 "accbf889750f9742dc47ef31b284ba1525f86e0afe18731b870953ffd496a6f1"
+hash sha256 "6c965df084abb309b1232fe0ef2871338e4c3289e42e49f98356a33b9bd791c3"
+hmac sha256 "51da64273f74e10825393c8424b00ec02cb0581d19d31cf1b7c517cd2f4eb113"
+hash sha384 "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+hmac sha384 "d62e25190514ee9a62b5bd3cfabfe6f8b114a5664923b9c26b0d383945f63e26145d1974e9b7d1957b85561254f31685"
+hash sha384 "54a59b9f22b0b80880d8427e548b7c23abd873486e1f035dce9cd697e85175033caa88e6d57bc35efae0b5afd3145f31"
+hmac sha384 "22f008024994ce25fe4dfe9bebf4570f95e3a1235ce82a82260463a1c75adf88c518030234c8147113c7fbf4c3d05da5"
+hash sha384 "44d0f660c2b3c85f7020640af80a2c0329ab7061a03aee11dec54fedd3fba98ab6ab79693bb9b2d89d0d77586cddc9e0"
+hmac sha384 "5b4651a61e8fafb1841282fd9aa02d4638319c69af150172614abb0cfc633fdcda6dba8c84157ded7c66c8f3ddaec27f"
+hash sha512 "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+hmac sha512 "893ccbf5d0b335fcda6f625e4a59055a364d75a9251589428750782c116830a1af455efe1094c1901d0e8fd5beb6df64c6d5fe1c6f09be6ef47fb3987260cdd8"
+hash sha512 "1f40fc92da241694750979ee6cf582f2d5d7d28e18335de05abc54d0560e0f5302860c652bf08d560252aa5e74210546f369fbbbce8c12cfc7957b2652fe9a75"
+hmac sha512 "2d114ef7bb44f3608684c1889078b9ebf1060ff1a62e6df0ae65ea30c8f8caa48aa072672c2ee52166f6faff1096127a4f63a3efbe7eb1edd5b1850625a6c4ad"
+hash sha512 "e59dfdd73969767722e4ccaeaf495543591fd4dd5becb43df9bdd12452af1244aab26ce87ee6f897376c013ae410f0221b47e2720663e9c0e523bf86eda27d8d"
+hmac sha512 "d2eb7256a3a364ad871bb51288b4cc35a7f874457f481d4622dd7cb5f0ca1d51ae7eb6caafbf8b28b576584eba4753c966d042e30d90c964e46c6076617b0352"
+hash adler32 "00000001"
+hmac adler32 hmac adler32 ValueError: hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm
+hash adler32 "00620062"
+hmac adler32 hmac adler32 ValueError: hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm
+hash adler32 "12d7af01"
+hmac adler32 hmac adler32 ValueError: hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm
+hash crc32 "00000000"
+hmac crc32 hmac crc32 ValueError: hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm
+hash crc32 "6b9b9319"
+hmac crc32 hmac crc32 ValueError: hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm
+hash crc32 "10d7a6f1"
+hmac crc32 hmac crc32 ValueError: hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm
+hash crc32b "00000000"
+hmac crc32b hmac crc32b ValueError: hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm
+hash crc32b "e8b7be43"
+hmac crc32b hmac crc32b ValueError: hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm
+hash crc32b "b6bab850"
+hmac crc32b hmac crc32b ValueError: hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm
+hash SHA256 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+hmac SHA256 "8bb990c40a7d61cb97597a942125025be50ac8beb74436e3735b98893a7f6620"
+hash SHA256 "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+hmac SHA256 "accbf889750f9742dc47ef31b284ba1525f86e0afe18731b870953ffd496a6f1"
+hash SHA256 "6c965df084abb309b1232fe0ef2871338e4c3289e42e49f98356a33b9bd791c3"
+hmac SHA256 "51da64273f74e10825393c8424b00ec02cb0581d19d31cf1b7c517cd2f4eb113"
+hash nope hash nope ValueError: hash(): Argument #1 ($algo) must be a valid hashing algorithm
+hmac nope hmac nope ValueError: hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm
+hash nope hash nope ValueError: hash(): Argument #1 ($algo) must be a valid hashing algorithm
+hmac nope hmac nope ValueError: hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm
+hash nope hash nope ValueError: hash(): Argument #1 ($algo) must be a valid hashing algorithm
+hmac nope hmac nope ValueError: hash_hmac(): Argument #1 ($algo) must be a valid cryptographic hashing algorithm
+pbkdf2 "ad35240ac683febfaf3cd49d845473fbbbaa2437f5f82d5a415ae00ac76c6bfccf9a9b"
+pbkdf2 "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"
+pbkdf2 pbkdf2 ValueError: hash_pbkdf2(): Argument #4 ($iterations) must be greater than 0
+hash_file true
+hash_equals [true,false,false]
+hash_equals hash_equals TypeError: hash_equals(): Argument #2 ($user_string) must be of type string, int given
+digest "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb"
+digest 
+Warning: openssl_digest(): Unknown digest algorithm in %DIR%/filter_hash_zlib.php on line 72
+false
+random [5,3,4,true]
+random random ValueError: random_bytes(): Argument #1 ($length) must be greater than 0
+random random ValueError: random_int(): Argument #1 ($min) must be less than or equal to argument #2 ($max)
+random true
+gzcompress [true,true,true]
+gzuncompress limit 
+Warning: gzuncompress(): insufficient memory in %DIR%/filter_hash_zlib.php on line 82
+[true,false]
+gzuncompress cut 
+Warning: gzuncompress(): data error in %DIR%/filter_hash_zlib.php on line 83
+false
+gzuncompress garbage 
+Warning: gzuncompress(): data error in %DIR%/filter_hash_zlib.php on line 84
+false
+gzuncompress negative gzuncompress negative ValueError: gzuncompress(): Argument #2 ($max_length) must be greater than or equal to 0
+gzcompress level gzcompress level ValueError: gzcompress(): Argument #2 ($level) must be between -1 and 9
+gzcompress encoding gzcompress encoding ValueError: gzcompress(): Argument #3 ($encoding) must be one of ZLIB_ENCODING_RAW, ZLIB_ENCODING_GZIP, or ZLIB_ENCODING_DEFLATE
+gzdeflate [true,true,true]
+gzinflate limit 
+Warning: gzinflate(): insufficient memory in %DIR%/filter_hash_zlib.php on line 82
+[true,false]
+gzinflate cut 
+Warning: gzinflate(): data error in %DIR%/filter_hash_zlib.php on line 83
+false
+gzinflate garbage 
+Warning: gzinflate(): data error in %DIR%/filter_hash_zlib.php on line 84
+false
+gzinflate negative gzinflate negative ValueError: gzinflate(): Argument #2 ($max_length) must be greater than or equal to 0
+gzdeflate level gzdeflate level ValueError: gzdeflate(): Argument #2 ($level) must be between -1 and 9
+gzdeflate encoding gzdeflate encoding ValueError: gzdeflate(): Argument #3 ($encoding) must be one of ZLIB_ENCODING_RAW, ZLIB_ENCODING_GZIP, or ZLIB_ENCODING_DEFLATE
+gzencode [true,true,true]
+gzdecode limit 
+Warning: gzdecode(): insufficient memory in %DIR%/filter_hash_zlib.php on line 82
+[true,false]
+gzdecode cut 
+Warning: gzdecode(): data error in %DIR%/filter_hash_zlib.php on line 83
+false
+gzdecode garbage 
+Warning: gzdecode(): data error in %DIR%/filter_hash_zlib.php on line 84
+false
+gzdecode negative gzdecode negative ValueError: gzdecode(): Argument #2 ($max_length) must be greater than or equal to 0
+gzencode level gzencode level ValueError: gzencode(): Argument #2 ($level) must be between -1 and 9
+gzencode encoding gzencode encoding ValueError: gzencode(): Argument #3 ($encoding) must be one of ZLIB_ENCODING_RAW, ZLIB_ENCODING_GZIP, or ZLIB_ENCODING_DEFLATE
+mismatch 
+Warning: gzuncompress(): data error in %DIR%/filter_hash_zlib.php on line 89
+false
+encode "abc"
+ctype_digit "1" true
+ctype_alpha "1" false
+ctype_space "1" false
+ctype_print "1" true
+ctype_punct "1" false
+ctype_graph "1" true
+ctype_digit "aZ" false
+ctype_alpha "aZ" true
+ctype_space "aZ" false
+ctype_print "aZ" true
+ctype_punct "aZ" false
+ctype_graph "aZ" true
+ctype_digit "" false
+ctype_alpha "" false
+ctype_space "" false
+ctype_print "" false
+ctype_punct "" false
+ctype_graph "" false
+ctype_digit " " false
+ctype_alpha " " false
+ctype_space " " true
+ctype_print " " true
+ctype_punct " " false
+ctype_graph " " false
+ctype_digit "!" false
+ctype_alpha "!" false
+ctype_space "!" false
+ctype_print "!" true
+ctype_punct "!" true
+ctype_graph "!" true
+ctype_digit "\t" false
+ctype_alpha "\t" false
+ctype_space "\t" true
+ctype_print "\t" false
+ctype_punct "\t" false
+ctype_graph "\t" false
+ctype_digit 5 false
+ctype_alpha 5 false
+ctype_space 5 false
+ctype_print 5 false
+ctype_punct 5 false
+ctype_graph 5 false
+ctype_digit 65 false
+ctype_alpha 65 true
+ctype_space 65 false
+ctype_print 65 true
+ctype_punct 65 false
+ctype_graph 65 true
+ctype_digit -100 false
+ctype_alpha -100 false
+ctype_space -100 false
+ctype_print -100 false
+ctype_punct -100 false
+ctype_graph -100 false
+ctype_digit 300 true
+ctype_alpha 300 false
+ctype_space 300 false
+ctype_print 300 true
+ctype_punct 300 false
+ctype_graph 300 true
+ctype_digit null false
+ctype_alpha null false
+ctype_space null false
+ctype_print null false
+ctype_punct null false
+ctype_graph null false
+ctype_digit 1.5 false
+ctype_alpha 1.5 false
+ctype_space 1.5 false
+ctype_print 1.5 false
+ctype_punct 1.5 false
+ctype_graph 1.5 false
+ctype_digit [] false
+ctype_alpha [] false
+ctype_space [] false
+ctype_print [] false
+ctype_punct [] false
+ctype_graph [] false
+
+Deprecated: ctype_digit(): Argument of type int will be interpreted as string in the future in %DIR%/filter_hash_zlib.php on line 97
+n

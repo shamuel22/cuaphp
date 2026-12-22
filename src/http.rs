@@ -27,7 +27,7 @@ use crate::ext_hash::{os_random_bytes, to_hex};
 use crate::heap::{ArrayKey, Heap, PhpArray};
 use crate::host::{DiagnosticKind, Host};
 use crate::ini::IniSettings;
-use crate::json::{json_decode, json_encode};
+use crate::json::{decode_array, encode_array};
 use crate::value::Value;
 use crate::vm::Vm;
 use crate::vm::startup::Startup;
@@ -247,7 +247,7 @@ impl HttpContext {
         self.session_lock = Some(Arc::new(lock));
         let path = session_file_path(&self.session_dir, &sid);
         if let Ok(bytes) = fs::read(&path)
-            && let Ok(Value::Array(aid)) = json_decode(&bytes, true, vm_heap)
+            && let Some(Value::Array(aid)) = decode_array(&bytes, vm_heap)
         {
             let arr = vm_heap.array(aid).clone();
             for (_, v) in arr.raw_entries().iter().flatten() {
@@ -281,7 +281,7 @@ impl HttpContext {
             }
             let mut temp_heap = crate::heap::Heap::new();
             let aid = copy_array_to_heap(arr, heap, &mut temp_heap);
-            if let Ok(json_bytes) = json_encode(&Value::Array(aid), 0, &temp_heap) {
+            if let Some(json_bytes) = encode_array(aid, &mut temp_heap) {
                 let seq = SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let tmp = self.session_dir.join(format!("sess_{sid}_{seq}.tmp"));
                 let written = fs::OpenOptions::new()

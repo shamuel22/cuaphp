@@ -38,6 +38,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `$GLOBALS`, including writes and references through it.
 - Controlled benchmarks against PHP with OPcache and PHP-FPM, including the unfavourable results (`tools/bench/`, `reports/h8-benchmarks.md`).
 - SPL: `ArrayObject`, `ArrayIterator`, lists, heaps, `SplPriorityQueue`, `SplFixedArray`, `SplObjectStorage`, `WeakMap`, the iterator classes, and the file and directory classes, compared with PHP 8.5.14 by three fixtures.
+- `mbstring` for UTF-8, UTF-16, UTF-32, ISO-8859-1, ISO-8859-15, Windows-1252, and ASCII, with PHP's Unicode case and width tables. Other encodings are refused with a `ValueError`. `filter_var()` with every filter and flag, `filter_var_array()`, `hash_pbkdf2()`, all `ctype_*` functions, and `gz*()`/`zlib_*()` with levels and length limits.
+- Adversarial tests in 512 MiB of address space (`tests/rc_memory_safety.rs`): decompression bombs, cyclic and exponentially shared data in JSON, comparisons and array functions, deep source nesting, and recursive magic methods.
 - A→B→A isolation tests on one reused worker process (`tests/h7_service.rs`), budget and queue-worker tests (`tests/h7_budgets.rs`), and a CI job comparing PHPX with PHP 8.5.14 built from source.
 
 ### Changed
@@ -47,6 +49,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Scripts have no instruction limit by default. Previously they stopped after 10,000,000 instructions.
 
 ### Fixed
+- `gzdecode()`, `gzuncompress()`, and `gzinflate()` ignored their length limit and could expand a small input far beyond `memory_limit`. Decompression now stops at either limit.
+- `json_encode()` and `json_decode()` no longer recurse natively, report every error code, and stop at the memory limit. `json_encode()` showed private properties when `jsonSerialize()` returned `$this`, and `json_decode()` accepted one nesting level too many.
+- Nested `getIterator()` calls, `http_build_query()` and `mb_convert_encoding()` on cyclic or deeply nested arrays, `unpack()`, `array_fill()`, `array_fill_keys()`, and `array_pad()` could exhaust the native stack or memory.
+- Freeing a long chain of objects with destructors ended with a nesting error. Comparing cyclic values throws an `Error`, as in PHP, also in `in_array()`, `array_search()`, `max()`, and `min()`.
+- `random_int()` was slightly biased for some ranges, and `openssl_digest()` took its arguments in the wrong order.
+- Adding many dynamic properties to an object and nesting many output buffers took quadratic time.
 - `max()` and `min()` with a single array returned the array. `intval()` ignored `$base`, `basename()` ignored `$suffix`, and `version_compare()` ignored suffixes such as `RC1` and all but some operators.
 - `key()` copied the whole array on each call.
 - Built-in functions called with `...` after a by-reference argument (`sort($a, ...$flags)`) changed a copy. `$GLOBALS` as an argument of a method or constructor was undefined.

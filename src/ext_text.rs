@@ -4,8 +4,6 @@
 
 use std::path::PathBuf;
 
-use phpx_zlib::{ZlibFormat, compress as zlib_compress, decompress as zlib_decompress};
-
 use crate::bytecode::CallSpec;
 use crate::heap::{ObjectId, ObjectInstance, PhpArray, normalize_class_name};
 use crate::host::{Diagnostic, Host};
@@ -14,15 +12,6 @@ use crate::stdlib::BuiltinOutcome;
 use crate::syntax::lexer::{TokenKind, lex};
 use crate::value::Value;
 use crate::vm::{CallFrame, Vm};
-
-pub const FILTER_VALIDATE_INT: i64 = 257;
-pub const FILTER_VALIDATE_BOOLEAN: i64 = 258;
-pub const FILTER_VALIDATE_FLOAT: i64 = 259;
-pub const FILTER_VALIDATE_URL: i64 = 273;
-pub const FILTER_VALIDATE_EMAIL: i64 = 274;
-pub const FILTER_VALIDATE_IP: i64 = 275;
-pub const FILTER_SANITIZE_SPECIAL_CHARS: i64 = 515;
-pub const FILTER_SANITIZE_NUMBER_INT: i64 = 519;
 
 impl Vm {
     pub(crate) fn try_invoke_text_and_misc_builtin(
@@ -48,212 +37,6 @@ impl Vm {
         };
 
         match lower {
-            // --- ext-ctype ---
-            b"ctype_alnum" => Ok(Some(BuiltinOutcome::Value(Value::Bool(ctype_check(
-                &arg_b(self, 0),
-                u8::is_ascii_alphanumeric,
-            ))))),
-            b"ctype_alpha" => Ok(Some(BuiltinOutcome::Value(Value::Bool(ctype_check(
-                &arg_b(self, 0),
-                u8::is_ascii_alphabetic,
-            ))))),
-            b"ctype_cntrl" => Ok(Some(BuiltinOutcome::Value(Value::Bool(ctype_check(
-                &arg_b(self, 0),
-                u8::is_ascii_control,
-            ))))),
-            b"ctype_digit" => Ok(Some(BuiltinOutcome::Value(Value::Bool(ctype_check(
-                &arg_b(self, 0),
-                u8::is_ascii_digit,
-            ))))),
-            b"ctype_graph" => Ok(Some(BuiltinOutcome::Value(Value::Bool(ctype_check(
-                &arg_b(self, 0),
-                u8::is_ascii_graphic,
-            ))))),
-            b"ctype_lower" => Ok(Some(BuiltinOutcome::Value(Value::Bool(ctype_check(
-                &arg_b(self, 0),
-                u8::is_ascii_lowercase,
-            ))))),
-            b"ctype_print" => Ok(Some(BuiltinOutcome::Value(Value::Bool(ctype_check(
-                &arg_b(self, 0),
-                |b| b.is_ascii_graphic() || *b == b' ',
-            ))))),
-            b"ctype_punct" => Ok(Some(BuiltinOutcome::Value(Value::Bool(ctype_check(
-                &arg_b(self, 0),
-                u8::is_ascii_punctuation,
-            ))))),
-            b"ctype_space" => Ok(Some(BuiltinOutcome::Value(Value::Bool(ctype_check(
-                &arg_b(self, 0),
-                u8::is_ascii_whitespace,
-            ))))),
-            b"ctype_upper" => Ok(Some(BuiltinOutcome::Value(Value::Bool(ctype_check(
-                &arg_b(self, 0),
-                u8::is_ascii_uppercase,
-            ))))),
-            b"ctype_xdigit" => Ok(Some(BuiltinOutcome::Value(Value::Bool(ctype_check(
-                &arg_b(self, 0),
-                u8::is_ascii_hexdigit,
-            ))))),
-
-            // --- ext-mbstring (UTF-8 aware) ---
-            b"mb_strlen" => {
-                let s = arg_s(self, 0);
-                Ok(Some(BuiltinOutcome::Value(Value::Int(
-                    s.chars().count() as i64
-                ))))
-            }
-            b"mb_strtolower" => {
-                let s = arg_s(self, 0);
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(
-                    s.to_lowercase().into_bytes(),
-                ))))
-            }
-            b"mb_strtoupper" => {
-                let s = arg_s(self, 0);
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(
-                    s.to_uppercase().into_bytes(),
-                ))))
-            }
-            b"mb_substr" => {
-                let s = arg_s(self, 0);
-                let chars: Vec<char> = s.chars().collect();
-                let total = chars.len() as i64;
-                let start_raw = arg_i(self, 1, 0);
-                let start = if start_raw < 0 {
-                    (total + start_raw).max(0) as usize
-                } else {
-                    (start_raw as usize).min(chars.len())
-                };
-                let end = if spec.args.len() > 2
-                    && !matches!(
-                        self.heap
-                            .deref_value(&frames.last().unwrap().regs[spec.args[2].reg.0 as usize]),
-                        Value::Null | Value::Undefined
-                    ) {
-                    let len = arg_i(self, 2, 0);
-                    if len < 0 {
-                        (total + len).max(start as i64) as usize
-                    } else {
-                        (start + len as usize).min(chars.len())
-                    }
-                } else {
-                    chars.len()
-                };
-                let out: String = chars[start..end].iter().collect();
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(out.into_bytes()))))
-            }
-            b"mb_strpos" | b"mb_stripos" => {
-                let hay = arg_s(self, 0);
-                let needle = arg_s(self, 1);
-                let offset = arg_i(self, 2, 0).max(0) as usize;
-                let (h, n) = if lower == b"mb_stripos" {
-                    (hay.to_lowercase(), needle.to_lowercase())
-                } else {
-                    (hay, needle)
-                };
-                let h_chars: Vec<char> = h.chars().collect();
-                let n_chars: Vec<char> = n.chars().collect();
-                if n_chars.is_empty() {
-                    return Ok(Some(BuiltinOutcome::Value(Value::Int(
-                        offset.min(h_chars.len()) as i64,
-                    ))));
-                }
-                let found = h_chars
-                    .get(offset..)
-                    .and_then(|sub| {
-                        sub.windows(n_chars.len())
-                            .position(|w| w == n_chars.as_slice())
-                    })
-                    .map(|p| (p + offset) as i64);
-                Ok(Some(BuiltinOutcome::Value(
-                    found.map_or(Value::Bool(false), Value::Int),
-                )))
-            }
-            b"mb_strrpos" => {
-                let hay = arg_s(self, 0);
-                let needle = arg_s(self, 1);
-                let h_chars: Vec<char> = hay.chars().collect();
-                let n_chars: Vec<char> = needle.chars().collect();
-                if n_chars.is_empty() {
-                    return Ok(Some(BuiltinOutcome::Value(
-                        Value::Int(h_chars.len() as i64),
-                    )));
-                }
-                let found = h_chars
-                    .windows(n_chars.len())
-                    .rposition(|w| w == n_chars.as_slice())
-                    .map(|p| p as i64);
-                Ok(Some(BuiltinOutcome::Value(
-                    found.map_or(Value::Bool(false), Value::Int),
-                )))
-            }
-            b"mb_str_split" => {
-                let s = arg_s(self, 0);
-                let chunk_len = arg_i(self, 1, 1).max(1) as usize;
-                let chars: Vec<char> = s.chars().collect();
-                let mut arr = PhpArray::new();
-                for ch in chars.chunks(chunk_len) {
-                    let piece: String = ch.iter().collect();
-                    arr.push(Value::Bytes(piece.into_bytes()));
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Array(
-                    self.heap.alloc_array(arr),
-                ))))
-            }
-            b"mb_check_encoding" => {
-                let b = arg_b(self, 0);
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(
-                    std::str::from_utf8(&b).is_ok(),
-                ))))
-            }
-            b"mb_detect_encoding" => {
-                let b = arg_b(self, 0);
-                let enc = if b.is_ascii() {
-                    "ASCII"
-                } else if std::str::from_utf8(&b).is_ok() {
-                    "UTF-8"
-                } else {
-                    "ISO-8859-1"
-                };
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(
-                    enc.as_bytes().to_vec(),
-                ))))
-            }
-            b"mb_convert_encoding" => {
-                let b = arg_b(self, 0);
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(
-                    String::from_utf8_lossy(&b).into_owned().into_bytes(),
-                ))))
-            }
-            b"mb_internal_encoding" => {
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(b"UTF-8".to_vec()))))
-            }
-            b"mb_ord" => {
-                let s = arg_s(self, 0);
-                let cp = s.chars().next().map_or(0, |c| c as i64);
-                Ok(Some(BuiltinOutcome::Value(Value::Int(cp))))
-            }
-            b"mb_chr" => {
-                let cp = arg_i(self, 0, 0) as u32;
-                match char::from_u32(cp) {
-                    Some(c) => {
-                        let mut buf = [0u8; 4];
-                        let s = c.encode_utf8(&mut buf);
-                        Ok(Some(BuiltinOutcome::Value(Value::Bytes(
-                            s.as_bytes().to_vec(),
-                        ))))
-                    }
-                    None => Ok(Some(BuiltinOutcome::Value(Value::Bool(false)))),
-                }
-            }
-
-            // --- ext-filter ---
-            b"filter_var" => {
-                let raw = arg_s(self, 0);
-                let filter = arg_i(self, 1, 516);
-                let res = apply_filter_var(&raw, filter);
-                Ok(Some(BuiltinOutcome::Value(res)))
-            }
-
             // --- ext-tokenizer ---
             b"token_get_all" => {
                 let code = arg_b(self, 0);
@@ -286,53 +69,6 @@ impl Vm {
                 Ok(Some(BuiltinOutcome::Value(Value::Bytes(
                     token_id_name(id).as_bytes().to_vec(),
                 ))))
-            }
-
-            // --- ext-zlib ---
-            b"gzencode" => {
-                let data = arg_b(self, 0);
-                let lvl = arg_i(self, 1, -1) as i32;
-                Ok(Some(BuiltinOutcome::Value(
-                    zlib_compress(&data, ZlibFormat::Gzip, lvl)
-                        .map_or(Value::Bool(false), Value::Bytes),
-                )))
-            }
-            b"gzdecode" => {
-                let data = arg_b(self, 0);
-                Ok(Some(BuiltinOutcome::Value(
-                    zlib_decompress(&data, ZlibFormat::Gzip)
-                        .map_or(Value::Bool(false), Value::Bytes),
-                )))
-            }
-            b"gzcompress" => {
-                let data = arg_b(self, 0);
-                let lvl = arg_i(self, 1, -1) as i32;
-                Ok(Some(BuiltinOutcome::Value(
-                    zlib_compress(&data, ZlibFormat::Zlib, lvl)
-                        .map_or(Value::Bool(false), Value::Bytes),
-                )))
-            }
-            b"gzuncompress" => {
-                let data = arg_b(self, 0);
-                Ok(Some(BuiltinOutcome::Value(
-                    zlib_decompress(&data, ZlibFormat::Zlib)
-                        .map_or(Value::Bool(false), Value::Bytes),
-                )))
-            }
-            b"gzdeflate" => {
-                let data = arg_b(self, 0);
-                let lvl = arg_i(self, 1, -1) as i32;
-                Ok(Some(BuiltinOutcome::Value(
-                    zlib_compress(&data, ZlibFormat::RawDeflate, lvl)
-                        .map_or(Value::Bool(false), Value::Bytes),
-                )))
-            }
-            b"gzinflate" => {
-                let data = arg_b(self, 0);
-                Ok(Some(BuiltinOutcome::Value(
-                    zlib_decompress(&data, ZlibFormat::RawDeflate)
-                        .map_or(Value::Bool(false), Value::Bytes),
-                )))
             }
 
             // --- ext-fileinfo ---
@@ -430,38 +166,6 @@ impl Vm {
                 let res = self.invoke_callable_returning_value(frames, cb, vals, host)?;
                 Ok(Some(BuiltinOutcome::Value(res)))
             }
-            b"array_search" => {
-                let needle = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let hay = spec
-                    .args
-                    .get(1)
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let strict = spec.args.get(2).is_some_and(|a| {
-                    frames.last().unwrap().regs[a.reg.0 as usize].to_bool(&self.heap)
-                });
-                let mut found: Value = Value::Bool(false);
-                if let Value::Array(aid) = hay {
-                    for (k, v) in self.heap.array(aid).raw_entries().iter().flatten() {
-                        let ok = if strict {
-                            needle.php_identical(v, &self.heap)
-                        } else {
-                            needle.php_eq(v, &self.heap)
-                        };
-                        if ok {
-                            found = k.to_value();
-                            break;
-                        }
-                    }
-                    self.heap.release_array(aid);
-                } else {
-                    self.heap.release_value(&hay);
-                }
-                self.heap.release_value(&needle);
-                Ok(Some(BuiltinOutcome::Value(found)))
-            }
             b"php_uname" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
                 b"Linux localhost x86_64".to_vec(),
             )))),
@@ -558,80 +262,6 @@ impl Vm {
             }
             _ => Some(BuiltinOutcome::Undefined),
         }
-    }
-}
-
-fn ctype_check(bytes: &[u8], pred: fn(&u8) -> bool) -> bool {
-    !bytes.is_empty() && bytes.iter().all(pred)
-}
-
-fn apply_filter_var(raw: &str, filter: i64) -> Value {
-    let trimmed = raw.trim();
-    match filter {
-        FILTER_VALIDATE_INT => trimmed
-            .parse::<i64>()
-            .map_or(Value::Bool(false), Value::Int),
-        FILTER_VALIDATE_FLOAT => trimmed
-            .parse::<f64>()
-            .map_or(Value::Bool(false), Value::Float),
-        FILTER_VALIDATE_BOOLEAN => match trimmed.to_ascii_lowercase().as_str() {
-            "1" | "true" | "on" | "yes" => Value::Bool(true),
-            "0" | "false" | "off" | "no" | "" => Value::Bool(false),
-            _ => Value::Bool(false),
-        },
-        FILTER_VALIDATE_EMAIL => {
-            if let Some((local, domain)) = trimmed.split_once('@')
-                && !local.is_empty()
-                && !domain.is_empty()
-                && domain.contains('.')
-                && !trimmed.contains(char::is_whitespace)
-                && !domain.starts_with('.')
-                && !domain.ends_with('.')
-            {
-                Value::Bytes(trimmed.as_bytes().to_vec())
-            } else {
-                Value::Bool(false)
-            }
-        }
-        FILTER_VALIDATE_URL => {
-            if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-                && !trimmed.contains(char::is_whitespace)
-                && trimmed.len() > 10
-            {
-                Value::Bytes(trimmed.as_bytes().to_vec())
-            } else {
-                Value::Bool(false)
-            }
-        }
-        FILTER_VALIDATE_IP => {
-            if trimmed.parse::<std::net::IpAddr>().is_ok() {
-                Value::Bytes(trimmed.as_bytes().to_vec())
-            } else {
-                Value::Bool(false)
-            }
-        }
-        FILTER_SANITIZE_NUMBER_INT => {
-            let out: String = raw
-                .chars()
-                .filter(|c| c.is_ascii_digit() || *c == '+' || *c == '-')
-                .collect();
-            Value::Bytes(out.into_bytes())
-        }
-        FILTER_SANITIZE_SPECIAL_CHARS => {
-            let mut out = String::with_capacity(raw.len());
-            for ch in raw.chars() {
-                match ch {
-                    '<' => out.push_str("&#60;"),
-                    '>' => out.push_str("&#62;"),
-                    '&' => out.push_str("&#38;"),
-                    '"' => out.push_str("&#34;"),
-                    '\'' => out.push_str("&#39;"),
-                    other => out.push(other),
-                }
-            }
-            Value::Bytes(out.into_bytes())
-        }
-        _ => Value::Bytes(raw.as_bytes().to_vec()),
     }
 }
 

@@ -1,7 +1,7 @@
 //! Audited minimal FFI boundary to system `libz` (`-lz`).
 //!
 //! Provides gzip (`gzencode`/`gzdecode`), zlib (`gzcompress`/`gzuncompress`), and
-//! raw deflate (`gzdeflate`/`gzinflate`) with bounded decompression protection.
+//! raw deflate (`gzdeflate`/`gzinflate`). The caller decides how much output is acceptable.
 
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use std::ptr;
@@ -11,7 +11,6 @@ const Z_STREAM_END: c_int = 1;
 const Z_FINISH: c_int = 4;
 const Z_DEFLATED: c_int = 8;
 const Z_DEFAULT_STRATEGY: c_int = 0;
-const MAX_DECOMPRESS_BYTES: usize = 64 * 1024 * 1024;
 const ZLIB_VERSION: &[u8] = b"1.3.1\0";
 
 #[repr(C)]
@@ -143,13 +142,28 @@ pub fn compress(data: &[u8], format: ZlibFormat, level: i32) -> Result<Vec<u8>, 
     Ok(out)
 }
 
-pub fn decompress(data: &[u8], format: ZlibFormat) -> Result<Vec<u8>, String> {
+/// Why data was not decompressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InflateError {
+    /// Damaged or incomplete data, or another format.
+    Data,
+    /// The caller did not accept more output.
+    Refused,
+}
+
+/// Decompress `data`. A few bytes can stand for gigabytes, so `accept` is asked before the output
+/// grows, with its new length.
+pub fn decompress(
+    data: &[u8],
+    format: ZlibFormat,
+    accept: &mut dyn FnMut(usize) -> bool,
+) -> Result<Vec<u8>, InflateError> {
     let window_bits = match format {
-        ZlibFormat::Gzip => 15 + 32,
-        ZlibFormat::Zlib => 15 + 32,
+        ZlibFormat::Gzip => 15 + 16,
+        ZlibFormat::Zlib => 15,
         ZlibFormat::RawDeflate => -15,
     };
-    let avail_in = input_len(data)?;
+    let avail_in = input_len(data).map_err(|_| InflateError::Data)?;
     let mut strm = z_stream::default();
     // SAFETY: `strm` is a zeroed stream, for which zlib uses its own allocator, and stays in place
     // until the matching `End` call: zlib keeps a pointer to it. The version is NUL-terminated,
@@ -163,7 +177,7 @@ pub fn decompress(data: &[u8], format: ZlibFormat) -> Result<Vec<u8>, String> {
         )
     };
     if rc != Z_OK {
-        return Err(format!("inflateInit2 failed with code {rc}"));
+        return Err(InflateError::Data);
     }
 
     strm.next_in = data.as_ptr();
@@ -178,10 +192,10 @@ pub fn decompress(data: &[u8], format: ZlibFormat) -> Result<Vec<u8>, String> {
         // moves them together. `data` and `chunk` outlive the call.
         let ret = unsafe { inflate(&mut strm, 0) };
         let produced = chunk.len() - strm.avail_out as usize;
-        if out.len() + produced > MAX_DECOMPRESS_BYTES {
+        if !accept(out.len() + produced) {
             // SAFETY: initialized above, ended once, not used afterwards.
             unsafe { inflateEnd(&mut strm) };
-            return Err("Decompressed output exceeds safety limit".to_string());
+            return Err(InflateError::Refused);
         }
         out.extend_from_slice(&chunk[..produced]);
         if ret == Z_STREAM_END {
@@ -190,7 +204,7 @@ pub fn decompress(data: &[u8], format: ZlibFormat) -> Result<Vec<u8>, String> {
         if ret != Z_OK {
             // SAFETY: initialized above, ended once, not used afterwards.
             unsafe { inflateEnd(&mut strm) };
-            return Err(format!("inflate failed with code {ret}"));
+            return Err(InflateError::Data);
         }
     }
     // SAFETY: initialized above, ended once, not used afterwards.
@@ -208,8 +222,25 @@ mod tests {
         for fmt in [ZlibFormat::Gzip, ZlibFormat::Zlib, ZlibFormat::RawDeflate] {
             let enc = compress(&msg, fmt, 6).expect("compress");
             assert!(enc.len() < msg.len());
-            let dec = decompress(&enc, fmt).expect("decompress");
+            let dec = decompress(&enc, fmt, &mut |_| true).expect("decompress");
             assert_eq!(dec, msg);
         }
+    }
+
+    #[test]
+    fn output_is_bounded_by_the_caller() {
+        let bomb = compress(&vec![0; 1 << 24], ZlibFormat::Gzip, 9).expect("compress");
+        assert!(bomb.len() < 20_000);
+        let mut largest = 0;
+        let result = decompress(&bomb, ZlibFormat::Gzip, &mut |len| {
+            largest = len;
+            len <= 100_000
+        });
+        assert_eq!(result, Err(InflateError::Refused));
+        assert!(largest < 110_000);
+        let cut = decompress(&bomb[..50], ZlibFormat::Gzip, &mut |_| true);
+        assert_eq!(cut, Err(InflateError::Data));
+        let other = decompress(&bomb, ZlibFormat::Zlib, &mut |_| true);
+        assert_eq!(other, Err(InflateError::Data));
     }
 }

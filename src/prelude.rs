@@ -12,9 +12,10 @@ use crate::bytecode::Program;
 use crate::heap::normalize_class_name;
 use crate::source::SourceFile;
 
-const FILES: [&str; 2] = [
+const FILES: [&str; 3] = [
     include_str!("prelude/core.php"),
     include_str!("prelude/spl.php"),
+    include_str!("prelude/extensions.php"),
 ];
 
 /// Number of prelude files.

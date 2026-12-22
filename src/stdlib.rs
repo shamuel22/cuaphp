@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use crate::bytecode::{CallSpec, ClassKind, TypeHint, UnitId, Visibility};
 use crate::heap::{ArrayKey, ObjectId, ObjectInstance, PhpArray, normalize_class_name};
 use crate::host::{Diagnostic, Host};
-use crate::json::{JSON_THROW_ON_ERROR, array_is_list, json_decode, json_encode_with_classes};
+use crate::json::array_is_list;
 use crate::value::{Value, type_hint_display};
 use crate::vm::{CallFrame, E_WARNING, PhpError, Vm};
 
@@ -943,9 +943,6 @@ impl Vm {
         unit_id: UnitId,
         line: Option<u32>,
     ) -> Result<Option<BuiltinOutcome>, Diagnostic> {
-        if let Some(res) = self.try_invoke_hash_builtin(lower, spec, frames, unit_id, line) {
-            return Ok(Some(res));
-        }
         if let Some(res) = self.try_invoke_date_builtin(lower, spec, frames) {
             return Ok(Some(res));
         }
@@ -953,101 +950,6 @@ impl Vm {
             return Ok(Some(res));
         }
         match lower {
-            b"json_encode" => {
-                let mut val = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                if let Value::Object(oid) = val {
-                    let cname = self.heap.object(oid).class_name.clone();
-                    let ckey = normalize_class_name(&cname);
-                    if let Some(m) = self
-                        .classes
-                        .get(&ckey)
-                        .and_then(|c| c.methods.get(b"jsonserialize".as_slice()).cloned())
-                    {
-                        let serialized = self.invoke_method_returning_value(
-                            frames,
-                            m,
-                            Some(oid),
-                            cname,
-                            Vec::new(),
-                            host,
-                        )?;
-                        self.heap.release_object(oid);
-                        val = serialized;
-                    }
-                }
-                let flags = spec.args.get(1).map_or(0, |a| {
-                    frames.last().unwrap().regs[a.reg.0 as usize].to_int(&self.heap)
-                });
-                let res = json_encode_with_classes(&val, flags, &self.heap, Some(&self.classes));
-                self.heap.release_value(&val);
-                match res {
-                    Ok(bytes) => {
-                        self.last_json_error = 0;
-                        self.last_json_error_msg = "No error".to_string();
-                        Ok(Some(BuiltinOutcome::Value(Value::Bytes(bytes))))
-                    }
-                    Err(msg) => {
-                        self.last_json_error = 4;
-                        self.last_json_error_msg = msg.clone();
-                        if (flags & JSON_THROW_ON_ERROR) != 0 {
-                            Ok(Some(BuiltinOutcome::Throw(self.alloc_exc(
-                                b"JsonException",
-                                msg,
-                                unit_id,
-                                line,
-                            ))))
-                        } else {
-                            Ok(Some(BuiltinOutcome::Value(Value::Bool(false))))
-                        }
-                    }
-                }
-            }
-            b"json_decode" => {
-                let raw = spec
-                    .args
-                    .first()
-                    .map(|a| {
-                        frames.last().unwrap().regs[a.reg.0 as usize].to_echo_bytes(&self.heap)
-                    })
-                    .unwrap_or_default();
-                let assoc = spec.args.get(1).is_some_and(|a| {
-                    frames.last().unwrap().regs[a.reg.0 as usize].to_bool(&self.heap)
-                });
-                let flags = spec.args.get(3).map_or(0, |a| {
-                    frames.last().unwrap().regs[a.reg.0 as usize].to_int(&self.heap)
-                });
-                match json_decode(&raw, assoc, &mut self.heap) {
-                    Ok(v) => {
-                        self.last_json_error = 0;
-                        self.last_json_error_msg = "No error".to_string();
-                        Ok(Some(BuiltinOutcome::Value(v)))
-                    }
-                    Err(msg) => {
-                        self.last_json_error = 4;
-                        self.last_json_error_msg = msg.clone();
-                        if (flags & JSON_THROW_ON_ERROR) != 0 {
-                            Ok(Some(BuiltinOutcome::Throw(self.alloc_exc(
-                                b"JsonException",
-                                msg,
-                                unit_id,
-                                line,
-                            ))))
-                        } else {
-                            Ok(Some(BuiltinOutcome::Value(Value::Null)))
-                        }
-                    }
-                }
-            }
-            b"json_last_error" => Ok(Some(BuiltinOutcome::Value(Value::Int(
-                self.last_json_error,
-            )))),
-            b"json_last_error_msg" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
-                self.last_json_error_msg.as_bytes().to_vec(),
-            )))),
-
             // --- Filesystem & Streams ---
             b"basename" => {
                 let path = self.arg_bytes(spec, frames, 0);
@@ -1114,40 +1016,6 @@ impl Vm {
                 };
                 Ok(Some(BuiltinOutcome::Value(Value::Bool(res))))
             }
-            b"in_array" => {
-                let needle = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let hay = spec
-                    .args
-                    .get(1)
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let strict = spec.args.get(2).is_some_and(|a| {
-                    frames.last().unwrap().regs[a.reg.0 as usize].to_bool(&self.heap)
-                });
-                let mut found = false;
-                if let Value::Array(id) = hay {
-                    for (_, v) in self.heap.array(id).raw_entries().iter().flatten() {
-                        let m = if strict {
-                            needle.php_identical(v, &self.heap)
-                        } else {
-                            needle.php_eq(v, &self.heap)
-                        };
-                        if m {
-                            found = true;
-                            break;
-                        }
-                    }
-                    self.heap.release_array(id);
-                } else {
-                    self.heap.release_value(&hay);
-                }
-                self.heap.release_value(&needle);
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(found))))
-            }
-
-            // --- Introspection & Runtime ---
             b"get_class" => {
                 let v = spec
                     .args
@@ -1584,34 +1452,18 @@ impl Vm {
 #[rustfmt::skip]
 pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "array_is_list(array $array)",
-    "array_search(mixed $needle, array $haystack, bool $strict = ?)",
-    "base64_encode(string $string)",
     "basename(string $path, string $suffix = ?)",
-    "bin2hex(string $string)",
     "boolval(mixed $value)",
     "call_user_func(callable $callback, mixed ...$args)",
     "call_user_func_array(callable $callback, array $args)",
     "class_alias(string $class, string $alias, bool $autoload = ?)",
     "class_exists(string $class, bool $autoload = ?)",
-    "crc32(string $string)",
-    "ctype_alnum(mixed $text)",
-    "ctype_alpha(mixed $text)",
-    "ctype_cntrl(mixed $text)",
-    "ctype_digit(mixed $text)",
-    "ctype_graph(mixed $text)",
-    "ctype_lower(mixed $text)",
-    "ctype_print(mixed $text)",
-    "ctype_punct(mixed $text)",
-    "ctype_space(mixed $text)",
-    "ctype_upper(mixed $text)",
-    "ctype_xdigit(mixed $text)",
     "date(string $format, ?int $timestamp = ?)",
     "date_default_timezone_get()",
     "date_default_timezone_set(string $timezoneId)",
     "defined(string $constant_name)",
     "enum_exists(string $enum, bool $autoload = ?)",
     "extension_loaded(string $extension)",
-    "filter_var(mixed $value, int $filter = ?, array|int $options = ?)",
     "function_exists(string $function)",
     "gc_collect_cycles()",
     "get_class(object $object = ?)",
@@ -1619,23 +1471,11 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "getcwd()",
     "gettype(mixed $value)",
     "gmdate(string $format, ?int $timestamp = ?)",
-    "gzcompress(string $data, int $level = ?, int $encoding = ?)",
-    "gzdecode(string $data, int $max_length = ?)",
-    "gzdeflate(string $data, int $level = ?, int $encoding = ?)",
-    "gzencode(string $data, int $level = ?, int $encoding = ?)",
-    "gzinflate(string $data, int $max_length = ?)",
-    "gzuncompress(string $data, int $max_length = ?)",
-    "hash(string $algo, string $data, bool $binary = ?, array $options = ?)",
-    "hash_algos()",
-    "hash_equals(string $known_string, string $user_string)",
-    "hash_file(string $algo, string $filename, bool $binary = ?, array $options = ?)",
-    "hash_hmac(string $algo, string $data, string $key, bool $binary = ?)",
     "header(string $header, bool $replace = ?, int $response_code = ?)",
     "headers_list()",
     "headers_sent(mixed &$filename = ?, mixed &$line = ?)",
     "hrtime(bool $as_number = ?)",
     "http_response_code(int $response_code = ?)",
-    "in_array(mixed $needle, array $haystack, bool $strict = ?)",
     "interface_exists(string $interface, bool $autoload = ?)",
     "is_array(mixed $value)",
     "is_bool(mixed $value)",
@@ -1645,42 +1485,18 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "is_numeric(mixed $value)",
     "is_object(mixed $value)",
     "is_string(mixed $value)",
-    "json_decode(string $json, ?bool $associative = ?, int $depth = ?, int $flags = ?)",
-    "json_encode(mixed $value, int $flags = ?, int $depth = ?)",
-    "json_last_error()",
-    "json_last_error_msg()",
-    "mb_check_encoding(array|string|null $value = ?, ?string $encoding = ?)",
-    "mb_chr(int $codepoint, ?string $encoding = ?)",
-    "mb_convert_encoding(array|string $string, string $to_encoding, array|string|null $from_encoding = ?)",
-    "mb_detect_encoding(string $string, array|string|null $encodings = ?, bool $strict = ?)",
-    "mb_internal_encoding(?string $encoding = ?)",
-    "mb_ord(string $string, ?string $encoding = ?)",
-    "mb_str_split(string $string, int $length = ?, ?string $encoding = ?)",
-    "mb_stripos(string $haystack, string $needle, int $offset = ?, ?string $encoding = ?)",
-    "mb_strlen(string $string, ?string $encoding = ?)",
-    "mb_strpos(string $haystack, string $needle, int $offset = ?, ?string $encoding = ?)",
-    "mb_strrpos(string $haystack, string $needle, int $offset = ?, ?string $encoding = ?)",
-    "mb_strtolower(string $string, ?string $encoding = ?)",
-    "mb_strtoupper(string $string, ?string $encoding = ?)",
-    "mb_substr(string $string, int $start, ?int $length = ?, ?string $encoding = ?)",
-    "md5(string $string, bool $binary = ?)",
     "microtime(bool $as_float = ?)",
     "mime_content_type(mixed $filename)",
     "mktime(int $hour, ?int $minute = ?, ?int $second = ?, ?int $month = ?, ?int $day = ?, ?int $year = ?)",
-    "openssl_digest(string $data, string $digest_algo, bool $binary = ?)",
-    "openssl_random_pseudo_bytes(int $length, mixed &$strong_result = ?)",
     "php_sapi_name()",
     "php_uname(string $mode = ?)",
     "phpinfo(int $flags = ?)",
     "phpversion(?string $extension = ?)",
-    "random_bytes(int $length)",
-    "random_int(int $min, int $max)",
     "register_shutdown_function(callable $callback, mixed ...$args)",
     "session_destroy()",
     "session_id(?string $id = ?)",
     "session_start(array $options = ?)",
     "setcookie(string $name, string $value = ?, array|int $expires_or_options = ?, string $path = ?, string $domain = ?, bool $secure = ?, bool $httponly = ?)",
-    "sha1(string $string, bool $binary = ?)",
     "spl_object_hash(object $object)",
     "spl_object_id(object $object)",
     "str_contains(string $haystack, string $needle)",

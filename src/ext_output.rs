@@ -77,7 +77,8 @@ fn contents(vm: &Vm) -> Value {
 }
 
 fn ob_start(vm: &mut Vm, c: &mut Call) -> NativeResult {
-    if vm.ob_stack.iter().any(|b| b.busy) {
+    // Nothing is ever pushed on top of a busy buffer.
+    if vm.ob_stack.last().is_some_and(|b| b.busy) {
         let msg = "ob_start(): Cannot use output buffering in output buffering display handlers";
         return Err(Fail::Abort(vm.fatal_here(c.frames, msg.to_string())));
     }

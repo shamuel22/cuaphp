@@ -93,10 +93,6 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
         Ok(declared(vm, |k| k == ClassKind::Trait))
     }),
     (
-        "json_validate(string $json, int $depth = 512, int $flags = 0)",
-        json_validate,
-    ),
-    (
         "getopt(string $short_options, array $long_options = [], mixed &$rest_index = null)",
         getopt,
     ),
@@ -515,27 +511,6 @@ fn declared(vm: &mut Vm, wanted: fn(ClassKind) -> bool) -> Value {
         out.push(Value::Bytes(name));
     }
     array_value(vm, out)
-}
-
-fn json_validate(vm: &mut Vm, c: &mut Call) -> NativeResult {
-    let depth = if c.has(1) { c.int(1, 512) } else { 512 };
-    if depth < 1 {
-        return Err(c.value_error(vm, 1, "depth", "must be greater than 0"));
-    }
-    let flags = c.int(2, 0);
-    if flags & !(1 << 20) != 0 {
-        let what = "must be a valid flag (allowed flags: JSON_INVALID_UTF8_IGNORE)";
-        return Err(c.value_error(vm, 2, "flags", what));
-    }
-    let args = vec![
-        Value::Bytes(c.bytes(0).to_vec()),
-        Value::Bool(true),
-        Value::Int(depth),
-        Value::Int(flags),
-    ];
-    let v = c.invoke(vm, &string("json_decode"), args)?;
-    vm.heap.release_value(&v);
-    Ok(Value::Bool(vm.last_json_error == 0))
 }
 
 /// `getopt()`: options of the command line, in the order they were given.

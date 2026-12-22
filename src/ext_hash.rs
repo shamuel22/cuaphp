@@ -7,13 +7,31 @@
 use std::fs::File;
 use std::io::Read;
 
-use crate::bytecode::{CallSpec, UnitId};
 use crate::heap::PhpArray;
-use crate::stdlib::BuiltinOutcome;
-use crate::value::Value;
-use crate::vm::{CallFrame, Vm};
+use crate::native::{Call, Fail, NativeDecl, NativeResult, array_value, string};
+use crate::value::{Value, given_type_name};
+use crate::vm::Vm;
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
+    sha256_from(
+        [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ],
+        data,
+    )
+}
+
+/// SHA-224 (FIPS 180-4): SHA-256 with other initial values, cut to 28 bytes.
+pub fn sha224(data: &[u8]) -> Vec<u8> {
+    let start = [
+        0xc1059ed8, 0x367cd507, 0x3070dd17, 0xf70e5939, 0xffc00b31, 0x68581511, 0x64f98fa7,
+        0xbefa4fa4,
+    ];
+    sha256_from(start, data)[..28].to_vec()
+}
+
+fn sha256_from(mut h: [u32; 8], data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -25,10 +43,6 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
         0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
         0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
     let mut msg = data.to_vec();
@@ -94,6 +108,35 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
 }
 
 pub fn sha512(data: &[u8]) -> [u8; 64] {
+    let start = [
+        0x6a09e667f3bcc908,
+        0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,
+        0xa54ff53a5f1d36f1,
+        0x510e527fade682d1,
+        0x9b05688c2b3e6c1f,
+        0x1f83d9abfb41bd6b,
+        0x5be0cd19137e2179,
+    ];
+    sha512_from(start, data)
+}
+
+/// SHA-384 (FIPS 180-4): SHA-512 with other initial values, cut to 48 bytes.
+pub fn sha384(data: &[u8]) -> Vec<u8> {
+    let start = [
+        0xcbbb9d5dc1059ed8,
+        0x629a292a367cd507,
+        0x9159015a3070dd17,
+        0x152fecd8f70e5939,
+        0x67332667ffc00b31,
+        0x8eb44a8768581511,
+        0xdb0c2e0d64f98fa7,
+        0x47b5481dbefa4fa4,
+    ];
+    sha512_from(start, data)[..48].to_vec()
+}
+
+fn sha512_from(mut h: [u64; 8], data: &[u8]) -> [u8; 64] {
     const K: [u64; 80] = [
         0x428a2f98d728ae22,
         0x7137449123ef65cd,
@@ -175,16 +218,6 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
         0x597f299cfc657e2a,
         0x5fcb6fab3ad6faec,
         0x6c44198c4a475817,
-    ];
-    let mut h: [u64; 8] = [
-        0x6a09e667f3bcc908,
-        0xbb67ae8584caa73b,
-        0x3c6ef372fe94f82b,
-        0xa54ff53a5f1d36f1,
-        0x510e527fade682d1,
-        0x9b05688c2b3e6c1f,
-        0x1f83d9abfb41bd6b,
-        0x5be0cd19137e2179,
     ];
     let bit_len = (data.len() as u128).wrapping_mul(8);
     let mut msg = data.to_vec();
@@ -389,9 +422,29 @@ pub fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
+/// The CRC that PHP calls "crc32": the same polynomial with the most significant bit first.
+fn crc32_bzip2(data: &[u8]) -> u32 {
+    let crc = data.iter().fold(!0u32, |crc, b| {
+        (0..8).fold(crc ^ u32::from(*b) << 24, |crc, _| {
+            crc << 1 ^ if crc >> 31 == 1 { 0x04c1_1db7 } else { 0 }
+        })
+    });
+    !crc
+}
+
 pub fn digest_algo(algo: &str, data: &[u8]) -> Option<Vec<u8>> {
     match algo.to_ascii_lowercase().as_str() {
+        "sha224" => Some(sha224(data)),
         "sha256" => Some(sha256(data).to_vec()),
+        "sha384" => Some(sha384(data)),
+        "adler32" => {
+            let (a, b) = data.iter().fold((1u32, 0u32), |(a, b), d| {
+                let a = (a + u32::from(*d)) % 65521;
+                (a, (a + b) % 65521)
+            });
+            Some((b << 16 | a).to_be_bytes().to_vec())
+        }
+        "crc32" => Some(crc32_bzip2(data).to_le_bytes().to_vec()),
         "sha512" => Some(sha512(data).to_vec()),
         "sha1" => Some(sha1(data).to_vec()),
         "md5" => Some(md5(data).to_vec()),
@@ -402,8 +455,8 @@ pub fn digest_algo(algo: &str, data: &[u8]) -> Option<Vec<u8>> {
 
 pub fn hmac_algo(algo: &str, key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
     let block_size = match algo.to_ascii_lowercase().as_str() {
-        "sha256" | "sha1" | "md5" => 64,
-        "sha512" => 128,
+        "sha224" | "sha256" | "sha1" | "md5" => 64,
+        "sha384" | "sha512" => 128,
         _ => return None,
     };
     let mut k_block = vec![0u8; block_size];
@@ -541,184 +594,241 @@ pub fn os_random_bytes(len: usize) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-impl Vm {
-    pub(crate) fn try_invoke_hash_builtin(
-        &mut self,
-        lower: &[u8],
-        spec: &CallSpec,
-        frames: &[CallFrame],
-        unit_id: UnitId,
-        line: Option<u32>,
-    ) -> Option<BuiltinOutcome> {
-        let arg_b = |i: usize| -> Vec<u8> {
-            spec.args
-                .get(i)
-                .map(|a| frames.last().unwrap().regs[a.reg.0 as usize].to_echo_bytes(&self.heap))
-                .unwrap_or_default()
-        };
-        let arg_bool = |i: usize| -> bool {
-            spec.args
-                .get(i)
-                .is_some_and(|a| frames.last().unwrap().regs[a.reg.0 as usize].to_bool(&self.heap))
-        };
-        let arg_int = |i: usize, def: i64| -> i64 {
-            spec.args.get(i).map_or(def, |a| {
-                frames.last().unwrap().regs[a.reg.0 as usize].to_int(&self.heap)
-            })
-        };
+/// Hash algorithms, and whether HMAC may use them.
+const ALGORITHMS: [(&str, bool); 9] = [
+    ("md5", true),
+    ("sha1", true),
+    ("sha224", true),
+    ("sha256", true),
+    ("sha384", true),
+    ("sha512", true),
+    ("adler32", false),
+    ("crc32", false),
+    ("crc32b", false),
+];
 
-        match lower {
-            b"hash" | b"openssl_digest" => {
-                let algo = String::from_utf8_lossy(&arg_b(0)).into_owned();
-                let data = arg_b(1);
-                let raw = arg_bool(2);
-                match digest_algo(&algo, &data) {
-                    Some(d) => Some(BuiltinOutcome::Value(Value::Bytes(if raw {
-                        d
-                    } else {
-                        to_hex(&d)
-                    }))),
-                    None => Some(BuiltinOutcome::Throw(self.alloc_exc(
-                        b"ValueError",
-                        format!("hash(): Unknown hashing algorithm: {algo}"),
-                        unit_id,
-                        line,
-                    ))),
-                }
+pub(crate) const FUNCTIONS: &[NativeDecl] = &[
+    (
+        "hash(string $algo, string $data, bool $binary = false, array $options = [])",
+        |vm, c| {
+            let data = std::mem::replace(&mut c.args[1], Value::Null);
+            digest(vm, c, 0, &data, 2)
+        },
+    ),
+    (
+        "hash_file(string $algo, string $filename, bool $binary = false, array $options = [])",
+        |vm, c| {
+            known(vm, c, 0, false)?;
+            let data = {
+                let name = c.args[1].clone();
+                c.invoke(vm, &string("file_get_contents"), vec![name])?
+            };
+            match &data {
+                Value::Bytes(_) => digest(vm, c, 0, &data, 2),
+                _ => Ok(Value::Bool(false)),
             }
-            b"hash_file" => {
-                let algo = String::from_utf8_lossy(&arg_b(0)).into_owned();
-                let path = String::from_utf8_lossy(&arg_b(1)).into_owned();
-                let raw = arg_bool(2);
-                let Ok(bytes) = self.read_file(&path) else {
-                    return Some(BuiltinOutcome::Value(Value::Bool(false)));
-                };
-                match digest_algo(&algo, &bytes) {
-                    Some(d) => Some(BuiltinOutcome::Value(Value::Bytes(if raw {
-                        d
-                    } else {
-                        to_hex(&d)
-                    }))),
-                    None => Some(BuiltinOutcome::Value(Value::Bool(false))),
-                }
+        },
+    ),
+    (
+        "hash_hmac(string $algo, string $data, string $key, bool $binary = false)",
+        |vm, c| {
+            known(vm, c, 0, true)?;
+            Ok(match hmac_algo(&c.text(0), c.bytes(2), c.bytes(1)) {
+                Some(d) => shown(d, c.boolean(3, false)),
+                None => Value::Bool(false),
+            })
+        },
+    ),
+    (
+        "hash_pbkdf2(string $algo, string $password, string $salt, int $iterations, int $length = 0, bool $binary = false, array $options = [])",
+        hash_pbkdf2,
+    ),
+    ("hash_algos()", |vm, _| {
+        let mut out = PhpArray::new();
+        for (name, _) in ALGORITHMS {
+            out.push(string(name));
+        }
+        Ok(array_value(vm, out))
+    }),
+    ("hash_hmac_algos()", |vm, _| {
+        let mut out = PhpArray::new();
+        for (name, _) in ALGORITHMS.iter().filter(|(_, hmac)| *hmac) {
+            out.push(string(*name));
+        }
+        Ok(array_value(vm, out))
+    }),
+    (
+        "hash_equals(mixed $known_string, mixed $user_string)",
+        hash_equals,
+    ),
+    ("md5(string $string, bool $binary = false)", |_, c| {
+        Ok(shown(md5(c.bytes(0)).to_vec(), c.boolean(1, false)))
+    }),
+    ("sha1(string $string, bool $binary = false)", |_, c| {
+        Ok(shown(sha1(c.bytes(0)).to_vec(), c.boolean(1, false)))
+    }),
+    ("crc32(string $string)", |_, c| {
+        Ok(Value::Int(i64::from(crc32(c.bytes(0)))))
+    }),
+    ("bin2hex(string $string)", |vm, c| {
+        vm.reserve_memory(c.frames, c.bytes(0).len().saturating_mul(2))?;
+        Ok(Value::Bytes(to_hex(c.bytes(0))))
+    }),
+    ("base64_encode(string $string)", |vm, c| {
+        vm.reserve_memory(c.frames, c.bytes(0).len().saturating_mul(2))?;
+        Ok(Value::Bytes(base64_encode(c.bytes(0))))
+    }),
+    ("random_bytes(int $length)", random),
+    (
+        "openssl_random_pseudo_bytes(int $length, mixed &$strong_result = null)",
+        |vm, c| {
+            let bytes = random(vm, c)?;
+            c.assign(vm, 1, Value::Bool(true));
+            Ok(bytes)
+        },
+    ),
+    (
+        "openssl_digest(string $data, string $digest_algo, bool $binary = false)",
+        |vm, c| match digest_algo(&c.text(1), c.bytes(0)) {
+            Some(d) => Ok(shown(d, c.boolean(2, false))),
+            None => {
+                c.warn(vm, "Unknown digest algorithm");
+                Ok(Value::Bool(false))
             }
-            b"hash_hmac" => {
-                let algo = String::from_utf8_lossy(&arg_b(0)).into_owned();
-                let data = arg_b(1);
-                let key = arg_b(2);
-                let raw = arg_bool(3);
-                match hmac_algo(&algo, &key, &data) {
-                    Some(d) => Some(BuiltinOutcome::Value(Value::Bytes(if raw {
-                        d
-                    } else {
-                        to_hex(&d)
-                    }))),
-                    None => Some(BuiltinOutcome::Throw(self.alloc_exc(
-                        b"ValueError",
-                        format!("hash_hmac(): Unknown hashing algorithm: {algo}"),
-                        unit_id,
-                        line,
-                    ))),
-                }
+        },
+    ),
+    ("random_int(int $min, int $max)", random_int),
+];
+
+fn shown(digest: Vec<u8>, binary: bool) -> Value {
+    Value::Bytes(if binary { digest } else { to_hex(&digest) })
+}
+
+/// Fail unless argument `i` names an algorithm.
+fn known(vm: &mut Vm, c: &Call, i: usize, hmac: bool) -> Result<(), Fail> {
+    let name = c.text(i).to_ascii_lowercase();
+    if ALGORITHMS
+        .iter()
+        .any(|(n, keyed)| *n == name && (*keyed || !hmac))
+    {
+        return Ok(());
+    }
+    let what = if hmac {
+        "must be a valid cryptographic hashing algorithm"
+    } else {
+        "must be a valid hashing algorithm"
+    };
+    Err(c.value_error(vm, i, "algo", what))
+}
+
+fn digest(vm: &mut Vm, c: &Call, algo: usize, data: &Value, binary: usize) -> NativeResult {
+    known(vm, c, algo, false)?;
+    let Value::Bytes(data) = data else {
+        return Ok(Value::Bool(false));
+    };
+    Ok(match digest_algo(&c.text(algo), data) {
+        Some(d) => shown(d, c.boolean(binary, false)),
+        None => Value::Bool(false),
+    })
+}
+
+fn hash_pbkdf2(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    known(vm, c, 0, true)?;
+    let (rounds, length) = (c.int(3, 0), c.int(4, 0));
+    if rounds <= 0 {
+        return Err(c.value_error(vm, 3, "iterations", "must be greater than 0"));
+    }
+    let Ok(length) = usize::try_from(length) else {
+        let what = "must be greater than or equal to 0";
+        return Err(c.value_error(vm, 4, "length", what));
+    };
+    vm.reserve_memory(c.frames, length)?;
+    let (algo, binary) = (c.text(0), c.boolean(5, false));
+    let mac = |data: &[u8]| hmac_algo(&algo, c.bytes(1), data).unwrap_or_default();
+    let size = mac(b"").len();
+    let wanted = match length {
+        0 => size,
+        n if binary => n,
+        n => n.div_ceil(2),
+    };
+    let mut out = Vec::with_capacity(wanted + size);
+    for block in 1u32.. {
+        if out.len() >= wanted {
+            break;
+        }
+        let mut salted = c.bytes(2).to_vec();
+        salted.extend_from_slice(&block.to_be_bytes());
+        let mut last = mac(&salted);
+        let mut sum = last.clone();
+        for round in 1..rounds {
+            // Long derivations are subject to the time limits like any other loop.
+            if round % 4096 == 0 {
+                vm.after_wait(c.frames)?;
             }
-            b"hash_algos" => {
-                let mut arr = PhpArray::new();
-                for name in ["md5", "sha1", "sha256", "sha512", "crc32b"] {
-                    arr.push(Value::Bytes(name.as_bytes().to_vec()));
-                }
-                Some(BuiltinOutcome::Value(Value::Array(
-                    self.heap.alloc_array(arr),
-                )))
+            last = mac(&last);
+            for (s, l) in sum.iter_mut().zip(&last) {
+                *s ^= l;
             }
-            b"hash_equals" => {
-                let a = arg_b(0);
-                let b = arg_b(1);
-                if a.len() != b.len() {
-                    return Some(BuiltinOutcome::Value(Value::Bool(false)));
-                }
-                let mut diff = 0u8;
-                for (x, y) in a.iter().zip(b.iter()) {
-                    diff |= x ^ y;
-                }
-                Some(BuiltinOutcome::Value(Value::Bool(diff == 0)))
-            }
-            b"md5" => {
-                let data = arg_b(0);
-                let raw = arg_bool(1);
-                let d = md5(&data);
-                Some(BuiltinOutcome::Value(Value::Bytes(if raw {
-                    d.to_vec()
-                } else {
-                    to_hex(&d)
-                })))
-            }
-            b"sha1" => {
-                let data = arg_b(0);
-                let raw = arg_bool(1);
-                let d = sha1(&data);
-                Some(BuiltinOutcome::Value(Value::Bytes(if raw {
-                    d.to_vec()
-                } else {
-                    to_hex(&d)
-                })))
-            }
-            b"crc32" => Some(BuiltinOutcome::Value(Value::Int(i64::from(crc32(&arg_b(
-                0,
-            )))))),
-            b"bin2hex" => Some(BuiltinOutcome::Value(Value::Bytes(to_hex(&arg_b(0))))),
-            b"base64_encode" => Some(BuiltinOutcome::Value(Value::Bytes(base64_encode(&arg_b(
-                0,
-            ))))),
-            b"random_bytes" | b"openssl_random_pseudo_bytes" => {
-                let len = arg_int(0, 0);
-                if len < 1 {
-                    return Some(BuiltinOutcome::Throw(self.alloc_exc(
-                        b"ValueError",
-                        "random_bytes(): Argument #1 ($length) must be greater than 0".to_string(),
-                        unit_id,
-                        line,
-                    )));
-                }
-                match os_random_bytes(len as usize) {
-                    Ok(b) => Some(BuiltinOutcome::Value(Value::Bytes(b))),
-                    Err(msg) => Some(BuiltinOutcome::Throw(self.alloc_exc(
-                        b"RuntimeException",
-                        msg,
-                        unit_id,
-                        line,
-                    ))),
-                }
-            }
-            b"random_int" => {
-                let min = arg_int(0, 0);
-                let max = arg_int(1, i64::MAX);
-                if min > max {
-                    return Some(BuiltinOutcome::Throw(self.alloc_exc(
-                        b"ValueError",
-                        "random_int(): Argument #1 ($min) must be less than or equal to argument #2 ($max)".to_string(),
-                        unit_id,
-                        line,
-                    )));
-                }
-                let span = (max as i128 - min as i128) as u128 + 1;
-                match os_random_bytes(8) {
-                    Ok(bytes) => {
-                        let r = u64::from_le_bytes([
-                            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6],
-                            bytes[7],
-                        ]);
-                        let val = min as i128 + (u128::from(r) % span) as i128;
-                        Some(BuiltinOutcome::Value(Value::Int(val as i64)))
-                    }
-                    Err(msg) => Some(BuiltinOutcome::Throw(self.alloc_exc(
-                        b"RuntimeException",
-                        msg,
-                        unit_id,
-                        line,
-                    ))),
-                }
-            }
-            _ => None,
+        }
+        out.extend_from_slice(&sum);
+    }
+    out.truncate(wanted);
+    let mut out = if binary { out } else { to_hex(&out) };
+    if length > 0 {
+        out.truncate(length);
+    }
+    Ok(Value::Bytes(out))
+}
+
+fn hash_equals(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    for (i, name) in ["known_string", "user_string"].iter().enumerate() {
+        if !matches!(c.args[i], Value::Bytes(_)) {
+            let given = given_type_name(&c.args[i], &vm.heap);
+            let msg = format!(
+                "hash_equals(): Argument #{} (${name}) must be of type string, {given} given",
+                i + 1
+            );
+            return Err(c.throw(vm, b"TypeError", msg));
+        }
+    }
+    let (a, b) = (c.bytes(0), c.bytes(1));
+    let diff = a.iter().zip(b).fold(0, |diff, (x, y)| diff | (x ^ y));
+    Ok(Value::Bool(
+        a.len() == b.len() && std::hint::black_box(diff) == 0,
+    ))
+}
+
+fn random(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let len = c.int(0, 0);
+    if len < 1 {
+        return Err(c.value_error(vm, 0, "length", "must be greater than 0"));
+    }
+    vm.reserve_memory(c.frames, len as usize)?;
+    match os_random_bytes(len as usize) {
+        Ok(bytes) => Ok(Value::Bytes(bytes)),
+        Err(msg) => Err(c.throw(vm, b"Random\\RandomException", msg)),
+    }
+}
+
+fn random_int(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let (min, max) = (c.int(0, 0), c.int(1, 0));
+    if min > max {
+        let what = "must be less than or equal to argument #2 ($max)";
+        return Err(c.value_error(vm, 0, "min", what));
+    }
+    let span = max.wrapping_sub(min) as u64;
+    loop {
+        let bytes = match os_random_bytes(8) {
+            Ok(bytes) => bytes,
+            Err(msg) => return Err(c.throw(vm, b"Random\\RandomException", msg)),
+        };
+        let r = bytes.iter().fold(0, |n, b| n << 8 | u64::from(*b));
+        let Some(count) = span.checked_add(1) else {
+            return Ok(Value::Int(min.wrapping_add(r as i64)));
+        };
+        // Numbers past the last whole multiple would favour the low results.
+        if r < u64::MAX - u64::MAX % count {
+            return Ok(Value::Int(min.wrapping_add((r % count) as i64)));
         }
     }
 }

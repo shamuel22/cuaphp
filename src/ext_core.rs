@@ -18,6 +18,39 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
         "version_compare(string $version1, string $version2, ?string $operator = null)",
         version_compare,
     ),
+    ("ctype_alnum(mixed $text)", |vm, c| {
+        ctype(vm, c, |b| b.is_ascii_alphanumeric())
+    }),
+    ("ctype_alpha(mixed $text)", |vm, c| {
+        ctype(vm, c, |b| b.is_ascii_alphabetic())
+    }),
+    ("ctype_cntrl(mixed $text)", |vm, c| {
+        ctype(vm, c, |b| b.is_ascii_control())
+    }),
+    ("ctype_digit(mixed $text)", |vm, c| {
+        ctype(vm, c, |b| b.is_ascii_digit())
+    }),
+    ("ctype_graph(mixed $text)", |vm, c| {
+        ctype(vm, c, |b| b.is_ascii_graphic())
+    }),
+    ("ctype_lower(mixed $text)", |vm, c| {
+        ctype(vm, c, |b| b.is_ascii_lowercase())
+    }),
+    ("ctype_print(mixed $text)", |vm, c| {
+        ctype(vm, c, |b| matches!(b, b' '..=b'~'))
+    }),
+    ("ctype_punct(mixed $text)", |vm, c| {
+        ctype(vm, c, |b| b.is_ascii_punctuation())
+    }),
+    ("ctype_space(mixed $text)", |vm, c| {
+        ctype(vm, c, |b| matches!(b, b' ' | 9..=13))
+    }),
+    ("ctype_upper(mixed $text)", |vm, c| {
+        ctype(vm, c, |b| b.is_ascii_uppercase())
+    }),
+    ("ctype_xdigit(mixed $text)", |vm, c| {
+        ctype(vm, c, |b| b.is_ascii_hexdigit())
+    }),
 ];
 
 /// First argument, or element of the only argument, that no other one exceeds in direction `want`.
@@ -46,6 +79,7 @@ fn extreme(vm: &mut Vm, c: &mut Call, want: Ordering) -> NativeResult {
         }
     }
     let best = best.clone();
+    vm.finish_compare(c.frames)?;
     Ok(vm.heap.clone_deref(&best))
 }
 
@@ -172,4 +206,27 @@ fn version_compare(vm: &mut Vm, c: &mut Call) -> NativeResult {
         }
     };
     Ok(Value::Bool(holds))
+}
+
+fn ctype(vm: &mut Vm, c: &mut Call, wanted: fn(u8) -> bool) -> NativeResult {
+    if let Value::Bytes(text) = &c.args[0] {
+        return Ok(Value::Bool(
+            !text.is_empty() && text.iter().all(|b| wanted(*b)),
+        ));
+    }
+    let given = given_type_name(&c.args[0], &vm.heap);
+    let msg = format!(
+        "{}(): Argument of type {given} will be interpreted as string in the future",
+        c.name
+    );
+    c.raise(vm, crate::vm::E_DEPRECATED, msg);
+    let Value::Int(n) = c.args[0] else {
+        return Ok(Value::Bool(false));
+    };
+    // Small numbers are the codes of characters; -128 to -1 are those of signed bytes.
+    Ok(Value::Bool(match n {
+        0..=255 => wanted(n as u8),
+        -128..=-1 => wanted((n + 256) as u8),
+        n => n.to_string().bytes().all(wanted),
+    }))
 }

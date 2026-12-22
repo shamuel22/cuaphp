@@ -1,0 +1,365 @@
+nested, plain: '{"0":[{"cents":5,"half":{"cents":2,"half":{"cents":1,"half":null}}}],"k":{"a":1}}' | 0 No error
+nested, pretty: '{
+    "0": [
+        {
+            "cents": 5,
+            "half": {
+                "cents": 2,
+                "half": {
+                    "cents": 1,
+                    "half": null
+                }
+            }
+        }
+    ],
+    "k": {
+        "a": 1
+    }
+}' | 0 No error
+nested, raw: '{"0":[{"cents":5,"half":{"cents":2,"half":{"cents":1,"half":null}}}],"k":{"a":1}}' | 0 No error
+nested, hex: '{"0":{"0":{"cents":5,"half":{"cents":2,"half":{"cents":1,"half":null}}}},"k":{"a":1}}' | 0 No error
+nested, partial: '{"0":[{"cents":5,"half":{"cents":2,"half":{"cents":1,"half":null}}}],"k":{"a":1}}' | 0 No error
+nested, ignore: '{"0":[{"cents":5,"half":{"cents":2,"half":{"cents":1,"half":null}}}],"k":{"a":1}}' | 0 No error
+nested, substitute: '{"0":[{"cents":5,"half":{"cents":2,"half":{"cents":1,"half":null}}}],"k":{"a":1}}' | 0 No error
+nested, throw: '{"0":[{"cents":5,"half":{"cents":2,"half":{"cents":1,"half":null}}}],"k":{"a":1}}' | 0 No error
+enum, plain: '["h"]' | 0 No error
+enum, pretty: '[
+    "h"
+]' | 0 No error
+enum, raw: '["h"]' | 0 No error
+enum, hex: '{"0":"h"}' | 0 No error
+enum, partial: '["h"]' | 0 No error
+enum, ignore: '["h"]' | 0 No error
+enum, substitute: '["h"]' | 0 No error
+enum, throw: '["h"]' | 0 No error
+bare enum, plain: false | 11 Non-backed enums have no default serialization
+bare enum, pretty: false | 11 Non-backed enums have no default serialization
+bare enum, raw: false | 11 Non-backed enums have no default serialization
+bare enum, hex: false | 11 Non-backed enums have no default serialization
+bare enum, partial: '[0]' | 11 Non-backed enums have no default serialization
+bare enum, ignore: false | 11 Non-backed enums have no default serialization
+bare enum, substitute: false | 11 Non-backed enums have no default serialization
+bare enum, throw: JsonException(11): Non-backed enums have no default serialization | 11
+object, plain: '{"p":1,"3":2}' | 0 No error
+object, pretty: '{
+    "p": 1,
+    "3": 2
+}' | 0 No error
+object, raw: '{"p":1,"3":2}' | 0 No error
+object, hex: '{"p":1,"3":2}' | 0 No error
+object, partial: '{"p":1,"3":2}' | 0 No error
+object, ignore: '{"p":1,"3":2}' | 0 No error
+object, substitute: '{"p":1,"3":2}' | 0 No error
+object, throw: '{"p":1,"3":2}' | 0 No error
+floats, plain: '[1,0.1,1.0e+100,-0,1.5e-9]' | 0 No error
+floats, pretty: '[
+    1,
+    0.1,
+    1.0e+100,
+    -0,
+    1.5e-9
+]' | 0 No error
+floats, raw: '[1.0,0.1,1.0e+100,-0.0,1.5e-9]' | 0 No error
+floats, hex: '{"0":1,"1":0.1,"2":1.0e+100,"3":-0,"4":1.5e-9}' | 0 No error
+floats, partial: '[1,0.1,1.0e+100,-0,1.5e-9]' | 0 No error
+floats, ignore: '[1,0.1,1.0e+100,-0,1.5e-9]' | 0 No error
+floats, substitute: '[1,0.1,1.0e+100,-0,1.5e-9]' | 0 No error
+floats, throw: '[1,0.1,1.0e+100,-0,1.5e-9]' | 0 No error
+infinite, plain: false | 7 Inf and NaN cannot be JSON encoded
+infinite, pretty: false | 7 Inf and NaN cannot be JSON encoded
+infinite, raw: false | 7 Inf and NaN cannot be JSON encoded
+infinite, hex: false | 7 Inf and NaN cannot be JSON encoded
+infinite, partial: '[1,0,2]' | 7 Inf and NaN cannot be JSON encoded
+infinite, ignore: false | 7 Inf and NaN cannot be JSON encoded
+infinite, substitute: false | 7 Inf and NaN cannot be JSON encoded
+infinite, throw: JsonException(7): Inf and NaN cannot be JSON encoded | 7
+bytes, plain: false | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+bytes, pretty: false | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+bytes, raw: false | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+bytes, hex: false | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+bytes, partial: '["ok",null]' | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+bytes, ignore: '["ok","ab"]' | 0 No error
+bytes, substitute: '["ok","a\\ufffdb"]' | 0 No error
+bytes, throw: JsonException(5): Malformed UTF-8 characters, possibly incorrectly encoded | 0
+bad key, plain: false | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+bad key, pretty: false | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+bad key, raw: false | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+bad key, hex: false | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+bad key, partial: '{"":1}' | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+bad key, ignore: '{"":1}' | 0 No error
+bad key, substitute: '{"\\ufffd":1}' | 0 No error
+bad key, throw: JsonException(5): Malformed UTF-8 characters, possibly incorrectly encoded | 0
+escapes, plain: '"\\"\\\\\\/<>&\'\\b\\f\\n\\r\\t\\u0001 \\u00e9\\u2028\\ud83d\\ude00"' | 0 No error
+escapes, pretty: '"\\"\\\\\\/<>&\'\\b\\f\\n\\r\\t\\u0001 \\u00e9\\u2028\\ud83d\\ude00"' | 0 No error
+escapes, raw: '"\\"\\\\/<>&\'\\b\\f\\n\\r\\t\\u0001 é\\u2028😀"' | 0 No error
+escapes, hex: '"\\u0022\\\\\\/\\u003C\\u003E\\u0026\\u0027\\b\\f\\n\\r\\t\\u0001 \\u00e9\\u2028\\ud83d\\ude00"' | 0 No error
+escapes, partial: '"\\"\\\\\\/<>&\'\\b\\f\\n\\r\\t\\u0001 é 😀"' | 0 No error
+escapes, ignore: '"\\"\\\\\\/<>&\'\\b\\f\\n\\r\\t\\u0001 \\u00e9\\u2028\\ud83d\\ude00"' | 0 No error
+escapes, substitute: '"\\"\\\\\\/<>&\'\\b\\f\\n\\r\\t\\u0001 \\u00e9\\u2028\\ud83d\\ude00"' | 0 No error
+escapes, throw: '"\\"\\\\\\/<>&\'\\b\\f\\n\\r\\t\\u0001 \\u00e9\\u2028\\ud83d\\ude00"' | 0 No error
+numeric, plain: '["12","1.5","1e3","x"," 7"]' | 0 No error
+numeric, pretty: '[
+    "12",
+    "1.5",
+    "1e3",
+    "x",
+    " 7"
+]' | 0 No error
+numeric, raw: '["12","1.5","1e3","x"," 7"]' | 0 No error
+numeric, hex: '{"0":12,"1":1.5,"2":1000,"3":"x","4":7}' | 0 No error
+numeric, partial: '["12","1.5","1e3","x"," 7"]' | 0 No error
+numeric, ignore: '["12","1.5","1e3","x"," 7"]' | 0 No error
+numeric, substitute: '["12","1.5","1e3","x"," 7"]' | 0 No error
+numeric, throw: '["12","1.5","1e3","x"," 7"]' | 0 No error
+empty, plain: '[[],{},"",null]' | 0 No error
+empty, pretty: '[
+    [],
+    {},
+    "",
+    null
+]' | 0 No error
+empty, raw: '[[],{},"",null]' | 0 No error
+empty, hex: '{"0":{},"1":{},"2":"","3":null}' | 0 No error
+empty, partial: '[[],{},"",null]' | 0 No error
+empty, ignore: '[[],{},"",null]' | 0 No error
+empty, substitute: '[[],{},"",null]' | 0 No error
+empty, throw: '[[],{},"",null]' | 0 No error
+gaps, plain: '{"1":"a","2":"b"}' | 0 No error
+gaps, pretty: '{
+    "1": "a",
+    "2": "b"
+}' | 0 No error
+gaps, raw: '{"1":"a","2":"b"}' | 0 No error
+gaps, hex: '{"1":"a","2":"b"}' | 0 No error
+gaps, partial: '{"1":"a","2":"b"}' | 0 No error
+gaps, ignore: '{"1":"a","2":"b"}' | 0 No error
+gaps, substitute: '{"1":"a","2":"b"}' | 0 No error
+gaps, throw: '{"1":"a","2":"b"}' | 0 No error
+array loop, plain: false | 6 Recursion detected
+array loop, pretty: false | 6 Recursion detected
+array loop, raw: false | 6 Recursion detected
+array loop, hex: false | 6 Recursion detected
+array loop, partial: '{"x":1,"me":null}' | 6 Recursion detected
+array loop, ignore: false | 6 Recursion detected
+array loop, substitute: false | 6 Recursion detected
+array loop, throw: JsonException(6): Recursion detected | 6
+object loop, plain: false | 6 Recursion detected
+object loop, pretty: false | 6 Recursion detected
+object loop, raw: false | 6 Recursion detected
+object loop, hex: false | 6 Recursion detected
+object loop, partial: '{"ring":null}' | 6 Recursion detected
+object loop, ignore: false | 6 Recursion detected
+object loop, substitute: false | 6 Recursion detected
+object loop, throw: JsonException(6): Recursion detected | 6
+closure, plain: '[{}]' | 0 No error
+closure, pretty: '[
+    {}
+]' | 0 No error
+closure, raw: '[{}]' | 0 No error
+closure, hex: '{"0":{}}' | 0 No error
+closure, partial: '[{}]' | 0 No error
+closure, ignore: '[{}]' | 0 No error
+closure, substitute: '[{}]' | 0 No error
+closure, throw: '[{}]' | 0 No error
+resource, plain: false | 8 Type is not supported
+resource, pretty: false | 8 Type is not supported
+resource, raw: false | 8 Type is not supported
+resource, hex: false | 8 Type is not supported
+resource, partial: '[null]' | 8 Type is not supported
+resource, ignore: false | 8 Type is not supported
+resource, substitute: false | 8 Type is not supported
+resource, throw: JsonException(8): Type is not supported | 8
+depth 0: false | 1 Maximum stack depth exceeded
+partial depth 0: '[[1]]' | 1 Maximum stack depth exceeded
+depth 1: false | 1 Maximum stack depth exceeded
+partial depth 1: '[[1]]' | 1 Maximum stack depth exceeded
+depth 2: '[[1]]' | 0 No error
+partial depth 2: '[[1]]' | 0 No error
+depth 3: '[[1]]' | 0 No error
+partial depth 3: '[[1]]' | 0 No error
+thrower: DomainException(0): no | 0
+{"a":{"b":[1,2.5,"x"],"":true},"0":null}: (object) array(
+   'a' => 
+  (object) array(
+     'b' => 
+    array (
+      0 => 1,
+      1 => 2.5,
+      2 => 'x',
+    ),
+     '' => true,
+  ),
+   '0' => NULL,
+) | 0 No error
+  assoc: NULL | 1 Maximum stack depth exceeded
+  valid: true | 0 No error
+[]: array (
+) | 0 No error
+  assoc: array (
+) | 0 No error
+  valid: true | 0 No error
+{}: (object) array(
+) | 0 No error
+  assoc: array (
+) | 0 No error
+  valid: true | 0 No error
+ [1 , 2 ] : array (
+  0 => 1,
+  1 => 2,
+) | 0 No error
+  assoc: array (
+  0 => 1,
+  1 => 2,
+) | 0 No error
+  valid: true | 0 No error
+TRUE: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+nul: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+ : NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+-0: 0 | 0 No error
+  assoc: 0 | 0 No error
+  valid: true | 0 No error
+-0.0: -0.0 | 0 No error
+  assoc: -0.0 | 0 No error
+  valid: true | 0 No error
+-: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+01: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+1.: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+1e: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+1E+2: 100.0 | 0 No error
+  assoc: 100.0 | 0 No error
+  valid: true | 0 No error
+9223372036854775807: 9223372036854775807 | 0 No error
+  assoc: 9223372036854775807 | 0 No error
+  valid: true | 0 No error
+9223372036854775808: 9.223372036854776E+18 | 0 No error
+  assoc: '9223372036854775808' | 0 No error
+  valid: true | 0 No error
+-1234567890123456789012: -1.2345678901234568E+21 | 0 No error
+  assoc: '-1234567890123456789012' | 0 No error
+  valid: true | 0 No error
+"\u00e9\ud83d\ude00\/": 'é😀/' | 0 No error
+  assoc: 'é😀/' | 0 No error
+  valid: true | 0 No error
+"\ud800": NULL | 10 Single unpaired UTF-16 surrogate in unicode escape
+  assoc: NULL | 10 Single unpaired UTF-16 surrogate in unicode escape
+  valid: false | 10 Single unpaired UTF-16 surrogate in unicode escape
+"\ud800x": NULL | 10 Single unpaired UTF-16 surrogate in unicode escape
+  assoc: NULL | 10 Single unpaired UTF-16 surrogate in unicode escape
+  valid: false | 10 Single unpaired UTF-16 surrogate in unicode escape
+"\udc00": NULL | 10 Single unpaired UTF-16 surrogate in unicode escape
+  assoc: NULL | 10 Single unpaired UTF-16 surrogate in unicode escape
+  valid: false | 10 Single unpaired UTF-16 surrogate in unicode escape
+"\u12": NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+"\x": NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+"�": NULL | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+  assoc: '�' | 0 No error
+  valid: false | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+"a
+b": NULL | 3 Control character error, possibly incorrectly encoded
+  assoc: NULL | 3 Control character error, possibly incorrectly encoded
+  valid: false | 3 Control character error, possibly incorrectly encoded
+"abc: NULL | 3 Control character error, possibly incorrectly encoded
+  assoc: NULL | 3 Control character error, possibly incorrectly encoded
+  valid: false | 3 Control character error, possibly incorrectly encoded
+[1: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+[1}: NULL | 2 State mismatch (invalid or malformed JSON)
+  assoc: NULL | 2 State mismatch (invalid or malformed JSON)
+  valid: false | 2 State mismatch (invalid or malformed JSON)
+{"a":1]: NULL | 2 State mismatch (invalid or malformed JSON)
+  assoc: NULL | 2 State mismatch (invalid or malformed JSON)
+  valid: false | 2 State mismatch (invalid or malformed JSON)
+{"a"}: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+{a:1}: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+[1,]: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+{"a":1,}: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+[,1]: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+1 2: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+: NULL | 3 Control character error, possibly incorrectly encoded
+  assoc: NULL | 3 Control character error, possibly incorrectly encoded
+  valid: false | 3 Control character error, possibly incorrectly encoded
+�: NULL | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+  assoc: NULL | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+  valid: false | 5 Malformed UTF-8 characters, possibly incorrectly encoded
+é: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+'a': NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+{"\u0000a":1}: NULL | 9 The decoded property name is invalid
+  assoc: array (
+  '' . "\0" . 'a' => 1,
+) | 0 No error
+  valid: true | 0 No error
+{"a":1,"b":2,"a":3}: (object) array(
+   'a' => 3,
+   'b' => 2,
+) | 0 No error
+  assoc: array (
+  'a' => 3,
+  'b' => 2,
+) | 0 No error
+  valid: true | 0 No error
+[[[1]]]: array (
+  0 => 
+  array (
+    0 => 
+    array (
+      0 => 1,
+    ),
+  ),
+) | 0 No error
+  assoc: NULL | 1 Maximum stack depth exceeded
+  valid: true | 0 No error
+﻿1: NULL | 4 Syntax error
+  assoc: NULL | 4 Syntax error
+  valid: false | 4 Syntax error
+"tab	": NULL | 3 Control character error, possibly incorrectly encoded
+  assoc: NULL | 3 Control character error, possibly incorrectly encoded
+  valid: false | 3 Control character error, possibly incorrectly encoded
+ignore: 'ab' | 0 No error
+array flag: array (
+  'a' => 1,
+) | 0 No error
+object wins: (object) array(
+   'a' => 1,
+) | 0 No error
+throws: JsonException(4): Syntax error | 0
+depth: ValueError(0): json_decode(): Argument #3 ($depth) must be greater than 0 | 0
+large depth: ValueError(0): json_decode(): Argument #3 ($depth) must be less than or equal to 2147483647 | 0
+flags: ValueError(0): json_validate(): Argument #3 ($flags) must be a valid flag (allowed flags: JSON_INVALID_UTF8_IGNORE) | 0

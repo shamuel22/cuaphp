@@ -196,9 +196,13 @@ fn table() -> &'static NameMap<&'static [u8], Native> {
             crate::ext_class::FUNCTIONS,
             crate::ext_core::FUNCTIONS,
             crate::ext_files::FUNCTIONS,
+            crate::ext_filter::FUNCTIONS,
+            crate::ext_hash::FUNCTIONS,
+            crate::ext_zlib::FUNCTIONS,
             crate::ext_format::FUNCTIONS,
             crate::ext_fs::FUNCTIONS,
             crate::ext_math::FUNCTIONS,
+            crate::ext_mbstring::FUNCTIONS,
             crate::ext_output::FUNCTIONS,
             crate::ext_pack::FUNCTIONS,
             crate::ext_password::FUNCTIONS,
@@ -206,6 +210,7 @@ fn table() -> &'static NameMap<&'static [u8], Native> {
             crate::ext_runtime::FUNCTIONS,
             crate::ext_serialize::FUNCTIONS,
             crate::ext_string::FUNCTIONS,
+            crate::json::FUNCTIONS,
             crate::vm::throwables::FUNCTIONS,
         ]
         .into_iter()
@@ -727,6 +732,11 @@ impl Call<'_, '_> {
 pub(crate) fn array_value(vm: &mut Vm, arr: PhpArray) -> Value {
     Value::Array(vm.heap.alloc_array(arr))
 }
+
+/// Arrays inside arrays that a recursive built-in follows. Beyond it, it throws [`TOO_NESTED`]
+/// instead of exhausting the native stack.
+pub(crate) const MAX_NESTING: usize = 10_000;
+pub(crate) const TOO_NESTED: &str = "Maximum call stack size reached. Infinite recursion?";
 
 pub(crate) fn string(s: impl Into<Vec<u8>>) -> Value {
     Value::Bytes(s.into())

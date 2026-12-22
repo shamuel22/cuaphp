@@ -517,7 +517,9 @@ impl Vm {
             Loc::Prop(oid, k) => {
                 let inst = self.heap.object_mut(*oid);
                 let old = inst.props.insert(k.clone(), val);
-                if old.is_none() && !inst.prop_order.contains(k) {
+                // Every property is in `prop_order`, so equal lengths rule out a stale entry.
+                let complete = inst.prop_order.len() + 1 == inst.props.len();
+                if old.is_none() && (complete || !inst.prop_order.contains(k)) {
                     inst.prop_order.push(k.clone());
                 }
                 old.unwrap_or(Value::Undefined)

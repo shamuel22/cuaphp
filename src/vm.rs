@@ -47,6 +47,8 @@ pub struct ExecOutcome {
     pub steps_executed: u64,
 }
 
+/// Destructors that may run in a row beyond the number of live objects.
+const ENDLESS_DESTRUCTORS: usize = 100_000;
 /// Native re-entrancy limit (user code called from built-ins, destructors, generators, ...).
 /// Each level costs a real Rust stack frame, unlike ordinary PHP calls.
 const DEFAULT_NATIVE_DEPTH: usize = 200;
@@ -273,7 +275,7 @@ pub struct Vm {
     pub(crate) streams: HashMap<i64, crate::ext_fs::Stream>,
     pub(crate) next_stream_id: i64,
     pub(crate) last_json_error: i64,
-    pub(crate) last_json_error_msg: String,
+    pub(crate) mb: crate::ext_mbstring::Settings,
     pub(crate) raw_request_body: Vec<u8>,
     pub(crate) pdo: PdoRegistry,
     pub(crate) http: HttpContext,
@@ -400,7 +402,7 @@ impl Vm {
             streams: HashMap::new(),
             next_stream_id: 1,
             last_json_error: 0,
-            last_json_error_msg: "No error".to_string(),
+            mb: crate::ext_mbstring::Settings::default(),
             raw_request_body: Vec::new(),
             pdo: PdoRegistry::default(),
             http: HttpContext::default(),
@@ -1330,7 +1332,7 @@ impl Vm {
     pub(crate) fn finish_compare(&mut self, frames: &[CallFrame]) -> Result<(), Diagnostic> {
         if self.heap.take_compare_overflow() {
             let msg = "Nesting level too deep - recursive dependency?".to_string();
-            return Err(self.fatal_here(frames, msg));
+            return Err(self.raise_error(frames, b"Error", msg));
         }
         Ok(())
     }
@@ -1430,8 +1432,14 @@ impl Vm {
         mut frame: CallFrame,
         host: &mut dyn Host,
     ) -> Result<Value, Diagnostic> {
-        if frames.len() >= self.budget.max_call_depth || self.native_depth >= self.max_native_depth
-        {
+        if self.native_depth >= self.max_native_depth {
+            self.release_frame(frame);
+            return Err(Diagnostic::limit_exceeded(format!(
+                "Maximum nesting depth of native callbacks ({}) exceeded",
+                self.max_native_depth
+            )));
+        }
+        if frames.len() >= self.budget.max_call_depth {
             self.release_frame(frame);
             return Err(Diagnostic::limit_exceeded(format!(
                 "Maximum call stack depth ({}) exceeded",
@@ -3326,6 +3334,9 @@ impl Vm {
         frames: &mut Vec<CallFrame>,
         host: &mut dyn Host,
     ) -> Result<(), Diagnostic> {
+        // Destroying what exists now takes at most one destructor per live object. Many more mean
+        // that each destructor leaves another object to destroy.
+        let mut left = self.heap.cyclic_live() + ENDLESS_DESTRUCTORS;
         while self.heap.has_pending_finalizers() {
             for handle in self.heap.drain_released_natives() {
                 match handle {
@@ -3339,6 +3350,12 @@ impl Vm {
             }
             let mut events = self.heap.drain_finalizers().into_iter();
             while let Some(ev) = events.next() {
+                left -= 1;
+                if left == 0 {
+                    self.heap.requeue_finalizers(events.collect());
+                    let msg = "Maximum call stack size reached. Infinite recursion?".to_string();
+                    return Err(self.raise_error(frames, b"Error", msg));
+                }
                 let outcome = match ev {
                     FinalizeEvent::DestroyObject(oid) => self.finalize_object(frames, oid, host),
                     FinalizeEvent::CloseGenerator(gid) => {
@@ -3366,10 +3383,11 @@ impl Vm {
         if !self.heap.is_object_live(oid) {
             return Ok(());
         }
+        // The object outlives its destructor's frame, so that what it owns is released from here
+        // and a chain of objects does not nest one destructor in another.
+        self.heap.hold_object(oid);
         let outcome = self.run_destructor(frames, oid, host);
-        if self.heap.object_refcount(oid) == 0 {
-            self.heap.free_object_storage(oid);
-        }
+        self.heap.unhold_object(oid);
         outcome
     }
 
@@ -5239,6 +5257,26 @@ impl Vm {
         val: Value,
         host: &mut dyn Host,
     ) -> Result<ForeachTarget, Diagnostic> {
+        let mut val = val;
+        let mut hops = 0;
+        while let Value::Object(oid) = val {
+            let cname = self.heap.object(oid).class_name.clone();
+            let ckey = normalize_class_name(&cname);
+            let Some(m) = self.find_method(&ckey, b"getiterator") else {
+                break;
+            };
+            if hops >= self.max_native_depth {
+                self.heap.release_object(oid);
+                return Err(Diagnostic::limit_exceeded(format!(
+                    "Maximum nesting depth of getIterator() ({hops}) exceeded"
+                )));
+            }
+            hops += 1;
+            let it =
+                self.invoke_method_returning_value(frames, m, Some(oid), cname, Vec::new(), host);
+            self.heap.release_object(oid);
+            val = it?;
+        }
         let array_id = match val {
             Value::Array(id) => id,
             Value::Generator(gen_id) => {
@@ -5250,18 +5288,7 @@ impl Vm {
             Value::Object(oid) => {
                 let cname = self.heap.object(oid).class_name.clone();
                 let ckey = normalize_class_name(&cname);
-                if let Some(m) = self.find_method(&ckey, b"getiterator") {
-                    let it = self.invoke_method_returning_value(
-                        frames,
-                        m,
-                        Some(oid),
-                        cname,
-                        Vec::new(),
-                        host,
-                    );
-                    self.heap.release_object(oid);
-                    return self.foreach_target(frames, it?, host);
-                } else if let Some(items) = self.builtin_iteration_items(oid, &ckey) {
+                if let Some(items) = self.builtin_iteration_items(oid, &ckey) {
                     self.heap.release_object(oid);
                     self.heap.alloc_array(items)
                 } else if self.class_is_instance_of(&cname, b"Iterator") {

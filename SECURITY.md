@@ -46,7 +46,7 @@ Last audited before release `0.1.0-rc.1`. Findings, all fixed:
 
 Known limits:
 
-- Patterns run under PCRE2's default match limit, not under the script's time budget.
+- A regular expression is limited by `pcre.backtrack_limit` (1,000,000), `pcre.recursion_limit` (100,000), and 64 MiB of match heap, not by the script's time budget. Raising the limits raises the time one call can take.
 - Memory that these libraries allocate does not count towards `memory_limit`. In the service, the address-space limit of each worker covers it.
 
 There are no third-party Rust dependencies. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists the libraries and their licences. Security fixes for them come from the operating system. Restart the service after installing one.

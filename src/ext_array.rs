@@ -19,6 +19,12 @@ const MAX_SIZE: i64 = 0x4000_0000;
 
 #[rustfmt::skip]
 pub(crate) const FUNCTIONS: &[NativeDecl] = &[
+    ("in_array(mixed $needle, array $haystack, bool $strict = false)", |vm, c| {
+        Ok(Value::Bool(search(vm, c)?.is_some()))
+    }),
+    ("array_search(mixed $needle, array $haystack, bool $strict = false)", |vm, c| {
+        Ok(search(vm, c)?.map_or(Value::Bool(false), |k| k.to_value()))
+    }),
     ("count(Countable|array $value, int $mode = COUNT_NORMAL)", count),
     ("sizeof(Countable|array $value, int $mode = COUNT_NORMAL)", count),
     ("array_slice(array $array, int $offset, ?int $length = null, bool $preserve_keys = false)", array_slice),
@@ -811,6 +817,14 @@ fn check_size(vm: &mut Vm, c: &Call, n: usize) -> Result<(), Fail> {
     Ok(())
 }
 
+/// `check_size` for `n` elements that each hold a copy of `v`.
+fn check_copies(vm: &mut Vm, c: &Call, n: usize, v: &Value) -> Result<(), Fail> {
+    if let Value::Bytes(b) = v {
+        vm.reserve_memory(c.frames, n.saturating_mul(b.len()))?;
+    }
+    check_size(vm, c, n)
+}
+
 fn array_fill(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let (start, count) = (c.int(0, 0), c.int(1, 0));
     if count < 0 {
@@ -819,7 +833,7 @@ fn array_fill(vm: &mut Vm, c: &mut Call) -> NativeResult {
     if count >= MAX_SIZE {
         return Err(c.value_error(vm, 1, "count", "is too large"));
     }
-    check_size(vm, c, count as usize)?;
+    check_copies(vm, c, count as usize, &c.args[2])?;
     if start.checked_add(count.max(1) - 1).is_none() {
         let msg = "Cannot add element to the array as the next element is already occupied";
         return Err(c.throw(vm, b"Error", msg));
@@ -834,7 +848,9 @@ fn array_fill(vm: &mut Vm, c: &mut Call) -> NativeResult {
 
 fn array_fill_keys(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let mut out = PhpArray::new();
-    for (_, k) in arg_entries(vm, c, 0) {
+    let keys = arg_entries(vm, c, 0);
+    check_copies(vm, c, keys.len(), &c.args[1])?;
+    for (_, k) in keys {
         let key = match vm.heap.deref_value(&k) {
             Value::Int(n) => ArrayKey::Int(*n),
             _ => ArrayKey::from_value(&Value::Bytes(text(vm, c, &k)?)),
@@ -876,7 +892,7 @@ fn array_pad(vm: &mut Vm, c: &mut Call) -> NativeResult {
         vm.heap.retain_value(&c.args[0]);
         return Ok(c.args[0].clone());
     }
-    check_size(vm, c, missing)?;
+    check_copies(vm, c, missing, &c.args[2])?;
     let mut out = PhpArray::new();
     let pad = |vm: &mut Vm, c: &Call, out: &mut PhpArray| {
         for _ in 0..missing {
@@ -1996,6 +2012,23 @@ fn array_push(vm: &mut Vm, c: &mut Call) -> NativeResult {
         vm.heap.array_mut(id).push(v);
     }
     Ok(Value::Int(vm.heap.array(id).len() as i64))
+}
+
+/// Key of the first element equal to argument 0.
+fn search(vm: &mut Vm, c: &mut Call) -> Result<Option<ArrayKey>, Fail> {
+    let strict = c.boolean(2, false);
+    let Some(id) = array_arg(c, 1) else {
+        return Ok(None);
+    };
+    let needle = vm.heap.deref_value(&c.args[0]);
+    let mut entries = vm.heap.array(id).raw_entries().iter().flatten();
+    let found = entries.find(|(_, v)| match strict {
+        true => needle.php_identical(v, &vm.heap),
+        false => needle.php_eq(v, &vm.heap),
+    });
+    let key = found.map(|(k, _)| k.clone());
+    vm.finish_compare(c.frames)?;
+    Ok(key)
 }
 
 fn array_keys(vm: &mut Vm, c: &mut Call) -> NativeResult {

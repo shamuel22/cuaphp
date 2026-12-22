@@ -1052,6 +1052,22 @@ impl Heap {
         self.drain_release_worklist(work);
     }
 
+    /// Keep an object whose last reference is gone alive while its `__destruct()` runs.
+    pub(crate) fn hold_object(&mut self, id: ObjectId) {
+        if self.is_object_live(id) {
+            self.objects[id.index].refcount += 1;
+        }
+    }
+
+    /// Undo [`Heap::hold_object`] and free the object unless something else refers to it now.
+    pub(crate) fn unhold_object(&mut self, id: ObjectId) {
+        if self.is_object_live(id) {
+            let slot = &mut self.objects[id.index];
+            slot.refcount = slot.refcount.saturating_sub(1);
+            self.free_object_storage(id);
+        }
+    }
+
     fn free_object_into(&mut self, id: ObjectId, work: &mut Vec<Value>) {
         let slot = &mut self.objects[id.index];
         if slot.generation != id.generation || slot.refcount > 0 {

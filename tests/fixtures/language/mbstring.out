@@ -1,0 +1,332 @@
+0 strlen 39
+0 width 43
+0 case 0 "HÉLLO WÖRLD ÀÉ 日本語 😀 ΣΑΣ. Ǆ SS FIN O'NEIL"
+0 case 1 "héllo wörld àé 日本語 😀 σας. ǆ ß ﬁn o'neil"
+0 case 2 "Héllo Wörld Àé 日本語 😀 Σας. ǅ Ss Fin O'neil"
+0 case 3 "héllo wörld àé 日本語 😀 σασ. ǆ ss fin o'neil"
+0 case 4 "HÉLLO WÖRLD ÀÉ 日本語 😀 ΣΑΣ. Ǆ ß ﬁN O'NEIL"
+0 case 5 "héllo wörld àé 日本語 😀 σασ. ǆ ß ﬁn o'neil"
+0 case 6 "Héllo Wörld Àé 日本語 😀 Σασ. ǅ ß ﬁn O'neil"
+0 case 7 "héllo wörld àé 日本語 😀 σασ. ǆ ß ﬁn o'neil"
+0 upper ["HÉLLO WÖRLD ÀÉ 日本語 😀 ΣΑΣ. Ǆ SS FIN O'NEIL","héllo wörld àé 日本語 😀 σας. ǆ ß ﬁn o'neil","Héllo wörld ÀÉ 日本語 😀 ΣΑΣ. ǆ ß ﬁn o'neil","héllo wörld ÀÉ 日本語 😀 ΣΑΣ. ǆ ß ﬁn o'neil"]
+0 split ["héllo w","örld ÀÉ"," 日本語 😀 ","ΣΑΣ. ǆ ","ß ﬁn o'","neil"]
+0 check [true,false,true]
+0 scrub "héllo wörld ÀÉ 日本語 😀 ΣΑΣ. ǆ ß ﬁn o'neil"
+0 substr 0 3 ["hél","68c3a9"]
+0 substr 2 null ["llo wörld ÀÉ 日本語 😀 ΣΑΣ. ǆ ß ﬁn o'neil","c3a96c6c6f2077c3b6726c6420c380c38920e697a5e69cace8aa9e20f09f988020cea3ce91cea32e20c78620c39f20efac816e206f276e65696c"]
+0 substr -3 null ["eil","6c6c6f2077c3b6726c6420c380c38920e697a5e69cace8aa9e20f09f988020cea3ce91cea32e20c78620c39f20efac816e206f276e65696c"]
+0 substr -5 2 ["'n","6f20"]
+0 substr 1 -2 ["éllo wörld ÀÉ 日本語 😀 ΣΑΣ. ǆ ß ﬁn o'ne","c3a96c6c6f2077c3b6726c6420c380c38920e697a5e69cace8aa9e20f09f988020cea3ce91cea32e20c78620c39f20efac816e206f276e65"]
+0 substr 50 1 ["",""]
+0 substr 3 -90 ["",""]
+0 substr -90 2 ["hé",""]
+0 to Windows-1252 "68e96c6c6f2077f6726c6420c0c9203f3f3f203f203f3f3f2e203f20df203f6e206f276e65696c héllo wörld ÀÉ ??? ? ???. ? ß ?n o'neil"
+0 to latin1 "68e96c6c6f2077f6726c6420c0c9203f3f3f203f203f3f3f2e203f20df203f6e206f276e65696c héllo wörld ÀÉ ??? ? ???. ? ß ?n o'neil"
+0 to ISO-8859-15 "68e96c6c6f2077f6726c6420c0c9203f3f3f203f203f3f3f2e203f20df203f6e206f276e65696c héllo wörld ÀÉ ??? ? ???. ? ß ?n o'neil"
+0 to ASCII "683f6c6c6f20773f726c64203f3f203f3f3f203f203f3f3f2e203f203f203f6e206f276e65696c h?llo w?rld ?? ??? ? ???. ? ? ?n o'neil"
+0 to UTF-16 "006800e9006c006c006f0020007700f60072006c0064002000c000c9002065e5672c8a9e0020d83dde00002003a3039103a3002e002001c6002000df0020fb01006e0020006f0027006e00650069006c héllo wörld ÀÉ 日本語 😀 ΣΑΣ. ǆ ß ﬁn o'neil"
+0 to UTF-16LE "6800e9006c006c006f0020007700f60072006c0064002000c000c9002000e5652c679e8a20003dd800de2000a3039103a3032e002000c6012000df00200001fb6e0020006f0027006e00650069006c00 héllo wörld ÀÉ 日本語 😀 ΣΑΣ. ǆ ß ﬁn o'neil"
+0 to UTF-32BE "00000068000000e90000006c0000006c0000006f0000002000000077000000f6000000720000006c0000006400000020000000c0000000c900000020000065e50000672c00008a9e000000200001f60000000020000003a300000391000003a30000002e00000020000001c600000020000000df000000200000fb010000006e000000200000006f000000270000006e00000065000000690000006c héllo wörld ÀÉ 日本語 😀 ΣΑΣ. ǆ ß ﬁn o'neil"
+0 to 8bit "68e96c6c6f2077f6726c6420c0c9203f3f3f203f203f3f3f2e203f20df203f6e206f276e65696c héllo wörld ÀÉ ??? ? ???. ? ß ?n o'neil"
+0 to utf8 "68c3a96c6c6f2077c3b6726c6420c380c38920e697a5e69cace8aa9e20f09f988020cea3ce91cea32e20c78620c39f20efac816e206f276e65696c héllo wörld ÀÉ 日本語 😀 ΣΑΣ. ǆ ß ﬁn o'neil"
+1 strlen 5
+1 width 5
+1 case 0 "A?B?C"
+1 case 1 "a?b?c"
+1 case 2 "A?b?c"
+1 case 3 "a?b?c"
+1 case 4 "A?B?C"
+1 case 5 "a?b?c"
+1 case 6 "A?b?c"
+1 case 7 "a?b?c"
+1 upper ["A?B?C","a?b?c","A?b?c","a�b�c"]
+1 split ["a�b�c"]
+1 check [false,false,false]
+1 scrub "a?b?c"
+1 substr 0 3 ["a?b","61ff62"]
+1 substr 2 null ["b?c","62e28263"]
+1 substr -3 null ["b?c","e28263"]
+1 substr -5 2 ["a?","63"]
+1 substr 1 -2 ["?b","ff62"]
+1 substr 50 1 ["",""]
+1 substr 3 -90 ["",""]
+1 substr -90 2 ["a?",""]
+1 to Windows-1252 "613f623f63 a?b?c"
+1 to latin1 "613f623f63 a?b?c"
+1 to ISO-8859-15 "613f623f63 a?b?c"
+1 to ASCII "613f623f63 a?b?c"
+1 to UTF-16 "0061003f0062003f0063 a?b?c"
+1 to UTF-16LE "61003f0062003f006300 a?b?c"
+1 to UTF-32BE "000000610000003f000000620000003f00000063 a?b?c"
+1 to 8bit "613f623f63 a?b?c"
+1 to utf8 "613f623f63 a?b?c"
+2 strlen 0
+2 width 0
+2 case 0 ""
+2 case 1 ""
+2 case 2 ""
+2 case 3 ""
+2 case 4 ""
+2 case 5 ""
+2 case 6 ""
+2 case 7 ""
+2 upper ["","","",""]
+2 split []
+2 check [true,true,true]
+2 scrub ""
+2 substr 0 3 ["",""]
+2 substr 2 null ["",""]
+2 substr -3 null ["",""]
+2 substr -5 2 ["",""]
+2 substr 1 -2 ["",""]
+2 substr 50 1 ["",""]
+2 substr 3 -90 ["",""]
+2 substr -90 2 ["",""]
+2 to Windows-1252 " "
+2 to latin1 " "
+2 to ISO-8859-15 " "
+2 to ASCII " "
+2 to UTF-16 " "
+2 to UTF-16LE " "
+2 to UTF-32BE " "
+2 to 8bit " "
+2 to utf8 " "
+mb_strpos ababab,ab,0 0
+mb_strpos ababab,ab,1 2
+mb_strpos ababab,ab,3 4
+mb_strpos ababab,ab,-1 false
+mb_strpos ababab,ab,-2 4
+mb_strpos ababab,ab,-4 2
+mb_strpos ababab,ab,9 mb_strpos ababab,ab,9 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos ababab,ab,-9 mb_strpos ababab,ab,-9 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos ÉéÉé,é,0 1
+mb_strpos ÉéÉé,é,1 1
+mb_strpos ÉéÉé,é,3 3
+mb_strpos ÉéÉé,é,-1 3
+mb_strpos ÉéÉé,é,-2 3
+mb_strpos ÉéÉé,é,-4 1
+mb_strpos ÉéÉé,é,9 mb_strpos ÉéÉé,é,9 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos ÉéÉé,é,-9 mb_strpos ÉéÉé,é,-9 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos abc,,0 0
+mb_strpos abc,,1 1
+mb_strpos abc,,3 3
+mb_strpos abc,,-1 2
+mb_strpos abc,,-2 1
+mb_strpos abc,,-4 mb_strpos abc,,-4 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos abc,,9 mb_strpos abc,,9 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos abc,,-9 mb_strpos abc,,-9 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos abc,x,0 false
+mb_strpos abc,x,1 false
+mb_strpos abc,x,3 false
+mb_strpos abc,x,-1 false
+mb_strpos abc,x,-2 false
+mb_strpos abc,x,-4 mb_strpos abc,x,-4 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos abc,x,9 mb_strpos abc,x,9 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos abc,x,-9 mb_strpos abc,x,-9 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos ,,0 0
+mb_strpos ,,1 mb_strpos ,,1 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos ,,3 mb_strpos ,,3 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos ,,-1 mb_strpos ,,-1 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos ,,-2 mb_strpos ,,-2 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos ,,-4 mb_strpos ,,-4 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos ,,9 mb_strpos ,,9 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos ,,-9 mb_strpos ,,-9 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos 日本日本,本,0 1
+mb_strpos 日本日本,本,1 1
+mb_strpos 日本日本,本,3 3
+mb_strpos 日本日本,本,-1 3
+mb_strpos 日本日本,本,-2 3
+mb_strpos 日本日本,本,-4 1
+mb_strpos 日本日本,本,9 mb_strpos 日本日本,本,9 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strpos 日本日本,本,-9 mb_strpos 日本日本,本,-9 ValueError: mb_strpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos ababab,ab,0 4
+mb_strrpos ababab,ab,1 4
+mb_strrpos ababab,ab,3 4
+mb_strrpos ababab,ab,-1 4
+mb_strrpos ababab,ab,-2 4
+mb_strrpos ababab,ab,-4 2
+mb_strrpos ababab,ab,9 mb_strrpos ababab,ab,9 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos ababab,ab,-9 mb_strrpos ababab,ab,-9 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos ÉéÉé,é,0 3
+mb_strrpos ÉéÉé,é,1 3
+mb_strrpos ÉéÉé,é,3 3
+mb_strrpos ÉéÉé,é,-1 3
+mb_strrpos ÉéÉé,é,-2 1
+mb_strrpos ÉéÉé,é,-4 false
+mb_strrpos ÉéÉé,é,9 mb_strrpos ÉéÉé,é,9 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos ÉéÉé,é,-9 mb_strrpos ÉéÉé,é,-9 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos abc,,0 3
+mb_strrpos abc,,1 3
+mb_strrpos abc,,3 3
+mb_strrpos abc,,-1 2
+mb_strrpos abc,,-2 1
+mb_strrpos abc,,-4 mb_strrpos abc,,-4 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos abc,,9 mb_strrpos abc,,9 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos abc,,-9 mb_strrpos abc,,-9 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos abc,x,0 false
+mb_strrpos abc,x,1 false
+mb_strrpos abc,x,3 false
+mb_strrpos abc,x,-1 false
+mb_strrpos abc,x,-2 false
+mb_strrpos abc,x,-4 mb_strrpos abc,x,-4 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos abc,x,9 mb_strrpos abc,x,9 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos abc,x,-9 mb_strrpos abc,x,-9 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos ,,0 0
+mb_strrpos ,,1 mb_strrpos ,,1 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos ,,3 mb_strrpos ,,3 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos ,,-1 mb_strrpos ,,-1 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos ,,-2 mb_strrpos ,,-2 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos ,,-4 mb_strrpos ,,-4 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos ,,9 mb_strrpos ,,9 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos ,,-9 mb_strrpos ,,-9 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos 日本日本,本,0 3
+mb_strrpos 日本日本,本,1 3
+mb_strrpos 日本日本,本,3 3
+mb_strrpos 日本日本,本,-1 3
+mb_strrpos 日本日本,本,-2 1
+mb_strrpos 日本日本,本,-4 false
+mb_strrpos 日本日本,本,9 mb_strrpos 日本日本,本,9 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strrpos 日本日本,本,-9 mb_strrpos 日本日本,本,-9 ValueError: mb_strrpos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos ababab,ab,0 0
+mb_stripos ababab,ab,1 2
+mb_stripos ababab,ab,3 4
+mb_stripos ababab,ab,-1 false
+mb_stripos ababab,ab,-2 4
+mb_stripos ababab,ab,-4 2
+mb_stripos ababab,ab,9 mb_stripos ababab,ab,9 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos ababab,ab,-9 mb_stripos ababab,ab,-9 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos ÉéÉé,é,0 0
+mb_stripos ÉéÉé,é,1 1
+mb_stripos ÉéÉé,é,3 3
+mb_stripos ÉéÉé,é,-1 3
+mb_stripos ÉéÉé,é,-2 2
+mb_stripos ÉéÉé,é,-4 0
+mb_stripos ÉéÉé,é,9 mb_stripos ÉéÉé,é,9 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos ÉéÉé,é,-9 mb_stripos ÉéÉé,é,-9 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos abc,,0 0
+mb_stripos abc,,1 1
+mb_stripos abc,,3 3
+mb_stripos abc,,-1 2
+mb_stripos abc,,-2 1
+mb_stripos abc,,-4 mb_stripos abc,,-4 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos abc,,9 mb_stripos abc,,9 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos abc,,-9 mb_stripos abc,,-9 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos abc,x,0 false
+mb_stripos abc,x,1 false
+mb_stripos abc,x,3 false
+mb_stripos abc,x,-1 false
+mb_stripos abc,x,-2 false
+mb_stripos abc,x,-4 mb_stripos abc,x,-4 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos abc,x,9 mb_stripos abc,x,9 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos abc,x,-9 mb_stripos abc,x,-9 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos ,,0 0
+mb_stripos ,,1 mb_stripos ,,1 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos ,,3 mb_stripos ,,3 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos ,,-1 mb_stripos ,,-1 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos ,,-2 mb_stripos ,,-2 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos ,,-4 mb_stripos ,,-4 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos ,,9 mb_stripos ,,9 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos ,,-9 mb_stripos ,,-9 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos 日本日本,本,0 1
+mb_stripos 日本日本,本,1 1
+mb_stripos 日本日本,本,3 3
+mb_stripos 日本日本,本,-1 3
+mb_stripos 日本日本,本,-2 3
+mb_stripos 日本日本,本,-4 1
+mb_stripos 日本日本,本,9 mb_stripos 日本日本,本,9 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_stripos 日本日本,本,-9 mb_stripos 日本日本,本,-9 ValueError: mb_stripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos ababab,ab,0 4
+mb_strripos ababab,ab,1 4
+mb_strripos ababab,ab,3 4
+mb_strripos ababab,ab,-1 4
+mb_strripos ababab,ab,-2 4
+mb_strripos ababab,ab,-4 2
+mb_strripos ababab,ab,9 mb_strripos ababab,ab,9 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos ababab,ab,-9 mb_strripos ababab,ab,-9 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos ÉéÉé,é,0 3
+mb_strripos ÉéÉé,é,1 3
+mb_strripos ÉéÉé,é,3 3
+mb_strripos ÉéÉé,é,-1 3
+mb_strripos ÉéÉé,é,-2 2
+mb_strripos ÉéÉé,é,-4 0
+mb_strripos ÉéÉé,é,9 mb_strripos ÉéÉé,é,9 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos ÉéÉé,é,-9 mb_strripos ÉéÉé,é,-9 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos abc,,0 3
+mb_strripos abc,,1 3
+mb_strripos abc,,3 3
+mb_strripos abc,,-1 2
+mb_strripos abc,,-2 1
+mb_strripos abc,,-4 mb_strripos abc,,-4 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos abc,,9 mb_strripos abc,,9 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos abc,,-9 mb_strripos abc,,-9 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos abc,x,0 false
+mb_strripos abc,x,1 false
+mb_strripos abc,x,3 false
+mb_strripos abc,x,-1 false
+mb_strripos abc,x,-2 false
+mb_strripos abc,x,-4 mb_strripos abc,x,-4 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos abc,x,9 mb_strripos abc,x,9 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos abc,x,-9 mb_strripos abc,x,-9 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos ,,0 0
+mb_strripos ,,1 mb_strripos ,,1 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos ,,3 mb_strripos ,,3 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos ,,-1 mb_strripos ,,-1 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos ,,-2 mb_strripos ,,-2 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos ,,-4 mb_strripos ,,-4 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos ,,9 mb_strripos ,,9 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos ,,-9 mb_strripos ,,-9 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos 日本日本,本,0 3
+mb_strripos 日本日本,本,1 3
+mb_strripos 日本日本,本,3 3
+mb_strripos 日本日本,本,-1 3
+mb_strripos 日本日本,本,-2 1
+mb_strripos 日本日本,本,-4 false
+mb_strripos 日本日本,本,9 mb_strripos 日本日本,本,9 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strripos 日本日本,本,-9 mb_strripos 日本日本,本,-9 ValueError: mb_strripos(): Argument #3 ($offset) must be contained in argument #1 ($haystack)
+mb_strstr ["Ébéc","a","éc",false,"abc"]
+mb_strrchr ["Ébéc","a","éc",false,""]
+mb_stristr ["Ébéc","a","Ébéc",false,"abc"]
+mb_strrichr ["éc","aÉb","éc",false,""]
+count [3,1]
+count empty count empty ValueError: mb_substr_count(): Argument #2 ($needle) must not be empty
+trim ["é","ay","xxa","",""]
+pad 0 ["日x日x日é","éé"]
+pad 1 ["é日x日x日","éé"]
+pad 2 ["日xé日x日","éé"]
+pad 9 pad 9 ValueError: mb_str_pad(): Argument #4 ($pad_type) must be STR_PAD_LEFT, STR_PAD_RIGHT, or STR_PAD_BOTH
+pad empty pad empty ValueError: mb_str_pad(): Argument #3 ($pad_string) must not be empty
+strimwidth 0 5  "日本a"
+strimwidth 0 5 … "日本…"
+strimwidth 1 4 .. "本.."
+strimwidth -3 2  "ab"
+strimwidth 0 -2  
+Deprecated: mb_strimwidth(): passing a negative integer to argument #3 ($width) is deprecated in %DIR%/mbstring.php on line 48
+"日本ab"
+strimwidth 9 1  strimwidth 9 1  ValueError: mb_strimwidth(): Argument #2 ($start) is out of range
+strimwidth 0 50 x "日本ab語"
+strimwidth 0 1 ... "..."
+ord [233,128512,false,233]
+ord empty ord empty ValueError: mb_ord(): Argument #1 ($string) must not be empty
+chr ["é","😀",false,false,false,false]
+detect ["ASCII","UTF-8","ISO-8859-1",false,"UTF-8"]
+convert list {"é":["é",1,null,true]}
+from many "é"
+from auto true
+error 0 error 0 ValueError: mb_strlen(): Argument #2 ($encoding) must be a valid encoding, "bogus" given
+error 1 error 1 ValueError: mb_convert_encoding(): Argument #2 ($to_encoding) must be a valid encoding, "bogus" given
+error 2 error 2 ValueError: mb_convert_encoding(): Argument #3 ($from_encoding) contains invalid encoding "bogus"
+error 3 error 3 ValueError: mb_convert_encoding(): Argument #3 ($from_encoding) contains invalid encoding "bogus"
+error 4 error 4 ValueError: mb_detect_encoding(): Argument #2 ($encodings) contains invalid encoding "bogus"
+error 5 error 5 ValueError: mb_detect_encoding(): Argument #2 ($encodings) must specify at least one encoding
+error 6 error 6 ValueError: mb_str_split(): Argument #2 ($length) must be greater than 0
+error 7 error 7 ValueError: mb_convert_case(): Argument #2 ($mode) must be one of the MB_CASE_* constants
+error 8 error 8 ValueError: mb_internal_encoding(): Argument #1 ($encoding) must be a valid encoding, "bogus" given
+error 9 error 9 ValueError: mb_substitute_character(): Argument #1 ($substitute_character) must be "none", "long", "entity" or a valid codepoint
+error 10 error 10 ValueError: mb_substitute_character(): Argument #1 ($substitute_character) is not a valid codepoint
+settings ["UTF-8",63,["ASCII","UTF-8"],"neutral"]
+substitute none [true,"ab","none"]
+substitute long [true,"aU+65E5b","long"]
+substitute entity [true,"a&#x65E5;b","entity"]
+substitute 63 [true,"a?b",63]
+substitute 42 [true,"a*b",42]
+internal [true,2,"ISO-8859-1"]

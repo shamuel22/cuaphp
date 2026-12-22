@@ -34,7 +34,9 @@ fn check(name: &str) {
         .current_dir(&dir)
         .output()
         .unwrap();
-    let expected = std::fs::read_to_string(dir.join(format!("{name}.out"))).unwrap();
+    let expected =
+        String::from_utf8_lossy(&std::fs::read(dir.join(format!("{name}.out"))).unwrap())
+            .into_owned();
     let actual = String::from_utf8_lossy(&run.stdout).replace(dir.to_str().unwrap(), "%DIR%");
     let (expected, actual) = (normalized(&expected), normalized(&actual));
     for (n, (want, got)) in expected.lines().zip(actual.lines()).enumerate() {
@@ -121,4 +123,19 @@ fn spl_iterators() {
 #[test]
 fn spl_files() {
     check("spl_files");
+}
+
+#[test]
+fn json() {
+    check("json");
+}
+
+#[test]
+fn filter_hash_zlib() {
+    check("filter_hash_zlib");
+}
+
+#[test]
+fn mbstring() {
+    check("mbstring");
 }

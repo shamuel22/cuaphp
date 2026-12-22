@@ -5,7 +5,9 @@ use std::cmp::Ordering;
 use crate::ext_array::natural_cmp;
 use crate::heap::{ArrayKey, PhpArray};
 use crate::html_entities::HTML401;
-use crate::native::{Call, Fail, NativeDecl, NativeResult, array_value, string};
+use crate::native::{
+    Call, Fail, MAX_NESTING, NativeDecl, NativeResult, TOO_NESTED, array_value, string,
+};
 use crate::value::Value;
 use crate::vm::{E_DEPRECATED, Vm};
 
@@ -1541,7 +1543,9 @@ fn http_build_query(vm: &mut Vm, c: &mut Call) -> NativeResult {
         raw: bool,
         separator: &'a [u8],
         out: Vec<u8>,
-        depth: usize,
+        /// Arrays and objects around the current element.
+        path: Vec<Value>,
+        seen: u32,
     }
     fn add(
         vm: &mut Vm,
@@ -1550,10 +1554,25 @@ fn http_build_query(vm: &mut Vm, c: &mut Call) -> NativeResult {
         v: &Value,
         q: &mut Query,
     ) -> Result<(), Fail> {
-        if q.depth > 128 {
+        let v = vm.heap.deref_value(v).clone();
+        if q.path.contains(&v) {
             return Ok(());
         }
-        let v = vm.heap.deref_value(v).clone();
+        if q.path.len() >= MAX_NESTING {
+            return Err(c.throw(vm, b"Error", TOO_NESTED));
+        }
+        q.path.push(v.clone());
+        let added = members(vm, c, prefix, v, q);
+        q.path.pop();
+        added
+    }
+    fn members(
+        vm: &mut Vm,
+        c: &mut Call,
+        prefix: Option<&[u8]>,
+        v: Value,
+        q: &mut Query,
+    ) -> Result<(), Fail> {
         let entries: Vec<_> = match v {
             Value::Array(id) => vm
                 .heap
@@ -1597,6 +1616,11 @@ fn http_build_query(vm: &mut Vm, c: &mut Call) -> NativeResult {
         v: &Value,
         q: &mut Query,
     ) -> Result<(), Fail> {
+        vm.reserve_memory(c.frames, prefix.map_or(0, <[u8]>::len) + 4096)?;
+        q.seen = q.seen.wrapping_add(1);
+        if q.seen.is_multiple_of(1024) {
+            vm.after_wait(c.frames)?;
+        }
         let key = k.to_value().to_echo_bytes(&vm.heap);
         let mut name = match (prefix, k) {
             (None, ArrayKey::Int(_)) => c.bytes(1).to_vec(),
@@ -1615,10 +1639,7 @@ fn http_build_query(vm: &mut Vm, c: &mut Call) -> NativeResult {
             Value::Null | Value::Undefined | Value::Resource(_) => return Ok(()),
             Value::Bool(b) => vec![b'0' + u8::from(*b)],
             v if v.is_heap_handle() => {
-                q.depth += 1;
-                let added = add(vm, c, Some(&name), &v.clone(), q);
-                q.depth -= 1;
-                return added;
+                return add(vm, c, Some(&name), &v.clone(), q);
             }
             v => v.to_echo_bytes(&vm.heap),
         };
@@ -1640,7 +1661,8 @@ fn http_build_query(vm: &mut Vm, c: &mut Call) -> NativeResult {
         raw,
         separator: &sep,
         out: Vec::new(),
-        depth: 0,
+        path: Vec::new(),
+        seen: 0,
     };
     let data = c.args[0].clone();
     add(vm, c, None, &data, &mut query)?;

@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use crate::bytecode::{
     AttributeSpec, CallArg, CallSpec, CalleeRef, CaptureBinding, CaptureSpec, CatchClause,
     ClassBlueprint, ClassConstSpec, ClassKind, ConstId, Constant, EnumCaseSpec, ExceptionRegion,
-    FetchMode, FnName, FuncId, FunctionChunk, GLOBAL_SCOPE, IncludeKind, Instruction, MethodSpec,
-    NameRef, ParamSpec, Program, PropertySpec, Reg, TypeHint, Visibility, verify_program,
+    FetchMode, FnName, FuncId, FunctionChunk, GLOBAL_SCOPE, IncludeKind, Instruction,
+    MAX_REGISTERS, MethodSpec, NameRef, ParamSpec, Program, PropertySpec, Reg, TypeHint,
+    Visibility, verify_program,
 };
 use crate::host::Diagnostic;
 use crate::source::{SourceFile, Span};
@@ -3420,9 +3421,10 @@ impl<'p, 's> FnCompiler<'p, 's> {
 
     fn alloc_raw_reg(&mut self, span: Span) -> Result<Reg, Diagnostic> {
         let idx = self.next_reg;
-        self.next_reg = self.next_reg.checked_add(1).ok_or_else(|| {
+        let next = idx + 1;
+        self.next_reg = (next <= MAX_REGISTERS).then_some(next).ok_or_else(|| {
             Diagnostic::compile_error(
-                "register limit exceeded",
+                "Function has too many variables or is nested too deeply",
                 self.prog.source.path().to_path_buf(),
                 self.prog.source.line_col(span.start),
             )

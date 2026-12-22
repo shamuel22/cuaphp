@@ -410,7 +410,13 @@ impl<'a> Parser<'a> {
                 })
             }
             TokenKind::Dollar => {
-                let inner = self.parse_dynamic_var_name()?;
+                if self.depth >= MAX_PARSE_DEPTH {
+                    return Err(self.parse_error("Maximum nesting depth exceeded", tok.span));
+                }
+                self.depth += 1;
+                let inner = self.parse_dynamic_var_name();
+                self.depth -= 1;
+                let inner = inner?;
                 Ok(Expr {
                     span: inner.span,
                     kind: ExprKind::DynVariable(Box::new(inner)),

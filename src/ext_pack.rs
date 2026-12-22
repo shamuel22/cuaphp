@@ -312,6 +312,7 @@ fn unpack(vm: &mut Vm, c: &mut Call) -> NativeResult {
                 c.warn(vm, msg);
                 return Ok(Value::Bool(false));
             };
+            vm.reserve_memory(c.frames, raw.len().max(4096))?;
             at += size;
             n += 1;
             let v = match code {
