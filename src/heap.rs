@@ -501,6 +501,7 @@ pub struct Heap {
     native_handles: HashMap<ObjectId, NativeHandle>,
     released_natives: Vec<NativeHandle>,
     next_gen: u64,
+    large_copy: bool,
 }
 
 impl Heap {
@@ -515,6 +516,19 @@ impl Heap {
         let g = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
         g
+    }
+
+    /// Live values able to take part in a reference cycle, in O(1).
+    pub fn cyclic_live(&self) -> usize {
+        (self.objects.len() - self.free_objects.len())
+            + (self.closures.len() - self.free_closures.len())
+            + (self.generators.len() - self.free_generators.len())
+            + (self.refs.len() - self.free_refs.len())
+    }
+
+    /// Whether a large array was copied since the last call (time for a memory check).
+    pub fn take_large_copy(&mut self) -> bool {
+        self.large_copy && std::mem::take(&mut self.large_copy)
     }
 
     pub fn live_arrays(&self) -> usize {
@@ -633,6 +647,7 @@ impl Heap {
             return id;
         }
         let mut cloned = self.array(id).clone();
+        self.large_copy |= cloned.entries.len() >= 1024;
         for (_, v) in cloned.entries.iter_mut().flatten() {
             if let Value::Ref(rid) = *v
                 && self.refs[rid.index].refcount <= 1
@@ -760,6 +775,12 @@ impl Heap {
         let slot = &self.exceptions[id.index];
         assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.value.as_ref().expect("live exception handle")
+    }
+
+    pub fn exception_mut(&mut self, id: ExceptionId) -> &mut ExceptionObject {
+        let slot = &mut self.exceptions[id.index];
+        assert_eq!(slot.generation, id.generation, "stale ExceptionId");
+        slot.value.as_mut().expect("live exception handle")
     }
 
     pub fn retain_exception(&mut self, id: ExceptionId) {

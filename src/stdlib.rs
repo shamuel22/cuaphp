@@ -1,6 +1,4 @@
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::bytecode::{CallSpec, ClassKind, TypeHint, UnitId, Visibility};
@@ -10,7 +8,7 @@ use crate::heap::{
 use crate::host::{Diagnostic, Host};
 use crate::json::{JSON_THROW_ON_ERROR, array_is_list, json_decode, json_encode_with_classes};
 use crate::value::{Value, type_hint_display};
-use crate::vm::{CallFrame, StreamEntry, Vm};
+use crate::vm::{CallFrame, E_WARNING, PhpError, Vm};
 
 /// Result of a built-in function or method call that may either return a value,
 /// throw a catchable PHP exception, or abort with a runtime diagnostic.
@@ -42,7 +40,11 @@ impl Vm {
             return Ok(Some(res));
         }
         match key.as_str() {
-            "pdo" => Ok(Some(self.construct_pdo(spec, frames, unit_id, line))),
+            "pdo" => {
+                let out = self.construct_pdo(spec, frames, unit_id, line);
+                self.after_wait(frames)?;
+                Ok(Some(out))
+            }
             "stdclass" => {
                 let oid = self.heap.alloc_object(ObjectInstance {
                     class_name: b"stdClass".to_vec(),
@@ -187,12 +189,16 @@ impl Vm {
             return Ok(Some(res));
         }
         match ckey.as_str() {
-            "pdo" => Ok(Some(
-                self.call_pdo_method(oid, mlower, spec, frames, host, unit_id, line),
-            )),
-            "pdostatement" => Ok(Some(
-                self.call_pdo_stmt_method(oid, mlower, spec, frames, host, unit_id, line),
-            )),
+            "pdo" => {
+                let out = self.call_pdo_method(oid, mlower, spec, frames, host, unit_id, line);
+                self.after_wait(frames)?;
+                Ok(Some(out))
+            }
+            "pdostatement" => {
+                let out = self.call_pdo_stmt_method(oid, mlower, spec, frames, host, unit_id, line);
+                self.after_wait(frames)?;
+                Ok(Some(out))
+            }
             "arrayobject" => {
                 let res = self.call_array_object_method(oid, mlower, spec, frames);
                 Ok(Some(res))
@@ -1171,6 +1177,11 @@ impl Vm {
         unit_id: UnitId,
         line: Option<u32>,
     ) -> Result<Option<BuiltinOutcome>, Diagnostic> {
+        if let Some(native) = crate::native::lookup(lower) {
+            return self
+                .call_native(native, spec, frames, host, unit_id, line)
+                .map(Some);
+        }
         if let Some(res) = self.try_invoke_hash_builtin(lower, spec, frames, unit_id, line) {
             return Ok(Some(res));
         }
@@ -1280,158 +1291,6 @@ impl Vm {
             )))),
 
             // --- Filesystem & Streams ---
-            b"file_get_contents" => {
-                let path = self.arg_string(spec, frames, 0);
-                if path == "php://input" {
-                    let body = self.raw_request_body.clone();
-                    return Ok(Some(BuiltinOutcome::Value(Value::Bytes(body))));
-                }
-                match fs::read(&path) {
-                    Ok(bytes) => Ok(Some(BuiltinOutcome::Value(Value::Bytes(bytes)))),
-                    Err(_) => Ok(Some(BuiltinOutcome::Value(Value::Bool(false)))),
-                }
-            }
-            b"file_put_contents" => {
-                let path = self.arg_string(spec, frames, 0);
-                let data = self.arg_bytes(spec, frames, 1);
-                let flags = spec.args.get(2).map_or(0, |a| {
-                    frames.last().unwrap().regs[a.reg.0 as usize].to_int(&self.heap)
-                });
-                let append = (flags & 8) != 0; // FILE_APPEND = 8
-                let res = if append {
-                    OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&path)
-                        .and_then(|mut f| f.write_all(&data))
-                } else {
-                    fs::write(&path, &data)
-                };
-                match res {
-                    Ok(()) => Ok(Some(BuiltinOutcome::Value(Value::Int(data.len() as i64)))),
-                    Err(_) => Ok(Some(BuiltinOutcome::Value(Value::Bool(false)))),
-                }
-            }
-            b"fopen" => {
-                let path = self.arg_string(spec, frames, 0);
-                let mode = self.arg_string(spec, frames, 1);
-                let open_res = match mode.trim_end_matches('b') {
-                    "r" => File::open(&path),
-                    "r+" => OpenOptions::new().read(true).write(true).open(&path),
-                    "w" => OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(&path),
-                    "w+" => OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(&path),
-                    "a" => OpenOptions::new().append(true).create(true).open(&path),
-                    "a+" => OpenOptions::new()
-                        .read(true)
-                        .append(true)
-                        .create(true)
-                        .open(&path),
-                    _ => File::open(&path),
-                };
-                match open_res {
-                    Ok(file) => {
-                        let id = self.next_stream_id;
-                        self.next_stream_id += 1;
-                        self.streams.insert(id, StreamEntry { file, eof: false });
-                        Ok(Some(BuiltinOutcome::Value(Value::Int(id))))
-                    }
-                    Err(_) => Ok(Some(BuiltinOutcome::Value(Value::Bool(false)))),
-                }
-            }
-            b"fread" => {
-                let id = self.arg_int(spec, frames, 0, -1);
-                let len = self.arg_int(spec, frames, 1, 0).max(0) as usize;
-                let Some(entry) = self.streams.get_mut(&id) else {
-                    return Ok(Some(BuiltinOutcome::Value(Value::Bool(false))));
-                };
-                // Grow with the data actually read, never with the requested length.
-                let mut buf = Vec::new();
-                match (&mut entry.file).take(len as u64).read_to_end(&mut buf) {
-                    Ok(n) => {
-                        entry.eof = n < len;
-                        Ok(Some(BuiltinOutcome::Value(Value::Bytes(buf))))
-                    }
-                    Err(_) => Ok(Some(BuiltinOutcome::Value(Value::Bool(false)))),
-                }
-            }
-            b"stream_get_contents" => {
-                let id = self.arg_int(spec, frames, 0, -1);
-                let Some(entry) = self.streams.get_mut(&id) else {
-                    return Ok(Some(BuiltinOutcome::Value(Value::Bool(false))));
-                };
-                let mut buf = Vec::new();
-                match entry.file.read_to_end(&mut buf) {
-                    Ok(_) => {
-                        entry.eof = true;
-                        Ok(Some(BuiltinOutcome::Value(Value::Bytes(buf))))
-                    }
-                    Err(_) => Ok(Some(BuiltinOutcome::Value(Value::Bool(false)))),
-                }
-            }
-            b"fwrite" => {
-                let id = self.arg_int(spec, frames, 0, -1);
-                let data = self.arg_bytes(spec, frames, 1);
-                let Some(entry) = self.streams.get_mut(&id) else {
-                    return Ok(Some(BuiltinOutcome::Value(Value::Bool(false))));
-                };
-                match entry.file.write(&data) {
-                    Ok(n) => Ok(Some(BuiltinOutcome::Value(Value::Int(n as i64)))),
-                    Err(_) => Ok(Some(BuiltinOutcome::Value(Value::Bool(false)))),
-                }
-            }
-            b"feof" => {
-                let id = self.arg_int(spec, frames, 0, -1);
-                let is_eof = self.streams.get(&id).is_none_or(|e| e.eof);
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(is_eof))))
-            }
-            b"fclose" => {
-                let id = self.arg_int(spec, frames, 0, -1);
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(
-                    self.streams.remove(&id).is_some(),
-                ))))
-            }
-            b"unlink" => {
-                let p = self.arg_string(spec, frames, 0);
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(
-                    fs::remove_file(p).is_ok(),
-                ))))
-            }
-            b"mkdir" => {
-                let p = self.arg_string(spec, frames, 0);
-                let recursive = spec.args.get(2).is_some_and(|a| {
-                    frames.last().unwrap().regs[a.reg.0 as usize].to_bool(&self.heap)
-                });
-                let ok = if recursive {
-                    fs::create_dir_all(p).is_ok()
-                } else {
-                    fs::create_dir(p).is_ok()
-                };
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(ok))))
-            }
-            b"is_dir" => {
-                let p = self.arg_string(spec, frames, 0);
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(
-                    Path::new(&p).is_dir(),
-                ))))
-            }
-            b"realpath" => {
-                let p = self.arg_string(spec, frames, 0);
-                match fs::canonicalize(p) {
-                    Ok(c) => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
-                        c.to_string_lossy().into_owned().into_bytes(),
-                    )))),
-                    Err(_) => Ok(Some(BuiltinOutcome::Value(Value::Bool(false)))),
-                }
-            }
             b"basename" => {
                 let p = self.arg_string(spec, frames, 0);
                 let b = Path::new(&p)
@@ -1552,6 +1411,7 @@ impl Vm {
                         line,
                     ))));
                 }
+                self.reserve_memory(frames, s.len() * times)?;
                 Ok(Some(BuiltinOutcome::Value(Value::Bytes(s.repeat(times)))))
             }
             b"sprintf" => {
@@ -2008,25 +1868,7 @@ impl Vm {
             b"function_exists" => {
                 let fname = self.arg_bytes(spec, frames, 0);
                 let lower: Vec<u8> = fname.iter().map(u8::to_ascii_lowercase).collect();
-                let found = self.fn_table.contains_key(&lower)
-                    || matches!(
-                        lower.as_slice(),
-                        b"json_encode"
-                            | b"json_decode"
-                            | b"var_dump"
-                            | b"print_r"
-                            | b"count"
-                            | b"strlen"
-                            | b"explode"
-                            | b"implode"
-                            | b"sprintf"
-                            | b"file_get_contents"
-                            | b"file_put_contents"
-                            | b"spl_autoload_register"
-                            | b"gc_collect_cycles"
-                            | b"header"
-                            | b"http_response_code"
-                    );
+                let found = self.fn_table.contains_key(&lower) || is_builtin_function(&lower);
                 Ok(Some(BuiltinOutcome::Value(Value::Bool(found))))
             }
             b"is_object" => Ok(Some(BuiltinOutcome::Value(Value::Bool(
@@ -2081,6 +1923,7 @@ impl Vm {
                     {
                         Value::Undefined | Value::Null => "NULL",
                         Value::Bool(_) => "boolean",
+                        Value::Resource(_) => "resource",
                         Value::Int(_) => "integer",
                         Value::Float(_) => "double",
                         Value::Bytes(_) => "string",
@@ -2097,7 +1940,6 @@ impl Vm {
                     ty.as_bytes().to_vec(),
                 ))))
             }
-            b"error_reporting" => Ok(Some(BuiltinOutcome::Value(Value::Int(30719)))),
             b"phpversion" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
                 b"8.5.14".to_vec(),
             )))),
@@ -2115,13 +1957,6 @@ impl Vm {
                     .cloned()
                     .unwrap_or_else(|| Value::Bytes(b"cli".to_vec())),
             ))),
-            b"getenv" => {
-                let k = self.arg_string(spec, frames, 0);
-                match std::env::var(&k) {
-                    Ok(v) => Ok(Some(BuiltinOutcome::Value(Value::Bytes(v.into_bytes())))),
-                    Err(_) => Ok(Some(BuiltinOutcome::Value(Value::Bool(false)))),
-                }
-            }
             b"abs" => {
                 let v = spec
                     .args
@@ -2182,55 +2017,13 @@ impl Vm {
             }
             b"extension_loaded" => {
                 let ext = self.arg_string(spec, frames, 0).to_ascii_lowercase();
-                let loaded = matches!(
-                    ext.as_str(),
-                    "core"
-                        | "ctype"
-                        | "date"
-                        | "dom"
-                        | "fileinfo"
-                        | "filter"
-                        | "hash"
-                        | "json"
-                        | "mbstring"
-                        | "pcre"
-                        | "pdo"
-                        | "pdo_pgsql"
-                        | "pdo_sqlite"
-                        | "reflection"
-                        | "session"
-                        | "spl"
-                        | "standard"
-                        | "tokenizer"
-                        | "xml"
-                        | "zlib"
-                );
+                let loaded =
+                    crate::phpinfo::extension_names().any(|n| n.eq_ignore_ascii_case(&ext));
                 Ok(Some(BuiltinOutcome::Value(Value::Bool(loaded))))
             }
             b"get_loaded_extensions" => {
                 let mut arr = PhpArray::new();
-                for name in [
-                    "Core",
-                    "ctype",
-                    "date",
-                    "dom",
-                    "fileinfo",
-                    "filter",
-                    "hash",
-                    "json",
-                    "mbstring",
-                    "pcre",
-                    "PDO",
-                    "pdo_pgsql",
-                    "pdo_sqlite",
-                    "Reflection",
-                    "session",
-                    "SPL",
-                    "standard",
-                    "tokenizer",
-                    "xml",
-                    "zlib",
-                ] {
+                for name in crate::phpinfo::extension_names() {
                     arr.push(Value::Bytes(name.as_bytes().to_vec()));
                 }
                 Ok(Some(BuiltinOutcome::Value(Value::Array(
@@ -2247,6 +2040,11 @@ impl Vm {
                         .to_int(&self.heap)
                         .clamp(0, 999) as u16
                 });
+                if self.http.headers_sent {
+                    let msg = "Cannot modify header information - headers already sent";
+                    self.emit_warning(host, msg, unit_id, line);
+                    return Ok(Some(BuiltinOutcome::Value(Value::Null)));
+                }
                 self.http.add_header(&line_str, replace, code);
                 Ok(Some(BuiltinOutcome::Value(Value::Null)))
             }
@@ -2307,16 +2105,9 @@ impl Vm {
                 self.set_superglobal_array(b"_SESSION", PhpArray::new());
                 Ok(Some(BuiltinOutcome::Value(Value::Bool(true))))
             }
-            b"usleep" => {
-                let usec = self.arg_int(spec, frames, 0, 0).max(0) as u64;
-                std::thread::sleep(std::time::Duration::from_micros(usec));
-                Ok(Some(BuiltinOutcome::Value(Value::Null)))
-            }
             b"zend_version" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
                 format!("phpx-{}", env!("CARGO_PKG_VERSION")).into_bytes(),
             )))),
-            b"ini_get" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(Vec::new())))),
-            b"ini_set" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(Vec::new())))),
             b"getcwd" => {
                 let cwd = std::env::current_dir()
                     .unwrap_or_else(|_| PathBuf::from("."))
@@ -2328,22 +2119,24 @@ impl Vm {
         }
     }
 
-    /// Write a PHP warning to the host unless silenced by `@`.
+    /// Raise an `E_WARNING`.
     pub(crate) fn emit_warning(
-        &self,
+        &mut self,
         host: &mut dyn Host,
-        msg: String,
+        msg: impl Into<String>,
         unit_id: UnitId,
         line: Option<u32>,
     ) {
-        if self.suppress_depth > 0 {
-            return;
-        }
-        let path = self
-            .units
-            .get(unit_id.0)
-            .and_then(|u| u.source_path.clone());
-        let _ = host.write_stderr(&Diagnostic::warning(msg, path, line).format_cli());
+        let error = PhpError {
+            level: E_WARNING,
+            message: msg.into(),
+            file: self
+                .units
+                .get(unit_id.0)
+                .and_then(|u| u.source_path.clone()),
+            line: line.unwrap_or(0),
+        };
+        self.report_error(host, error);
     }
 
     /// `setcookie($name, $value, $expires_or_options, $path, $domain, $secure, $httponly)`.
@@ -2544,6 +2337,200 @@ impl Vm {
             frames.last().unwrap().regs[a.reg.0 as usize].to_int(&self.heap)
         })
     }
+}
+
+/// Functions implemented by the hand-written dispatchers (the rest live in `native`), sorted.
+const DISPATCHED_FUNCTIONS: &[&str] = &[
+    "abs",
+    "array_filter",
+    "array_is_list",
+    "array_key_exists",
+    "array_keys",
+    "array_map",
+    "array_merge",
+    "array_pop",
+    "array_push",
+    "array_reverse",
+    "array_search",
+    "array_slice",
+    "array_values",
+    "base64_decode",
+    "base64_encode",
+    "basename",
+    "bin2hex",
+    "boolval",
+    "call_user_func",
+    "call_user_func_array",
+    "chr",
+    "class_alias",
+    "class_exists",
+    "count",
+    "crc32",
+    "ctype_alnum",
+    "ctype_alpha",
+    "ctype_cntrl",
+    "ctype_digit",
+    "ctype_graph",
+    "ctype_lower",
+    "ctype_print",
+    "ctype_punct",
+    "ctype_space",
+    "ctype_upper",
+    "ctype_xdigit",
+    "date",
+    "date_default_timezone_get",
+    "date_default_timezone_set",
+    "define",
+    "defined",
+    "dirname",
+    "enum_exists",
+    "explode",
+    "extension_loaded",
+    "filter_var",
+    "function_exists",
+    "gc_collect_cycles",
+    "get_class",
+    "get_loaded_extensions",
+    "getcwd",
+    "gettype",
+    "gmdate",
+    "gzcompress",
+    "gzdecode",
+    "gzdeflate",
+    "gzencode",
+    "gzinflate",
+    "gzuncompress",
+    "hash",
+    "hash_algos",
+    "hash_equals",
+    "hash_file",
+    "hash_hmac",
+    "header",
+    "headers_list",
+    "headers_sent",
+    "hex2bin",
+    "hrtime",
+    "htmlspecialchars",
+    "http_response_code",
+    "implode",
+    "in_array",
+    "interface_exists",
+    "intval",
+    "is_array",
+    "is_bool",
+    "is_float",
+    "is_int",
+    "is_null",
+    "is_numeric",
+    "is_object",
+    "is_string",
+    "join",
+    "json_decode",
+    "json_encode",
+    "json_last_error",
+    "json_last_error_msg",
+    "ltrim",
+    "max",
+    "mb_check_encoding",
+    "mb_chr",
+    "mb_convert_encoding",
+    "mb_detect_encoding",
+    "mb_internal_encoding",
+    "mb_ord",
+    "mb_str_split",
+    "mb_stripos",
+    "mb_strlen",
+    "mb_strpos",
+    "mb_strrpos",
+    "mb_strtolower",
+    "mb_strtoupper",
+    "mb_substr",
+    "md5",
+    "method_exists",
+    "microtime",
+    "mime_content_type",
+    "min",
+    "mktime",
+    "number_format",
+    "ob_end_clean",
+    "ob_end_flush",
+    "ob_flush",
+    "ob_get_clean",
+    "ob_get_contents",
+    "ob_get_level",
+    "ob_start",
+    "openssl_digest",
+    "openssl_random_pseudo_bytes",
+    "ord",
+    "php_sapi_name",
+    "php_uname",
+    "phpinfo",
+    "phpversion",
+    "preg_grep",
+    "preg_last_error",
+    "preg_last_error_msg",
+    "preg_match",
+    "preg_match_all",
+    "preg_quote",
+    "preg_replace",
+    "preg_replace_callback",
+    "preg_split",
+    "print_r",
+    "property_exists",
+    "random_bytes",
+    "random_int",
+    "range",
+    "register_shutdown_function",
+    "rtrim",
+    "session_destroy",
+    "session_id",
+    "session_start",
+    "setcookie",
+    "sha1",
+    "spl_autoload_register",
+    "spl_object_hash",
+    "spl_object_id",
+    "sprintf",
+    "str_contains",
+    "str_ends_with",
+    "str_repeat",
+    "str_replace",
+    "str_starts_with",
+    "strlen",
+    "strncmp",
+    "strpos",
+    "strtolower",
+    "strtotime",
+    "strtoupper",
+    "strval",
+    "substr",
+    "sys_get_temp_dir",
+    "time",
+    "token_get_all",
+    "token_name",
+    "trim",
+    "var_dump",
+    "version_compare",
+    "zend_version",
+];
+
+/// Whether PHPX implements a global function of this lowercase name.
+pub(crate) fn is_builtin_function(lower: &[u8]) -> bool {
+    crate::native::lookup(lower).is_some()
+        || DISPATCHED_FUNCTIONS
+            .binary_search_by(|n| n.as_bytes().cmp(lower))
+            .is_ok()
+}
+
+/// Every global function PHPX implements, sorted.
+pub fn builtin_function_names() -> Vec<&'static str> {
+    let mut all: Vec<_> = DISPATCHED_FUNCTIONS
+        .iter()
+        .copied()
+        .chain(crate::native::names())
+        .collect();
+    all.sort_unstable();
+    all
 }
 
 /// Digits after which PHP stops honouring a requested float precision.

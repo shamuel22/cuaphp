@@ -1,0 +1,18 @@
+[package]
+name = "phpx-os"
+version = "0.1.0-alpha.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "MIT"
+description = "Audited minimal FFI boundary to Linux process services (signals, rlimits, CPU clocks, allocation accounting) for PHPX"
+repository = "https://github.com/shamuel22/phpx"
+
+[lib]
+name = "phpx_os"
+path = "src/lib.rs"
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }

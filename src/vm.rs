@@ -4,10 +4,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+pub use crate::budget::ExecutionBudget;
+use crate::budget::{CHECK_INTERVAL, LimitKind, Meter};
 use crate::bytecode::{
     CallArg, CallSpec, ClassKind, ConstId, Constant, FuncId, FuncRef, FunctionChunk, IncludeKind,
     Instruction, Program, Reg, TypeHint, UnitId, Visibility, verify_program,
 };
+use crate::capability::Capabilities;
 use crate::ext_pcre::{
     PREG_OFFSET_CAPTURE, PREG_PATTERN_ORDER, PREG_SET_ORDER, PREG_SPLIT_DELIM_CAPTURE,
     PREG_SPLIT_NO_EMPTY,
@@ -23,8 +26,9 @@ use crate::heap::{
     Heap, NativeHandle, ObjectId, ObjectInstance, PendingAction, PhpArray, RefId, RuntimeAttribute,
     RuntimeMethodDef, RuntimePropDef, exception_matches_catch, normalize_class_name,
 };
-use crate::host::{Diagnostic, Host};
+use crate::host::{Diagnostic, DiagnosticKind, Host};
 use crate::http::HttpContext;
+use crate::ini::{DisplayErrors, IniSettings};
 use crate::json::{
     JSON_HEX_TAG, JSON_PRETTY_PRINT, JSON_THROW_ON_ERROR, JSON_UNESCAPED_SLASHES,
     JSON_UNESCAPED_UNICODE,
@@ -36,24 +40,8 @@ use crate::value::{
     TypeEnv, Value, ValueError, check_or_coerce_type, given_type_name, type_hint_display,
 };
 
-/// Independent execution resource budget for a single VM run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ExecutionBudget {
-    pub max_steps: u64,
-    pub max_call_depth: usize,
-}
-
-impl Default for ExecutionBudget {
-    fn default() -> Self {
-        Self {
-            max_steps: 10_000_000,
-            max_call_depth: 512,
-        }
-    }
-}
-
 /// Observable outcome of executing a verified bytecode `Program`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ExecOutcome {
     pub exit_code: i32,
     pub steps_executed: u64,
@@ -61,12 +49,43 @@ pub struct ExecOutcome {
 
 /// Native re-entrancy limit (user code called from built-ins, destructors, generators, ...).
 /// Each level costs a real Rust stack frame, unlike ordinary PHP calls.
-const MAX_NATIVE_DEPTH: usize = 200;
+const DEFAULT_NATIVE_DEPTH: usize = 200;
 
+/// Web output held back so that headers can still change (PHP's production `output_buffering`).
+const RESPONSE_BUFFER: usize = 4096;
+
+/// Most that is read from a file whose size is unknown (pipes, `/proc`, devices).
+const MAX_UNSIZED_READ: u64 = 16 * 1024 * 1024;
+
+/// Live cycle-capable values that trigger the first automatic collection (as in PHP).
+const GC_THRESHOLD: usize = 10_001;
+
+pub(crate) const E_WARNING: i64 = 2;
+pub(crate) const E_NOTICE: i64 = 8;
+pub(crate) const E_USER_ERROR: i64 = 256;
+pub(crate) const E_USER_WARNING: i64 = 512;
+pub(crate) const E_USER_NOTICE: i64 = 1024;
+pub(crate) const E_DEPRECATED: i64 = 8192;
+pub(crate) const E_USER_DEPRECATED: i64 = 16384;
+pub(crate) const E_ALL: i64 = 30719;
+/// Errors `@` does not silence.
+const E_UNSILENCEABLE: i64 = 4437;
+
+/// A warning, notice or deprecation raised by the engine or `trigger_error()`.
+#[derive(Debug, Clone)]
+pub(crate) struct PhpError {
+    pub(crate) level: i64,
+    pub(crate) message: String,
+    pub(crate) file: Option<PathBuf>,
+    pub(crate) line: u32,
+}
+
+/// An error waiting for the user's handler, which runs once the current instruction is done.
 #[derive(Debug)]
-pub(crate) struct StreamEntry {
-    pub(crate) file: fs::File,
-    pub(crate) eof: bool,
+struct PendingError {
+    error: PhpError,
+    /// `error_reporting()` as the handler must see it.
+    reporting: i64,
 }
 
 #[derive(Debug)]
@@ -88,6 +107,8 @@ pub(crate) struct CallFrame {
     pub(crate) ctor_return_obj: Option<NewInstance>,
     /// When returning from an `include`/`require`, default return value is `int(1)`.
     pub(crate) is_include: bool,
+    /// Runs in the variable scope of the frame below (`include`, `eval`).
+    shares_scope: bool,
     foreach_stack: Vec<ForeachTarget>,
     finally_stack: Vec<PendingAction>,
     /// `static $var` cells when the callee is a closure object (each closure has its own).
@@ -112,6 +133,7 @@ impl CallFrame {
             active_generator: None,
             ctor_return_obj: None,
             is_include: false,
+            shares_scope: false,
             foreach_stack: Vec::new(),
             finally_stack: Vec::new(),
             closure_statics: Vec::new(),
@@ -198,7 +220,7 @@ pub struct Vm {
     pub(crate) constants: HashMap<Vec<u8>, Value>,
     pub(crate) superglobals: HashMap<Vec<u8>, RefId>,
     pub(crate) cli_args: Vec<String>,
-    pub(crate) streams: HashMap<i64, StreamEntry>,
+    pub(crate) streams: HashMap<i64, crate::ext_fs::Stream>,
     pub(crate) next_stream_id: i64,
     pub(crate) last_json_error: i64,
     pub(crate) last_json_error_msg: String,
@@ -211,6 +233,8 @@ pub struct Vm {
     pub(crate) default_timezone: String,
     pub(crate) last_pcre_error: i64,
     exiting: Option<i32>,
+    /// Exception that ended the script, kept for the user's exception handler.
+    uncaught: Option<Value>,
     nested_return: Option<Value>,
     /// Exception travelling through native Rust frames (see `raise`).
     pending_throw: Option<Value>,
@@ -222,8 +246,30 @@ pub struct Vm {
     const_arrays: HashMap<(usize, u32), ArrayId>,
     native_depth: usize,
     included_files: HashSet<PathBuf>,
+    /// The same files in loading order.
+    pub(crate) included_order: Vec<PathBuf>,
     steps: u64,
     pub(crate) suppress_depth: u32,
+    pub(crate) ini: IniSettings,
+    pub(crate) caps: Arc<Capabilities>,
+    pub(crate) meter: Meter,
+    /// `steps` value at which the budgets are checked next.
+    next_check: u64,
+    max_native_depth: usize,
+    pub(crate) gc_enabled: bool,
+    gc_threshold: usize,
+    /// PHP runs neither destructors nor `finally` blocks after a fatal error.
+    destructors_disabled: bool,
+    /// Levels accepted by each entry of `error_handlers`.
+    pub(crate) error_handler_masks: Vec<i64>,
+    pub(crate) exception_handlers: Vec<Value>,
+    pending_errors: Vec<PendingError>,
+    /// `error_reporting()` while an error handler runs for a silenced error.
+    pub(crate) handler_reporting: Option<i64>,
+    in_error_handler: bool,
+    report_fatals: bool,
+    pub(crate) last_error: Option<PhpError>,
+    pub(crate) locale: Vec<u8>,
 }
 
 impl Vm {
@@ -396,6 +442,7 @@ impl Vm {
             default_timezone: "UTC".to_string(),
             last_pcre_error: 0,
             exiting: None,
+            uncaught: None,
             nested_return: None,
             pending_throw: None,
             native_roots: Vec::new(),
@@ -403,9 +450,268 @@ impl Vm {
             const_arrays: HashMap::new(),
             native_depth: 0,
             included_files: HashSet::new(),
+            included_order: Vec::new(),
             steps: 0,
             suppress_depth: 0,
+            ini: IniSettings::default(),
+            caps: Arc::new(Capabilities::classic()),
+            meter: Meter::start(&budget),
+            next_check: 0,
+            max_native_depth: DEFAULT_NATIVE_DEPTH,
+            gc_enabled: true,
+            gc_threshold: GC_THRESHOLD,
+            destructors_disabled: false,
+            error_handler_masks: Vec::new(),
+            exception_handlers: Vec::new(),
+            pending_errors: Vec::new(),
+            handler_reporting: None,
+            in_error_handler: false,
+            report_fatals: false,
+            last_error: None,
+            locale: b"C".to_vec(),
         }
+    }
+
+    /// Apply INI configuration; its limits replace those of the budget.
+    pub fn set_ini(&mut self, ini: IniSettings) {
+        self.budget.memory_limit = ini.memory_limit();
+        self.budget.cpu_time = ini.max_execution_time();
+        if let Some(tz) = ini.get("date.timezone").filter(|tz| *tz != "UTC") {
+            self.default_timezone = tz.to_string();
+        }
+        self.ini = ini;
+    }
+
+    pub fn set_capabilities(&mut self, caps: Arc<Capabilities>) {
+        self.caps = caps;
+    }
+
+    /// Allow deeper native recursion on threads known to have a large stack.
+    pub fn set_max_native_depth(&mut self, depth: usize) {
+        self.max_native_depth = depth;
+    }
+
+    /// Print a fatal error as soon as it ends the script, before shutdown functions run, instead
+    /// of leaving that to the caller of `execute`.
+    pub fn report_fatals(&mut self) {
+        self.report_fatals = true;
+    }
+
+    /// The budget that ended the run, if any.
+    pub fn limit_hit(&self) -> Option<LimitKind> {
+        self.meter.hit
+    }
+
+    // --- Budgets ---
+
+    /// Periodic check; the dispatch loop calls it when `steps` reaches `next_check`.
+    #[cold]
+    #[inline(never)]
+    fn check_budgets(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
+    ) -> Result<(), Diagnostic> {
+        if self.steps >= self.budget.max_steps {
+            return Err(self.limit_error(frames, LimitKind::Steps, 0));
+        }
+        self.next_check = (self.steps + CHECK_INTERVAL).min(self.budget.max_steps);
+        if self.gc_enabled && self.heap.cyclic_live() >= self.gc_threshold {
+            self.run_cycle_gc(frames, host, false)?;
+            self.gc_threshold = GC_THRESHOLD.max(self.heap.cyclic_live().saturating_mul(2));
+        }
+        match self.meter.check(self.steps) {
+            Some(kind) => Err(self.limit_error(frames, kind, 0)),
+            None => Ok(()),
+        }
+    }
+
+    /// After a call that may have waited, check the time limits before the next instruction.
+    pub(crate) fn clock_moved(&mut self) {
+        self.meter.clock_moved();
+        self.next_check = 0;
+    }
+
+    /// Report an elapsed time limit ahead of the error that cutting the wait short produced.
+    pub(crate) fn after_wait(&mut self, frames: &[CallFrame]) -> Result<(), Diagnostic> {
+        match self.meter.check_clocks() {
+            Some(kind) => Err(self.limit_error(frames, kind, 0)),
+            None => Ok(()),
+        }
+    }
+
+    /// Fail before allocating `bytes` if the memory limit cannot accommodate them.
+    pub(crate) fn reserve_memory(
+        &mut self,
+        frames: &[CallFrame],
+        bytes: usize,
+    ) -> Result<(), Diagnostic> {
+        if bytes >= 4096 && self.meter.would_exceed_memory(bytes) {
+            return Err(self.limit_error(frames, LimitKind::Memory, bytes));
+        }
+        Ok(())
+    }
+
+    /// Fatal error for an exhausted budget. PHP code cannot catch it.
+    pub(crate) fn limit_error(
+        &mut self,
+        frames: &[CallFrame],
+        kind: LimitKind,
+        requested: usize,
+    ) -> Diagnostic {
+        let secs = |d: Option<std::time::Duration>| {
+            let n = d.map_or(0.0, |d| d.as_secs_f64());
+            format!("{n} second{}", if n == 1.0 { "" } else { "s" })
+        };
+        let msg = match kind {
+            LimitKind::Steps => {
+                format!("execution step limit ({}) exceeded", self.budget.max_steps)
+            }
+            LimitKind::Memory => format!(
+                "Allowed memory size of {} bytes exhausted (tried to allocate {} bytes)",
+                self.budget.memory_limit.unwrap_or(0),
+                requested.max(4096)
+            ),
+            LimitKind::CpuTime => format!(
+                "Maximum execution time of {} exceeded",
+                secs(self.budget.cpu_time)
+            ),
+            LimitKind::WallTime => format!(
+                "Maximum wall-clock time of {} exceeded",
+                secs(self.budget.wall_time)
+            ),
+        };
+        self.meter.grant_shutdown_grace(kind);
+        self.budget.max_steps = self.budget.max_steps.saturating_add(1_000_000);
+        self.next_check = 0;
+        self.destructors_disabled = true;
+        let (unit, line) = self.current_site(frames);
+        let mut diag = Diagnostic::limit_exceeded(msg);
+        diag.path = self.units.get(unit.0).and_then(|u| u.source_path.clone());
+        diag.location = line.map(|l| crate::source::LineCol { line: l, col: 1 });
+        diag
+    }
+
+    /// Change `memory_limit` while running.
+    pub(crate) fn update_memory_limit(&mut self) {
+        self.budget.memory_limit = self.ini.memory_limit();
+        self.meter.set_memory_limit(self.budget.memory_limit);
+    }
+
+    /// `set_time_limit()` / `ini_set('max_execution_time')`.
+    pub(crate) fn update_time_limit(&mut self) {
+        self.budget.cpu_time = self.ini.max_execution_time();
+        self.meter.restart_cpu_limit(self.budget.cpu_time);
+    }
+
+    pub(crate) fn stream_limit(&self) -> usize {
+        self.budget.max_open_streams
+    }
+
+    // --- Errors ---
+
+    /// Raise a PHP warning, notice or deprecation.
+    pub(crate) fn report_error(&mut self, host: &mut dyn Host, error: PhpError) {
+        let configured = self
+            .handler_reporting
+            .unwrap_or_else(|| self.ini.error_reporting());
+        let reporting = if self.suppress_depth > 0 {
+            configured & E_UNSILENCEABLE
+        } else {
+            configured
+        };
+        let handled = !self.in_error_handler
+            && self
+                .error_handlers
+                .last()
+                .is_some_and(|h| !matches!(h, Value::Null))
+            && self
+                .error_handler_masks
+                .last()
+                .is_some_and(|m| m & error.level != 0);
+        if handled {
+            self.pending_errors.push(PendingError { error, reporting });
+            return;
+        }
+        self.display_error(host, &error, reporting);
+        self.last_error = Some(error);
+    }
+
+    fn display_error(&mut self, host: &mut dyn Host, error: &PhpError, reporting: i64) {
+        if reporting & error.level == 0 {
+            return;
+        }
+        let mut diag =
+            Diagnostic::warning(error.message.clone(), error.file.clone(), Some(error.line));
+        diag.label = Some(match error.level {
+            E_NOTICE | E_USER_NOTICE => "Notice",
+            E_DEPRECATED | E_USER_DEPRECATED => "Deprecated",
+            E_USER_ERROR => "Fatal error",
+            _ => "Warning",
+        });
+        self.display_diagnostic(host, &diag);
+    }
+
+    /// Print a diagnostic where `display_errors` says.
+    pub fn display_diagnostic(&mut self, host: &mut dyn Host, diag: &Diagnostic) {
+        match self.ini.display_errors() {
+            DisplayErrors::Stderr => {
+                let _ = host.write_stderr(&diag.format_cli());
+            }
+            DisplayErrors::Stdout => {
+                let mut text = b"\n".to_vec();
+                text.extend_from_slice(&diag.format_cli());
+                let _ = self.write_output(&text, host);
+            }
+            DisplayErrors::Off => host.log(&diag.format_cli()),
+        }
+    }
+
+    /// Pass queued errors to the user's handler.
+    fn deliver_errors(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
+    ) -> Result<(), Diagnostic> {
+        while !self.pending_errors.is_empty() {
+            let PendingError { error, reporting } = self.pending_errors.remove(0);
+            let Some(handler) = self.error_handlers.last().cloned() else {
+                self.display_error(host, &error, reporting);
+                continue;
+            };
+            self.heap.retain_value(&handler);
+            let file = error
+                .file
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut args = vec![
+                Value::Int(error.level),
+                Value::Bytes(error.message.clone().into_bytes()),
+                Value::Bytes(file.into_bytes()),
+                Value::Int(i64::from(error.line)),
+            ];
+            if let Ok(ResolvedCallable::Builtin(_)) =
+                self.resolve_callable(frames, &handler, host)?
+            {
+                args.truncate(2);
+            }
+            self.in_error_handler = true;
+            let saved = self.handler_reporting.replace(reporting);
+            let suppressed = std::mem::take(&mut self.suppress_depth);
+            let outcome = self.invoke_callable_returning_value(frames, handler, args, host);
+            self.suppress_depth = suppressed;
+            self.handler_reporting = saved;
+            self.in_error_handler = false;
+            let ret = outcome?;
+            // `false` asks for the standard handling.
+            if matches!(ret, Value::Bool(false)) {
+                self.display_error(host, &error, reporting);
+                self.last_error = Some(error);
+            }
+            self.heap.release_value(&ret);
+        }
+        Ok(())
     }
 
     pub(crate) fn write_output(
@@ -416,9 +722,67 @@ impl Vm {
         if let Some(buf) = self.ob_stack.last_mut() {
             buf.extend_from_slice(bytes);
             Ok(())
+        } else if self.http.is_web && !self.http.headers_sent {
+            self.http.pending_body.extend_from_slice(bytes);
+            if self.http.pending_body.len() > RESPONSE_BUFFER {
+                self.send_response_head(host)?;
+            }
+            Ok(())
         } else {
-            host.write_stdout(bytes)
+            host.write_stdout(bytes)?;
+            // PHP ends the script at the first output after the client has gone.
+            if host.client_aborted() && self.ini.get("ignore_user_abort") != Some("1") {
+                self.exiting.get_or_insert(0);
+            }
+            Ok(())
         }
+    }
+
+    /// Send status and headers, then the body produced so far. They cannot change afterwards.
+    pub(crate) fn send_response_head(&mut self, host: &mut dyn Host) -> std::io::Result<()> {
+        if !self.http.is_web || self.http.headers_sent {
+            return Ok(());
+        }
+        self.http.headers_sent = true;
+        host.begin_response(self.http.status_code, &self.http.final_headers())?;
+        host.write_stdout(&std::mem::take(&mut self.http.pending_body))
+    }
+
+    /// `flush()`: hand everything written so far to the client.
+    pub(crate) fn flush_response(&mut self, host: &mut dyn Host) -> Result<(), Diagnostic> {
+        self.send_response_head(host)
+            .map_err(|e| Diagnostic::runtime_error(format!("stdout write error: {e}"), None, None))
+    }
+
+    /// End the script as `exit($code)` does, once the current instruction completes.
+    pub(crate) fn request_exit(&mut self, code: i32) {
+        self.exiting = Some(code);
+    }
+
+    /// Whole file, subject to the capability profile and the memory limit.
+    pub(crate) fn read_file(&self, path: impl AsRef<Path>) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let file = self.caps.open_read(path.as_ref())?;
+        let len = file.metadata()?.len();
+        if self
+            .meter
+            .would_exceed_memory(usize::try_from(len).unwrap_or(usize::MAX))
+        {
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
+        let mut out = Vec::with_capacity(len as usize);
+        // A file may keep growing (or be a device): stop at a bounded size.
+        file.take(len.max(MAX_UNSIZED_READ)).read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    pub(crate) fn heap_mut(&mut self) -> &mut Heap {
+        &mut self.heap
+    }
+
+    /// Highest memory use of the run so far, as `memory_limit` counts it.
+    pub fn peak_memory(&self) -> usize {
+        self.meter.memory_peak()
     }
 
     pub fn heap(&self) -> &Heap {
@@ -432,6 +796,40 @@ impl Vm {
             argv_arr.push(Value::Bytes(a.as_bytes().to_vec()));
         }
         let argv_id = self.heap.alloc_array(argv_arr);
+        // PHP's default `variables_order` exposes the environment in both arrays.
+        let mut env = PhpArray::new();
+        let mut server = PhpArray::new();
+        for (k, v) in std::env::vars_os() {
+            let k = k.to_string_lossy();
+            if self.caps.may_read_env(&k) {
+                let key = ArrayKey::from_value(&Value::Bytes(k.as_bytes().to_vec()));
+                let v = Value::Bytes(v.to_string_lossy().as_bytes().to_vec());
+                env.insert(key.clone(), v.clone());
+                server.insert(key, v);
+            }
+        }
+        for name in [
+            "PHP_SELF",
+            "SCRIPT_NAME",
+            "SCRIPT_FILENAME",
+            "PATH_TRANSLATED",
+        ] {
+            let v = args.first().map_or("", String::as_str);
+            let v = Value::Bytes(v.as_bytes().to_vec());
+            server.insert(ArrayKey::Bytes(name.as_bytes().to_vec()), v);
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        for (name, v) in [
+            ("DOCUMENT_ROOT", Value::Bytes(Vec::new())),
+            ("REQUEST_TIME", Value::Int(now.as_secs() as i64)),
+            ("REQUEST_TIME_FLOAT", Value::Float(now.as_secs_f64())),
+        ] {
+            server.insert(ArrayKey::Bytes(name.as_bytes().to_vec()), v);
+        }
+        self.set_superglobal_array(b"_ENV", env);
+        self.set_superglobal_array(b"_SERVER", server);
         if let Some(&srv_rid) = self.superglobals.get(b"_SERVER".as_slice())
             && let Value::Array(srv_id) = self.heap.ref_val(srv_rid).clone()
         {
@@ -478,6 +876,7 @@ impl Vm {
     pub fn set_sapi(&mut self, sapi: &str) {
         self.constants
             .insert(b"PHP_SAPI".to_vec(), Value::Bytes(sapi.as_bytes().to_vec()));
+        self.http.is_web = sapi != "cli";
     }
 
     pub fn http(&self) -> &HttpContext {
@@ -526,8 +925,11 @@ impl Vm {
             Diagnostic::internal_error(format!("bytecode verification failed: {err}"))
         })?;
         let unit = UnitId(self.units.len());
-        if let Some(p) = &program.source_path {
-            self.included_files.insert(p.clone());
+        if let Some(p) = &program.source_path
+            && !p.to_string_lossy().ends_with("eval()'d code")
+            && self.included_files.insert(p.clone())
+        {
+            self.included_order.push(p.clone());
         }
         // Register named non-method functions from this compilation unit.
         for (idx, chunk) in program.functions.iter().enumerate().skip(1) {
@@ -555,6 +957,7 @@ impl Vm {
         program: &Program,
         host: &mut dyn Host,
     ) -> Result<ExecOutcome, Diagnostic> {
+        self.meter = Meter::start(&self.budget);
         let entry_unit = self.load_unit(program.clone())?;
         let entry_ref = FuncRef {
             unit: entry_unit,
@@ -577,12 +980,31 @@ impl Vm {
     ) -> Result<ExecOutcome, Diagnostic> {
         // `exit()` ends the script, not the shutdown sequence.
         self.exiting = None;
+        if let Some(exc) = self.uncaught.take()
+            && let Some(handler) = self.exception_handlers.pop()
+        {
+            let outcome = self.invoke_callable_returning_value(frames, handler, vec![exc], host);
+            result = outcome.map(|v| {
+                self.heap.release_value(&v);
+                ExecOutcome {
+                    exit_code: self.exiting.unwrap_or(255),
+                    steps_executed: self.steps,
+                }
+            });
+            self.exiting = None;
+        }
+        if self.report_fatals
+            && let Err(diag) = &result
+        {
+            let diag = diag.clone();
+            self.display_diagnostic(host, &diag);
+        }
         for cb in std::mem::take(&mut self.shutdown_callbacks) {
             let outcome = self
                 .invoke_callable_returning_value(frames, cb, Vec::new(), host)
                 .map(|v| self.heap.release_value(&v));
             let exited = self.exiting.take();
-            self.note_shutdown_outcome(&mut result, outcome);
+            self.note_shutdown_outcome(&mut result, outcome, host);
             if let Some(code) = exited {
                 if let Ok(out) = &mut result {
                     out.exit_code = code;
@@ -593,17 +1015,22 @@ impl Vm {
         // Flush any remaining active output buffers to host.
         for buf in std::mem::take(&mut self.ob_stack) {
             if !buf.is_empty() {
-                let _ = host.write_stdout(&buf);
+                let _ = self.write_output(&buf, host);
             }
         }
-        for eh in std::mem::take(&mut self.error_handlers) {
-            self.heap.release_value(&eh);
+        self.error_handler_masks.clear();
+        let handlers = std::mem::take(&mut self.error_handlers);
+        for h in handlers
+            .into_iter()
+            .chain(std::mem::take(&mut self.exception_handlers))
+        {
+            self.heap.release_value(&h);
         }
 
         while let Some(frame) = self.pop_frame(frames) {
             self.release_frame(frame);
             let outcome = self.process_finalizers(frames, host);
-            self.note_shutdown_outcome(&mut result, outcome);
+            self.note_shutdown_outcome(&mut result, outcome, host);
         }
         // Persist active HTTP session before releasing superglobals.
         if self.http.session_started {
@@ -632,9 +1059,9 @@ impl Vm {
             self.heap.release_value(&v);
         }
         let outcome = self.process_finalizers(frames, host);
-        self.note_shutdown_outcome(&mut result, outcome);
+        self.note_shutdown_outcome(&mut result, outcome, host);
         let outcome = self.run_cycle_gc(frames, host, true).map(|_| ());
-        self.note_shutdown_outcome(&mut result, outcome);
+        self.note_shutdown_outcome(&mut result, outcome, host);
 
         // No user code runs past this point: drop the class table and constants.
         let mut released: Vec<*const ClassDef> = Vec::new();
@@ -677,6 +1104,7 @@ impl Vm {
         &mut self,
         result: &mut Result<ExecOutcome, Diagnostic>,
         outcome: Result<(), Diagnostic>,
+        host: &mut dyn Host,
     ) {
         self.exiting = None;
         if let Some(exc) = self.pending_throw.take() {
@@ -685,6 +1113,9 @@ impl Vm {
         if let Err(diag) = outcome
             && result.is_ok()
         {
+            if self.report_fatals {
+                self.display_diagnostic(host, &diag);
+            }
             *result = Err(diag);
         }
     }
@@ -707,55 +1138,50 @@ impl Vm {
         diag
     }
 
-    fn uncaught_diagnostic(&self, exc_id: ExceptionId) -> Diagnostic {
-        let exc = self.heap.exception(exc_id);
-        Diagnostic::runtime_error(
-            format!(
-                "Uncaught {}: {}",
-                String::from_utf8_lossy(&exc.class_name),
-                String::from_utf8_lossy(&exc.message)
-            ),
-            exc.file.clone(),
-            Some(exc.line),
-        )
+    /// Class, message, file and line of a throwable.
+    fn throwable_parts(&self, val: &Value) -> (String, String, Option<PathBuf>, u32) {
+        let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+        match self.heap.deref_value(val) {
+            Value::Exception(eid) => {
+                let e = self.heap.exception(*eid);
+                (
+                    text(&e.class_name),
+                    text(&e.message),
+                    e.file.clone(),
+                    e.line,
+                )
+            }
+            Value::Object(oid) => {
+                let obj = self.heap.object(*oid);
+                let prop = |name: &[u8]| obj.props.get(name).map(|v| v.to_echo_bytes(&self.heap));
+                let file = prop(b"file").filter(|f| !f.is_empty());
+                let line = obj.props.get(b"line".as_slice());
+                (
+                    text(&obj.class_name),
+                    text(&prop(b"message").unwrap_or_default()),
+                    file.map(|f| PathBuf::from(text(&f))),
+                    line.map_or(0, |v| v.to_int(&self.heap).max(0) as u32),
+                )
+            }
+            _ => ("Throwable".to_string(), String::new(), None, 0),
+        }
+    }
+
+    /// `Class: message in file:line` plus trace, as `Throwable::__toString()` prints it.
+    fn describe_throwable(&self, val: &Value) -> String {
+        let (class, msg, file, line) = self.throwable_parts(val);
+        let file = file.map(|f| f.display().to_string()).unwrap_or_default();
+        let sep = if msg.is_empty() { "" } else { ": " };
+        format!("{class}{sep}{msg} in {file}:{line}\nStack trace:\n#0 {{main}}")
     }
 
     fn uncaught_diagnostic_value(&self, val: &Value) -> Diagnostic {
-        match self.heap.deref_value(val) {
-            Value::Exception(eid) => self.uncaught_diagnostic(*eid),
-            Value::Object(oid) => {
-                let obj = self.heap.object(*oid);
-                let msg = obj
-                    .props
-                    .get(b"message".as_slice())
-                    .map(|v| v.to_echo_bytes(&self.heap))
-                    .unwrap_or_default();
-                let file = obj
-                    .props
-                    .get(b"file".as_slice())
-                    .map(|v| {
-                        PathBuf::from(
-                            String::from_utf8_lossy(&v.to_echo_bytes(&self.heap)).into_owned(),
-                        )
-                    })
-                    .filter(|p| !p.as_os_str().is_empty());
-                let line = obj
-                    .props
-                    .get(b"line".as_slice())
-                    .map(|v| v.to_int(&self.heap).max(0) as u32)
-                    .unwrap_or(0);
-                Diagnostic::runtime_error(
-                    format!(
-                        "Uncaught {}: {}",
-                        String::from_utf8_lossy(&obj.class_name),
-                        String::from_utf8_lossy(&msg)
-                    ),
-                    file,
-                    Some(line),
-                )
-            }
-            _ => Diagnostic::runtime_error("Uncaught Throwable".to_string(), None, None),
-        }
+        let (_, _, file, line) = self.throwable_parts(val);
+        Diagnostic::runtime_error(
+            format!("Uncaught {}\n  thrown", self.describe_throwable(val)),
+            file,
+            Some(line),
+        )
     }
 
     /// Unit and line of the instruction currently executing in the innermost PHP frame.
@@ -787,9 +1213,10 @@ impl Vm {
         stop_depth: usize,
         host: &mut dyn Host,
     ) -> Result<ExecOutcome, Diagnostic> {
-        if self.native_depth >= MAX_NATIVE_DEPTH {
+        if self.native_depth >= self.max_native_depth {
             return Err(Diagnostic::limit_exceeded(format!(
-                "Maximum nesting depth of native callbacks ({MAX_NATIVE_DEPTH}) exceeded"
+                "Maximum nesting depth of native callbacks ({}) exceeded",
+                self.max_native_depth
             )));
         }
         self.native_depth += 1;
@@ -833,7 +1260,8 @@ impl Vm {
         mut frame: CallFrame,
         host: &mut dyn Host,
     ) -> Result<Value, Diagnostic> {
-        if frames.len() >= self.budget.max_call_depth || self.native_depth >= MAX_NATIVE_DEPTH {
+        if frames.len() >= self.budget.max_call_depth || self.native_depth >= self.max_native_depth
+        {
             self.release_frame(frame);
             return Err(Diagnostic::limit_exceeded(format!(
                 "Maximum call stack depth ({}) exceeded",
@@ -892,6 +1320,12 @@ impl Vm {
                     continue;
                 }
             }
+            if !self.pending_errors.is_empty() && !self.in_error_handler {
+                self.deliver_errors(frames, host)?;
+                if self.exiting.is_some() {
+                    continue;
+                }
+            }
             if frames.len() <= stop_depth {
                 return Ok(ExecOutcome {
                     exit_code: 0,
@@ -917,11 +1351,11 @@ impl Vm {
                 continue;
             };
 
-            if self.steps >= self.budget.max_steps {
-                return Err(Diagnostic::limit_exceeded(format!(
-                    "execution step limit ({}) exceeded",
-                    self.budget.max_steps
-                )));
+            if self.steps >= self.next_check || self.heap.take_large_copy() {
+                self.check_budgets(frames, host)?;
+                if self.heap.has_pending_finalizers() {
+                    continue;
+                }
             }
             self.steps += 1;
 
@@ -976,16 +1410,9 @@ impl Vm {
                         Value::Undefined
                     );
                     if is_undef {
-                        if self.suppress_depth == 0 {
-                            let var_name =
-                                String::from_utf8_lossy(unit_bytes(&unit, name)).into_owned();
-                            let warn = Diagnostic::warning(
-                                format!("Undefined variable ${var_name}"),
-                                self.units[unit_id.0].source_path.clone(),
-                                line,
-                            );
-                            let _ = host.write_stderr(&warn.format_cli());
-                        }
+                        let var_name = String::from_utf8_lossy(unit_bytes(&unit, name));
+                        let msg = format!("Undefined variable ${var_name}");
+                        self.emit_warning(host, msg, unit_id, line);
                         self.write_temp(frames, dst, Value::Null);
                     } else {
                         let val = self.read_deref(frames, slot);
@@ -1530,7 +1957,9 @@ impl Vm {
                     let l = self.read_deref(frames, lhs);
                     let mut out = self.stringify(frames, l, host)?;
                     let r = self.read_deref(frames, rhs);
-                    out.extend_from_slice(&self.stringify(frames, r, host)?);
+                    let r = self.stringify(frames, r, host)?;
+                    self.reserve_memory(frames, out.len() + r.len())?;
+                    out.extend_from_slice(&r);
                     self.write_temp(frames, dst, Value::Bytes(out));
                 }
                 Instruction::Plus { dst, src } => {
@@ -3089,49 +3518,39 @@ impl Vm {
                 }
                 Instruction::IncludeFile { dst, path, kind } => {
                     let pval = self.read_deref(frames, path);
-                    let raw_path =
-                        String::from_utf8_lossy(&pval.to_echo_bytes(&self.heap)).into_owned();
+                    let code = pval.to_echo_bytes(&self.heap);
+                    let raw_path = String::from_utf8_lossy(&code).into_owned();
                     self.heap.release_value(&pval);
 
-                    let resolved = self.resolve_include_path(unit_id, &raw_path);
-                    let canonical =
-                        fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
-
-                    if matches!(kind, IncludeKind::IncludeOnce | IncludeKind::RequireOnce)
-                        && self.included_files.contains(&canonical)
-                    {
-                        self.write_temp(frames, dst, Value::Bool(true));
-                        continue;
-                    }
-
-                    let bytes = match fs::read(&canonical) {
-                        Ok(b) => b,
-                        Err(err) => {
-                            if matches!(kind, IncludeKind::Require | IncludeKind::RequireOnce) {
-                                return Err(Diagnostic::runtime_error(
-                                    format!(
-                                        "Uncaught Error: Failed opening required '{}' ({err})",
-                                        raw_path
-                                    ),
-                                    self.units[unit_id.0].source_path.clone(),
-                                    line,
-                                ));
+                    let source = if kind == IncludeKind::Eval {
+                        let parent = self.units[unit_id.0]
+                            .source_path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default();
+                        let name = format!("{parent}({}) : eval()'d code", line.unwrap_or(0));
+                        SourceFile::new(PathBuf::from(name), [b"<?php ", code.as_slice()].concat())
+                    } else {
+                        match self.load_include(&raw_path, kind, unit_id, line, host)? {
+                            Loaded::Source(source) => source,
+                            Loaded::Value(v) => {
+                                self.write_temp(frames, dst, v);
+                                continue;
                             }
-                            if self.suppress_depth == 0 {
-                                let warn = Diagnostic::warning(
-                                    format!("Failed opening '{}' for inclusion ({err})", raw_path),
-                                    self.units[unit_id.0].source_path.clone(),
-                                    line,
-                                );
-                                let _ = host.write_stderr(&warn.format_cli());
-                            }
-                            self.write_temp(frames, dst, Value::Bool(false));
-                            continue;
                         }
                     };
-
-                    let source = SourceFile::new(canonical, bytes);
-                    let prog = crate::compile(&source)?;
+                    let prog = match crate::compile(&source) {
+                        Ok(p) => p,
+                        Err(diag) if diag.kind == DiagnosticKind::ParseError => {
+                            let exc = self.alloc_exc(b"ParseError", diag.message, unit_id, line);
+                            let e = self.heap.exception_mut(exc);
+                            e.file = diag.path;
+                            e.line = diag.location.map_or(0, |l| l.line);
+                            self.throw_exception(frames, exc, instr_pc, stop_depth)?;
+                            continue;
+                        }
+                        Err(diag) => return Err(diag),
+                    };
                     let new_unit = self.load_unit(prog)?;
                     let new_ref = FuncRef {
                         unit: new_unit,
@@ -3141,7 +3560,7 @@ impl Vm {
                     let mut new_regs = vec![Value::Undefined; new_chunk.register_count as usize];
                     // Share caller's variable scope (unwrapping nested includes to the enclosing scope).
                     let mut scope_idx = frames.len() - 1;
-                    while scope_idx > 0 && frames[scope_idx].is_include {
+                    while scope_idx > 0 && frames[scope_idx].shares_scope {
                         scope_idx -= 1;
                     }
                     let caller_this = self.current_this_object(frames);
@@ -3168,7 +3587,9 @@ impl Vm {
                     self.bind_frame_superglobals(new_ref, &mut new_regs, false);
                     let mut frame = CallFrame::new(new_ref, new_regs);
                     frame.return_dst = Some(dst);
-                    frame.is_include = true;
+                    // Without `return`, a file yields 1 and evaluated code null.
+                    frame.is_include = kind != IncludeKind::Eval;
+                    frame.shares_scope = true;
                     frame.called_class = caller_called;
                     frame.declaring_class = caller_declaring;
                     self.push_frame(frames, frame);
@@ -3299,8 +3720,12 @@ impl Vm {
                     self.suppress_depth = self.suppress_depth.saturating_sub(1);
                 }
                 Instruction::Halt => {
-                    if frames.last().unwrap().is_include {
+                    let f = frames.last().unwrap();
+                    if f.is_include {
                         self.complete_frame_return(frames, Value::Int(1));
+                    } else if f.shares_scope {
+                        // End of evaluated code.
+                        self.complete_frame_return(frames, Value::Null);
                     } else {
                         return Ok(ExecOutcome {
                             exit_code: 0,
@@ -3480,6 +3905,9 @@ impl Vm {
         oid: ObjectId,
         host: &mut dyn Host,
     ) -> Result<(), Diagnostic> {
+        if self.destructors_disabled {
+            return Ok(());
+        }
         let cname = self.heap.object(oid).class_name.clone();
         let Some(m) = self.find_method(&normalize_class_name(&cname), b"__destruct") else {
             return Ok(());
@@ -3507,7 +3935,7 @@ impl Vm {
             .iter()
             .any(|r| r.finally_guarding(yield_pc as u32).is_some());
         let mut outcome = Ok(());
-        if guarded {
+        if guarded && !self.destructors_disabled {
             let base_depth = frames.len();
             self.push_frame(frames, frame);
             outcome = self
@@ -3536,11 +3964,13 @@ impl Vm {
         roots.extend(self.autoloaders.iter().cloned());
         roots.extend(self.shutdown_callbacks.iter().cloned());
         roots.extend(self.error_handlers.iter().cloned());
+        roots.extend(self.exception_handlers.iter().cloned());
         roots.extend(self.constants.values().cloned());
         roots.extend(self.superglobals.values().map(|&rid| Value::Ref(rid)));
         roots.extend(self.nested_return.iter().cloned());
         roots.extend(self.native_roots.iter().cloned());
         roots.extend(self.pending_throw.iter().cloned());
+        roots.extend(self.uncaught.iter().cloned());
         roots.extend(self.fn_statics.values().map(|r| Value::Ref(*r)));
         roots.extend(self.const_arrays.values().map(|id| Value::Array(*id)));
         self.pdo.collect_roots(&mut roots);
@@ -4507,7 +4937,7 @@ impl Vm {
         self.invoke_callee(frames, callee, args, host)
     }
 
-    fn release_all(&mut self, values: impl IntoIterator<Item = Value>) {
+    pub(crate) fn release_all(&mut self, values: impl IntoIterator<Item = Value>) {
         for v in values {
             self.heap.release_value(&v);
         }
@@ -4842,7 +5272,7 @@ impl Vm {
 
     /// Check a value against a type declaration, applying scalar coercions. The result borrows
     /// the caller's reference count.
-    fn coerce_typed(
+    pub(crate) fn coerce_typed(
         &self,
         val: &Value,
         hint: &TypeHint,
@@ -5178,6 +5608,48 @@ impl Vm {
         })
     }
 
+    /// Read the file named by an `include`-family statement.
+    fn load_include(
+        &mut self,
+        raw: &str,
+        kind: IncludeKind,
+        unit_id: UnitId,
+        line: Option<u32>,
+        host: &mut dyn Host,
+    ) -> Result<Loaded, Diagnostic> {
+        let resolved = self.resolve_include_path(unit_id, raw);
+        let canonical = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        let once = matches!(kind, IncludeKind::IncludeOnce | IncludeKind::RequireOnce);
+        if once && self.included_files.contains(&canonical) {
+            return Ok(Loaded::Value(Value::Bool(true)));
+        }
+        let err = match self.read_file(&canonical) {
+            Ok(bytes) => return Ok(Loaded::Source(SourceFile::new(canonical, bytes))),
+            Err(e) => crate::ext_fs::describe(&e),
+        };
+        let func = match kind {
+            IncludeKind::Include => "include",
+            IncludeKind::IncludeOnce => "include_once",
+            IncludeKind::Require => "require",
+            _ => "require_once",
+        };
+        let msg = format!("{func}({raw}): Failed to open stream: {err}");
+        self.emit_warning(host, msg, unit_id, line);
+        if matches!(kind, IncludeKind::Require | IncludeKind::RequireOnce) {
+            let msg =
+                format!("Uncaught Error: Failed opening required '{raw}' (include_path='.:')");
+            self.destructors_disabled = true;
+            return Err(Diagnostic::runtime_error(
+                msg,
+                self.units[unit_id.0].source_path.clone(),
+                line,
+            ));
+        }
+        let msg = format!("{func}(): Failed opening '{raw}' for inclusion (include_path='.:')");
+        self.emit_warning(host, msg, unit_id, line);
+        Ok(Loaded::Value(Value::Bool(false)))
+    }
+
     fn resolve_include_path(&self, unit_id: UnitId, raw: &str) -> PathBuf {
         let p = Path::new(raw);
         if p.is_absolute() {
@@ -5298,7 +5770,9 @@ impl Vm {
             },
             b"gettrace" => Value::Array(self.heap.alloc_array(PhpArray::new())),
             b"gettraceasstring" => Value::Bytes(b"#0 {main}".to_vec()),
-            b"__tostring" => Value::Bytes(self.uncaught_diagnostic(eid).message.into_bytes()),
+            b"__tostring" => {
+                Value::Bytes(self.describe_throwable(&Value::Exception(eid)).into_bytes())
+            }
             _ => return None,
         })
     }
@@ -5440,11 +5914,9 @@ impl Vm {
             },
             b"gettrace" => Value::Array(self.heap.alloc_array(PhpArray::new())),
             b"gettraceasstring" => Value::Bytes(b"#0 {main}".to_vec()),
-            b"__tostring" => Value::Bytes(
-                self.uncaught_diagnostic_value(&Value::Object(oid))
-                    .message
-                    .into_bytes(),
-            ),
+            b"__tostring" => {
+                Value::Bytes(self.describe_throwable(&Value::Object(oid)).into_bytes())
+            }
             _ => return None,
         })
     }
@@ -6363,7 +6835,15 @@ impl Vm {
             return Err(self.raise_value(thrown));
         }
         let diag = self.uncaught_diagnostic_value(&thrown);
-        self.heap.release_value(&thrown);
+        if self
+            .exception_handlers
+            .last()
+            .is_some_and(|h| !matches!(h, Value::Null))
+        {
+            self.uncaught = Some(thrown);
+        } else {
+            self.heap.release_value(&thrown);
+        }
         Err(diag)
     }
 
@@ -6687,28 +7167,6 @@ impl Vm {
                     .map_or(start, |i| start + i + 1);
                 Ok(Value::Bytes(s[start..end].to_vec()))
             }
-            b"file_exists" => {
-                let p = spec
-                    .args
-                    .first()
-                    .map(|x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
-                    })
-                    .unwrap_or_default();
-                let path = String::from_utf8_lossy(&p);
-                Ok(Value::Bool(Path::new(path.as_ref()).exists()))
-            }
-            b"is_file" => {
-                let p = spec
-                    .args
-                    .first()
-                    .map(|x| {
-                        frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
-                    })
-                    .unwrap_or_default();
-                let path = String::from_utf8_lossy(&p);
-                Ok(Value::Bool(Path::new(path.as_ref()).is_file()))
-            }
             b"dirname" => {
                 let p = spec
                     .args
@@ -6854,6 +7312,13 @@ impl Vm {
         }?;
         Ok(BuiltinOutcome::Value(val))
     }
+}
+
+/// Result of looking for an included file.
+enum Loaded {
+    Source(SourceFile),
+    /// Nothing to run; the statement has this value.
+    Value(Value),
 }
 
 /// Outcome of resolving a PHP callable value.

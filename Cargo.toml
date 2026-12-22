@@ -1,5 +1,5 @@
 [workspace]
-members = [".", "crates/phpx-pdo-sqlite", "crates/phpx-pcre2", "crates/phpx-zlib", "crates/phpx-openssl"]
+members = [".", "crates/phpx-pdo-sqlite", "crates/phpx-pcre2", "crates/phpx-zlib", "crates/phpx-openssl", "crates/phpx-os"]
 resolver = "2"
 
 [package]
@@ -24,6 +24,7 @@ phpx-pdo-sqlite = { path = "crates/phpx-pdo-sqlite" }
 phpx-pcre2 = { path = "crates/phpx-pcre2" }
 phpx-zlib = { path = "crates/phpx-zlib" }
 phpx-openssl = { path = "crates/phpx-openssl" }
+phpx-os = { path = "crates/phpx-os" }
 
 [lints.rust]
 unsafe_code = "forbid"

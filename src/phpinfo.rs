@@ -30,6 +30,12 @@ pub const INFO_VARIABLES: i64 = 32;
 pub const INFO_LICENSE: i64 = 64;
 pub const INFO_ALL: i64 = -1;
 
+/// Names of the extensions PHPX implements: the one source for `phpx -m`,
+/// `extension_loaded()` and `phpinfo()`.
+pub fn extension_names() -> impl Iterator<Item = &'static str> {
+    LOADED_MODULES.iter().map(|(name, _, _)| *name)
+}
+
 pub const LOADED_MODULES: &[(&str, &str, &str)] = &[
     (
         "Core",
@@ -127,6 +133,7 @@ fn format_value_preview(val: &Value, heap: &Heap) -> String {
             }
         }
         Value::Int(n) => n.to_string(),
+        Value::Resource(n) => format!("Resource id #{n}"),
         Value::Float(f) => format!("{f}"),
         Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
         Value::Array(aid) => {

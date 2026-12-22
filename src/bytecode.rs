@@ -235,6 +235,8 @@ pub enum IncludeKind {
     IncludeOnce,
     Require,
     RequireOnce,
+    /// `eval()`: the operand is source code.
+    Eval,
 }
 
 /// Register-based bytecode instructions.

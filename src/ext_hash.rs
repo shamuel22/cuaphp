@@ -4,7 +4,7 @@
 //! RFC 2104 HMAC, constant-time `hash_equals`, `/dev/urandom` CSPRNG (`random_bytes`,
 //! `random_int`), `base64_encode`/`decode`, and `bin2hex`/`hex2bin`.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read;
 
 use crate::bytecode::{CallSpec, UnitId};
@@ -590,7 +590,7 @@ impl Vm {
                 let algo = String::from_utf8_lossy(&arg_b(0)).into_owned();
                 let path = String::from_utf8_lossy(&arg_b(1)).into_owned();
                 let raw = arg_bool(2);
-                let Ok(bytes) = fs::read(&path) else {
+                let Ok(bytes) = self.read_file(&path) else {
                     return Some(BuiltinOutcome::Value(Value::Bool(false)));
                 };
                 match digest_algo(&algo, &bytes) {

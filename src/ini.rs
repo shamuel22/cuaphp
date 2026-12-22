@@ -1,0 +1,212 @@
+//! INI directives PHPX knows.
+//!
+//! `ini_get()` returns `false` for anything not listed here, and `ini_set()` refuses directives
+//! whose value PHPX cannot honour, instead of pretending they took effect.
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+/// Who may change a directive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    /// Configuration (`-d`) and `ini_set()`.
+    All,
+    /// Configuration only.
+    System,
+    /// Reports how PHPX behaves; no other value is implemented.
+    Fixed,
+}
+
+const DIRECTIVES: &[(&str, &str, Scope)] = &[
+    ("allow_url_fopen", "0", Scope::Fixed),
+    ("allow_url_include", "0", Scope::Fixed),
+    ("auto_detect_line_endings", "0", Scope::Fixed),
+    ("date.timezone", "UTC", Scope::All),
+    ("default_charset", "UTF-8", Scope::Fixed),
+    ("default_mimetype", "text/html", Scope::Fixed),
+    ("disable_functions", "", Scope::Fixed),
+    ("display_errors", "stderr", Scope::All),
+    ("error_append_string", "", Scope::Fixed),
+    ("error_log", "", Scope::Fixed),
+    ("error_prepend_string", "", Scope::Fixed),
+    ("error_reporting", "30719", Scope::All),
+    ("file_uploads", "0", Scope::Fixed),
+    ("html_errors", "0", Scope::Fixed),
+    ("ignore_user_abort", "0", Scope::All),
+    ("include_path", ".:", Scope::Fixed),
+    ("log_errors", "0", Scope::Fixed),
+    ("max_execution_time", "0", Scope::All),
+    ("max_input_vars", "1000", Scope::System),
+    ("memory_limit", "128M", Scope::All),
+    ("open_basedir", "", Scope::Fixed),
+    ("output_buffering", "0", Scope::System),
+    ("output_handler", "", Scope::Fixed),
+    ("post_max_size", "16M", Scope::System),
+    ("precision", "14", Scope::Fixed),
+    ("serialize_precision", "-1", Scope::Fixed),
+    ("session.name", "PHPXSESSID", Scope::Fixed),
+    ("session.save_handler", "files", Scope::Fixed),
+    ("short_open_tag", "0", Scope::Fixed),
+    ("zend.assertions", "-1", Scope::Fixed),
+];
+
+/// Effective directive values of one VM.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IniSettings {
+    overrides: BTreeMap<&'static str, String>,
+    configured: BTreeMap<&'static str, String>,
+}
+
+fn directive(name: &str) -> Option<&'static (&'static str, &'static str, Scope)> {
+    DIRECTIVES
+        .binary_search_by(|(n, _, _)| (*n).cmp(name))
+        .ok()
+        .map(|i| &DIRECTIVES[i])
+}
+
+impl IniSettings {
+    /// Apply configuration (`-d name=value`). Returns false if PHPX does not implement the
+    /// directive or that value of it.
+    pub fn configure(&mut self, name: &str, value: &str) -> bool {
+        let Some((key, default, scope)) = directive(name) else {
+            return false;
+        };
+        let value = normalize(key, value);
+        if *scope == Scope::Fixed {
+            return value == *default;
+        }
+        self.configured.insert(key, value);
+        true
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        let (key, default, _) = directive(name)?;
+        Some(
+            self.overrides
+                .get(key)
+                .or_else(|| self.configured.get(key))
+                .map_or(default, String::as_str),
+        )
+    }
+
+    /// `ini_set()`: the previous value, or `None` if the change is refused.
+    pub fn set(&mut self, name: &str, value: &str) -> Option<String> {
+        let old = self.get(name)?.to_string();
+        let (key, _, scope) = directive(name)?;
+        let value = normalize(key, value);
+        match scope {
+            Scope::All => {
+                self.overrides.insert(key, value);
+                Some(old)
+            }
+            _ => (value == old).then_some(old),
+        }
+    }
+
+    /// `ini_restore()`.
+    pub fn restore(&mut self, name: &str) {
+        self.overrides.remove(name);
+    }
+
+    /// Directives set by configuration.
+    pub(crate) fn configured(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.configured.iter().map(|(k, v)| (*k, v.as_str()))
+    }
+
+    pub fn names() -> impl Iterator<Item = &'static str> {
+        DIRECTIVES.iter().map(|(n, _, _)| *n)
+    }
+
+    /// `memory_limit` in bytes, `None` for unlimited (`-1`).
+    pub fn memory_limit(&self) -> Option<usize> {
+        let n = parse_quantity(self.get("memory_limit").unwrap_or("-1"));
+        usize::try_from(n).ok()
+    }
+
+    /// `max_execution_time`, `None` for unlimited (`0`).
+    pub fn max_execution_time(&self) -> Option<Duration> {
+        let n = parse_quantity(self.get("max_execution_time").unwrap_or("0"));
+        u64::try_from(n)
+            .ok()
+            .filter(|n| *n > 0)
+            .map(Duration::from_secs)
+    }
+
+    pub fn error_reporting(&self) -> i64 {
+        parse_quantity(self.get("error_reporting").unwrap_or("30719"))
+    }
+
+    pub fn display_errors(&self) -> DisplayErrors {
+        match self.get("display_errors").unwrap_or("") {
+            "stderr" => DisplayErrors::Stderr,
+            "" | "0" => DisplayErrors::Off,
+            _ => DisplayErrors::Stdout,
+        }
+    }
+}
+
+/// Destination of diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DisplayErrors {
+    Off,
+    /// PHPX default: diagnostics never mix with program output.
+    Stderr,
+    Stdout,
+}
+
+fn normalize(key: &str, value: &str) -> String {
+    let lower = value.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "on" | "yes" | "true" => "1".to_string(),
+        "off" | "no" | "false" | "none" => {
+            if key == "display_errors" {
+                "0".to_string()
+            } else {
+                String::new()
+            }
+        }
+        _ if key == "error_reporting" && lower == "e_all" => "30719".to_string(),
+        _ => value.trim().to_string(),
+    }
+}
+
+/// PHP shorthand byte notation: `128M`, `1G`, `-1`.
+pub fn parse_quantity(s: &str) -> i64 {
+    let s = s.trim();
+    let digits_end = s
+        .char_indices()
+        .find(|(i, c)| !(c.is_ascii_digit() || (*i == 0 && matches!(c, '-' | '+'))))
+        .map_or(s.len(), |(i, _)| i);
+    let n: i64 = s[..digits_end].parse().unwrap_or(0);
+    let unit = match s.as_bytes().last() {
+        Some(b'k' | b'K') => 1 << 10,
+        Some(b'm' | b'M') => 1 << 20,
+        Some(b'g' | b'G') => 1 << 30,
+        _ => 1,
+    };
+    n.saturating_mul(unit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directives_are_sorted_for_binary_search() {
+        assert!(DIRECTIVES.windows(2).all(|w| w[0].0 < w[1].0));
+    }
+
+    #[test]
+    fn precedence_scope_and_restore() {
+        let mut ini = IniSettings::default();
+        assert_eq!(ini.memory_limit(), Some(128 << 20));
+        assert!(ini.configure("memory_limit", "1G"));
+        assert_eq!(ini.set("memory_limit", "-1").as_deref(), Some("1G"));
+        assert_eq!(ini.memory_limit(), None);
+        ini.restore("memory_limit");
+        assert_eq!(ini.memory_limit(), Some(1 << 30));
+        assert_eq!(ini.get("no.such"), None);
+        assert_eq!(ini.set("precision", "17"), None);
+        assert!(!ini.configure("open_basedir", "/tmp"));
+    }
+}

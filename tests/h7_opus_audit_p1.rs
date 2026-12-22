@@ -286,6 +286,7 @@ fn serve(script: &str) -> (RunningHttpServer, TempDir) {
         doc_root: root,
         router: None,
         session_dir: dir.0.join("sessions"),
+        ..HttpServerConfig::default()
     })
     .expect("start server");
     (server, dir)

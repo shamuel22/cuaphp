@@ -239,6 +239,7 @@ fn opus_audit_p0_http_path_traversal_dos_and_header_splitting_blocked() {
         doc_root: root.clone(),
         router: None,
         session_dir: sess.clone(),
+        ..HttpServerConfig::default()
     })
     .expect("start server");
 

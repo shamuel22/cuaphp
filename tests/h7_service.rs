@@ -1,0 +1,702 @@
+#![forbid(unsafe_code)]
+//! H7: supervised service. Isolation on reused workers, faults, limits, drain, and reload.
+
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const BIN: &str = env!("CARGO_BIN_EXE_phpx");
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("phpx_h7_{name}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::canonicalize(dir).unwrap()
+}
+
+struct Service {
+    child: Child,
+    addr: String,
+    log: Arc<Mutex<String>>,
+}
+
+impl Service {
+    fn start(root: &Path, options: &[&str]) -> Self {
+        let mut child = Command::new(BIN)
+            .args(["serve", "--host=127.0.0.1", "--port=0", "--worker-header"])
+            .arg(format!("--root={}", root.display()))
+            .arg(format!("--session-dir={}.sessions", root.display()))
+            .args(options)
+            .env("PHPX_TEST_SECRET", "hidden")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let log = Arc::new(Mutex::new(String::new()));
+        let sink = Arc::clone(&log);
+        let stderr = child.stderr.take().unwrap();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).split(b'\n').map_while(Result::ok) {
+                let mut l = sink.lock().unwrap();
+                l.push_str(&String::from_utf8_lossy(&line));
+                l.push('\n');
+            }
+        });
+        let mut s = Self {
+            child,
+            addr: String::new(),
+            log,
+        };
+        let line = s.wait_log("listening on http://");
+        let rest = line.split("listening on http://").nth(1).unwrap();
+        s.addr = rest.split_whitespace().next().unwrap().to_string();
+        s.wait_log(" started");
+        s
+    }
+
+    fn log(&self) -> String {
+        self.log.lock().unwrap().clone()
+    }
+
+    /// Wait until the log contains `needle` and return its line.
+    fn wait_log(&self, needle: &str) -> String {
+        let end = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(l) = self.log().lines().find(|l| l.contains(needle)) {
+                return l.to_string();
+            }
+            assert!(
+                Instant::now() < end,
+                "no {needle:?} in log:\n{}",
+                self.log()
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn open(&self, path: &str) -> TcpStream {
+        let mut s = TcpStream::connect(&self.addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        write!(s, "GET {path} HTTP/1.1\r\nHost: test\r\n\r\n").unwrap();
+        s
+    }
+
+    fn get(&self, path: &str) -> Response {
+        Response::read(self.open(path))
+    }
+
+    fn signal(&self, sig: &str) {
+        kill(sig, self.child.id());
+    }
+
+    fn stop(mut self) -> (i32, String) {
+        self.signal("-TERM");
+        let status = self.child.wait().unwrap();
+        thread::sleep(Duration::from_millis(50));
+        (status.code().unwrap_or(-1), self.log())
+    }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn kill(sig: &str, pid: u32) {
+    let ok = Command::new("kill")
+        .args([sig, &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(ok.success());
+}
+
+#[derive(Debug)]
+struct Response {
+    status: u16,
+    head: String,
+    body: String,
+    /// The body ended as its framing announced.
+    complete: bool,
+}
+
+impl Response {
+    fn read(mut s: TcpStream) -> Self {
+        let mut raw = Vec::new();
+        let _ = s.read_to_end(&mut raw);
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let mut r = Self {
+            status,
+            head: head.to_string(),
+            body: body.to_string(),
+            complete: true,
+        };
+        if let Some(n) = r.header("Content-Length") {
+            r.complete = n.parse::<usize>().unwrap() == body.len();
+        } else if r.header("Transfer-Encoding").as_deref() == Some("chunked") {
+            r.complete = body.ends_with("0\r\n\r\n");
+            let mut out = String::new();
+            let mut rest = body;
+            while let Some((size, tail)) = rest.split_once("\r\n") {
+                let n = usize::from_str_radix(size, 16).unwrap();
+                if n == 0 || tail.len() < n + 2 {
+                    break;
+                }
+                out.push_str(&tail[..n]);
+                rest = &tail[n + 2..];
+            }
+            r.body = out;
+        }
+        r
+    }
+
+    fn header(&self, name: &str) -> Option<String> {
+        self.head.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+        })
+    }
+
+    fn worker(&self) -> String {
+        self.header("X-PHPX-Worker").expect("worker header")
+    }
+
+    fn worker_pid(&self) -> u32 {
+        let w = self.worker();
+        w.split(':').nth(1).unwrap().parse().unwrap()
+    }
+}
+
+/// Reports every kind of state a previous request could have left behind, and optionally
+/// changes all of it before ending in a given way.
+const TENANT_APP: &str = r#"<?php
+class Registry {
+    public static $items = [];
+    public static function counter() { static $n = 0; return ++$n; }
+}
+function calls() { static $n = 0; return ++$n; }
+
+$tenant = $_GET['t'] ?? '-';
+$state = [
+    'items' => Registry::$items,
+    'counter' => Registry::counter(),
+    'calls' => calls(),
+    'globals' => isset($GLOBALS['leaked']),
+    'const' => defined('LEAKED'),
+    'func' => function_exists('leaked_function'),
+    'class' => class_exists('LeakedClass', false),
+    'ini' => [ini_get('precision'), ini_get('memory_limit'), ini_get('display_errors')],
+    'reporting' => error_reporting(),
+    'tz' => date_default_timezone_get(),
+    'locale' => setlocale(LC_ALL, 0),
+    'ob' => ob_get_level(),
+    'headers' => headers_list(),
+    'code' => http_response_code(),
+    'autoload' => count(spl_autoload_functions()),
+    'last_error' => error_get_last(),
+    'get' => $_GET,
+    'post' => $_POST,
+    'cookie' => $_COOKIE,
+    'session' => isset($_SESSION),
+    'included' => count(get_included_files()),
+    'abort' => ignore_user_abort(),
+    'cwd' => getcwd(),
+    'gc' => gc_enabled(),
+];
+$db = new PDO('sqlite::memory:');
+$state['tables'] = $db->query('SELECT count(*) FROM sqlite_master')->fetchColumn();
+$body = json_encode($state) . "\n";
+
+if (isset($_GET['dirty'])) {
+    Registry::$items = ["secret of $tenant"];
+    Registry::counter();
+    calls();
+    $GLOBALS['leaked'] = "secret of $tenant";
+    $GLOBALS['cycle'] = new stdClass;
+    $GLOBALS['cycle']->self = $GLOBALS['cycle'];
+    define('LEAKED', $tenant);
+    eval('function leaked_function() {} class LeakedClass {}');
+    ini_set('precision', '5');
+    ini_set('memory_limit', '64M');
+    ini_set('display_errors', '1');
+    error_reporting(0);
+    date_default_timezone_set('Asia/Tokyo');
+    set_error_handler(function () { echo 'LEAKED HANDLER'; return true; });
+    set_exception_handler(function ($e) { echo 'handled ', $e->getMessage(); });
+    register_shutdown_function(function () { echo ''; });
+    spl_autoload_register(function ($c) { echo 'LEAKED AUTOLOADER'; });
+    ignore_user_abort(true);
+    gc_disable();
+    header('X-Leaked: yes');
+    http_response_code(418);
+    setcookie('tenant', $tenant);
+    session_start();
+    $_SESSION['tenant'] = $tenant;
+    $db->exec('CREATE TABLE leaked (x)');
+    $db->beginTransaction();
+    ob_start();
+    echo "buffered secret of $tenant";
+    switch ($_GET['dirty']) {
+        case 'exception': throw new RuntimeException('boom');
+        case 'exit': exit(3);
+        case 'fatal': undefined_function_here();
+        case 'timeout': while (true) {}
+        case 'recursion': function deep($n) { return deep($n + 1) + 1; } deep(0);
+        case 'abort':
+            ignore_user_abort(false);
+            while (ob_get_level()) ob_end_clean();
+            for ($i = 0; $i < 100000; $i++) { echo str_repeat('x', 5000); flush(); usleep(1000); }
+    }
+    exit;
+}
+echo $body;
+"#;
+
+fn tenant_service(options: &[&str]) -> (Service, PathBuf) {
+    let dir = temp_dir(&format!(
+        "tenant{}",
+        options.concat().replace(['/', '-'], "")
+    ));
+    fs::write(dir.join("index.php"), TENANT_APP).unwrap();
+    let mut opts = vec!["--workers=1", "--request-timeout=1"];
+    opts.extend(options);
+    (Service::start(&dir, &opts), dir)
+}
+
+#[test]
+fn a_b_a_on_one_reused_worker() {
+    let (s, _dir) = tenant_service(&[]);
+    let first = s.get("/?t=a");
+    assert_eq!(first.status, 200, "{first:?}\n{}", s.log());
+    assert!(first.body.contains("\"tables\":0"), "{}", first.body);
+    let worker = first.worker();
+    let mut end_states = Vec::new();
+    for how in [
+        "normal",
+        "exit",
+        "exception",
+        "fatal",
+        "recursion",
+        "timeout",
+        "abort",
+    ] {
+        // B is another tenant that dirties everything it can and then ends in some way.
+        if how == "abort" {
+            let mut c = s.open("/?t=b&dirty=abort");
+            let mut some = [0u8; 2000];
+            c.read_exact(&mut some).unwrap();
+            drop(c);
+            s.wait_log("client=gone");
+        } else {
+            let b = s.get(&format!("/?t=b&dirty={how}"));
+            assert_eq!(b.worker(), worker, "{how}");
+            assert!(b.complete, "{how}");
+            end_states.push((how, b.status));
+        }
+        // Everything up to the end of the script ran, and only the timeout took its time.
+        if let Some((_, status)) = end_states.last().filter(|(h, _)| *h == how) {
+            assert!(matches!(status, 418 | 500), "{how}: {status}\n{}", s.log());
+        }
+        let again = s.get("/?t=a");
+        assert_eq!(again.worker(), worker, "same process after {how}");
+        assert_eq!(again.body, first.body, "state leaked after {how}");
+        assert_eq!(again.status, first.status);
+        assert_eq!(again.head, first.head, "headers after {how}");
+    }
+    assert_eq!(end_states[1], ("exit", 418));
+    let (code, log) = s.stop();
+    assert_eq!(code, 0, "{log}");
+    // The log ties every one of those requests to the same worker.
+    let pid = worker.split(':').nth(1).unwrap();
+    let served = log
+        .lines()
+        .filter(|l| l.contains(&format!("worker=1 pid={pid} \"GET /\"")))
+        .count();
+    assert_eq!(served, 15, "{log}");
+    assert_eq!(log.matches(" started").count(), 1, "{log}");
+}
+
+#[test]
+fn a_b_a_under_concurrency_disconnects_and_reloads() {
+    let dir = temp_dir("concurrent");
+    fs::write(
+        dir.join("index.php"),
+        r#"<?php
+class T { public static $who = null; }
+if (T::$who !== null || isset($GLOBALS['who'])) { echo "LEAK"; exit; }
+T::$who = $GLOBALS['who'] = $_GET['t'];
+session_start();
+$_SESSION['who'] = $_SESSION['who'] ?? $_GET['t'];
+usleep(500);
+if ($_GET['end'] === '1') throw new Exception('x');
+echo T::$who, '|', $GLOBALS['who'], '|', $_SESSION['who'], '|', str_repeat($_GET['t'], 3000);
+"#,
+    )
+    .unwrap();
+    let s = Service::start(&dir, &["--workers=3", "--max-requests=40"]);
+    let stop_reloads = Instant::now() + Duration::from_millis(1500);
+    let workers = Mutex::new(std::collections::HashSet::new());
+    thread::scope(|scope| {
+        for client in 0..8 {
+            let (s, workers) = (&s, &workers);
+            scope.spawn(move || {
+                for i in 0..60 {
+                    let t = format!("c{client}r{i}");
+                    if i % 7 == 3 {
+                        drop(s.open(&format!("/?t={t}&end=0")));
+                        continue;
+                    }
+                    let end = u8::from(i % 5 == 4);
+                    let r = s.get(&format!("/?t={t}&end={end}"));
+                    if end == 1 {
+                        assert_eq!((r.status, r.body.as_str()), (500, ""));
+                    } else {
+                        assert_eq!(r.status, 200, "{r:?}");
+                        assert!(r.complete);
+                        assert_eq!(r.body, format!("{t}|{t}|{t}|{}", t.repeat(3000)));
+                    }
+                    workers.lock().unwrap().insert(r.worker());
+                }
+            });
+        }
+        scope.spawn(|| {
+            while Instant::now() < stop_reloads {
+                s.signal("-HUP");
+                thread::sleep(Duration::from_millis(150));
+            }
+        });
+    });
+    let (code, log) = s.stop();
+    assert_eq!(code, 0, "{log}");
+    assert!(log.contains("crashes=0 killed=0"), "{log}");
+    assert!(
+        workers.lock().unwrap().len() > 3,
+        "workers were replaced on the way"
+    );
+}
+
+#[test]
+fn a_crash_is_logged_contained_and_never_retried() {
+    let dir = temp_dir("crash");
+    let ledger = dir.join("ledger.txt");
+    fs::write(
+        dir.join("index.php"),
+        r#"<?php
+if (isset($_GET['stream'])) { echo str_repeat('a', 10000); flush(); }
+if (isset($_GET['slow'])) {
+    file_put_contents(__DIR__ . '/ledger.txt', getmypid() . "\n", FILE_APPEND);
+    sleep(10);
+}
+echo 'alive';
+"#,
+    )
+    .unwrap();
+    let s = Service::start(&dir, &["--workers=2"]);
+    let mut effects = 0;
+    for (path, status) in [("/?slow", 502), ("/?slow&stream", 200)] {
+        let client = s.open(path);
+        effects += 1;
+        let pid = loop {
+            let text = fs::read_to_string(&ledger).unwrap_or_default();
+            if text.lines().count() == effects && text.ends_with('\n') {
+                break text.lines().last().unwrap().parse().unwrap();
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        kill("-KILL", pid);
+        let r = Response::read(client);
+        assert_eq!(r.status, status, "{r:?}");
+        // A response that had begun must not look finished.
+        assert_eq!(r.complete, status == 502, "{r:?}");
+        s.wait_log(&format!("pid={pid} lost"));
+        assert_eq!(s.get("/").body, "alive");
+    }
+    thread::sleep(Duration::from_millis(300));
+    let text = fs::read_to_string(&ledger).unwrap();
+    assert_eq!(text.lines().count(), 2, "one effect per request: {text}");
+    let (_, log) = s.stop();
+    assert!(
+        log.contains("signal 9") && log.contains("crashes=2"),
+        "{log}"
+    );
+}
+
+#[test]
+fn restarts_are_rate_limited() {
+    let dir = temp_dir("storm");
+    fs::write(dir.join("index.php"), "<?php echo getmypid();").unwrap();
+    let s = Service::start(&dir, &["--workers=1"]);
+    for _ in 0..7 {
+        let pid = s.get("/").worker_pid();
+        kill("-KILL", pid);
+        s.wait_log(&format!("pid={pid} lost"));
+    }
+    s.wait_log("restarts limited");
+    // It recovers by itself.
+    assert_eq!(s.get("/").status, 200);
+}
+
+#[test]
+fn a_call_blocked_outside_the_engine_is_killed() {
+    let dir = temp_dir("blocked");
+    let fifo = dir.join("pipe");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::write(
+        dir.join("index.php"),
+        "<?php if (isset($_GET['b'])) fopen(__DIR__ . '/pipe', 'r'); echo 'ok';",
+    )
+    .unwrap();
+    let s = Service::start(&dir, &["--workers=1", "--request-timeout=0.2"]);
+    let first = s.get("/");
+    assert_eq!(s.get("/?b").status, 504);
+    let after = s.get("/");
+    assert_eq!(after.body, "ok");
+    assert_ne!(first.worker(), after.worker());
+    assert!(s.stop().1.contains("killed=1"));
+}
+
+#[test]
+fn the_queue_is_bounded_and_skips_absent_clients() {
+    let dir = temp_dir("queue");
+    fs::write(
+        dir.join("index.php"),
+        r#"<?php
+file_put_contents(__DIR__ . '/ran.txt', $_GET['n'] . "\n", FILE_APPEND);
+usleep((int) ($_GET['us'] ?? 0));
+echo $_GET['n'];
+"#,
+    )
+    .unwrap();
+    let s = Service::start(&dir, &["--workers=1", "--queue=2", "--queue-timeout=0.6"]);
+    let ran = || fs::read_to_string(dir.join("ran.txt")).unwrap_or_default();
+    let step = || thread::sleep(Duration::from_millis(60));
+
+    let running = s.open("/?n=1&us=400000");
+    step();
+    let absent = s.open("/?n=2");
+    step();
+    let waiting = s.open("/?n=3");
+    step();
+    let r = s.get("/?n=4");
+    assert_eq!((r.status, r.header("Retry-After").is_some()), (503, true));
+    drop(absent);
+    assert_eq!(Response::read(running).body, "1");
+    assert_eq!(Response::read(waiting).body, "3");
+    assert_eq!(ran(), "1\n3\n", "neither 2 nor 4 may start");
+
+    let running = s.open("/?n=5&us=1000000");
+    step();
+    assert_eq!(s.get("/?n=6").status, 503, "waited longer than allowed");
+    assert_eq!(Response::read(running).body, "5");
+    assert_eq!(ran(), "1\n3\n5\n");
+    let (_, log) = s.stop();
+    assert!(log.contains("QueueFull") && log.contains("QueueTimeout"));
+    assert!(log.contains("ClientGone"));
+}
+
+#[test]
+fn client_abort_follows_ignore_user_abort() {
+    let dir = temp_dir("abort");
+    fs::write(
+        dir.join("index.php"),
+        r#"<?php
+register_shutdown_function(function () {
+    file_put_contents(__DIR__ . '/' . $_GET['f'], '|shutdown' . connection_aborted(), FILE_APPEND);
+});
+ignore_user_abort($_GET['f'] === 'ignore');
+for ($i = 0; $i < 60; $i++) { echo str_repeat('x', 100000); flush(); usleep(2000); }
+file_put_contents(__DIR__ . '/' . $_GET['f'], 'end');
+"#,
+    )
+    .unwrap();
+    let s = Service::start(&dir, &["--workers=1"]);
+    for (f, expected) in [("stop", "|shutdown1"), ("ignore", "end|shutdown1")] {
+        let mut c = s.open(&format!("/?f={f}"));
+        c.read_exact(&mut [0u8; 100]).unwrap();
+        drop(c);
+        // One worker: this answer means that the previous request is over.
+        let _ = s.get("/missing.html");
+        let got = fs::read_to_string(dir.join(f)).unwrap_or_default();
+        assert_eq!(got, expected, "{}", s.log());
+    }
+}
+
+#[test]
+fn drain_finishes_accepted_requests_only() {
+    let dir = temp_dir("drain");
+    fs::write(
+        dir.join("index.php"),
+        "<?php usleep((int) $_GET['us']); echo 'done';",
+    )
+    .unwrap();
+    let s = Service::start(&dir, &["--workers=1"]);
+    let running = s.open("/?us=400000");
+    thread::sleep(Duration::from_millis(60));
+    let queued = s.open("/?us=1000");
+    thread::sleep(Duration::from_millis(60));
+    s.signal("-TERM");
+    s.wait_log("draining");
+    thread::sleep(Duration::from_millis(100));
+    assert!(TcpStream::connect(&s.addr).is_err(), "listener is closed");
+    assert_eq!(Response::read(running).body, "done");
+    assert_eq!(Response::read(queued).body, "done");
+    let mut s = s;
+    assert_eq!(s.child.wait().unwrap().code(), Some(0));
+
+    // Work beyond the drain timeout is reported, not silently dropped.
+    let mut s = Service::start(&dir, &["--workers=1", "--drain-timeout=0.2"]);
+    let _running = s.open("/?us=5000000");
+    thread::sleep(Duration::from_millis(60));
+    let pid = s
+        .log()
+        .split("pid=")
+        .nth(1)
+        .and_then(|t| t.split(' ').next().map(str::to_string))
+        .unwrap();
+    s.signal("-TERM");
+    assert_eq!(s.child.wait().unwrap().code(), Some(1));
+    s.wait_log("unfinished=1");
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "workers do not outlive the supervisor"
+    );
+}
+
+#[test]
+fn reload_switches_releases_and_rolls_back() {
+    let dir = temp_dir("release");
+    let release = |name: &str, code: &str| {
+        fs::create_dir_all(dir.join(name)).unwrap();
+        fs::write(
+            dir.join(name).join("lib.php"),
+            format!("<?php $v = '{name}';"),
+        )
+        .unwrap();
+        fs::write(dir.join(name).join("index.php"), code).unwrap();
+    };
+    let app = "<?php usleep((int) ($_GET['us'] ?? 0)); require __DIR__ . '/lib.php'; echo $v;";
+    release("v1", app);
+    release("v2", app);
+    release("v3", "<?php this is not php");
+    let current = dir.join("current");
+    let point = |name: &str| {
+        let next = dir.join("next");
+        std::os::unix::fs::symlink(dir.join(name), &next).unwrap();
+        fs::rename(&next, &current).unwrap();
+    };
+    point("v1");
+    let s = Service::start(&current, &["--workers=2"]);
+    assert_eq!(s.get("/").body, "v1");
+    point("v2");
+    assert_eq!(s.get("/").body, "v1", "a moved link alone changes nothing");
+    let running = s.open("/?us=300000");
+    thread::sleep(Duration::from_millis(60));
+    s.signal("-HUP");
+    s.wait_log("generation 1 active");
+    assert_eq!(s.get("/").body, "v2");
+    assert_eq!(Response::read(running).body, "v1", "no mixed generations");
+
+    point("v3");
+    s.signal("-HUP");
+    s.wait_log("reload rejected");
+    assert_eq!(s.get("/").body, "v2", "a broken release never goes live");
+
+    point("v1");
+    s.signal("-HUP");
+    s.wait_log("generation 2 active");
+    assert_eq!(s.get("/").body, "v1", "rolled back");
+    let (code, log) = s.stop();
+    assert_eq!(code, 0);
+    assert!(log.contains("crashes=0"), "{log}");
+}
+
+#[test]
+fn restricted_profile_in_workers() {
+    let dir = temp_dir("restricted");
+    let data = temp_dir("restricted_data");
+    fs::write(
+        dir.join("index.php"),
+        format!(
+            r#"<?php
+$data = '{}';
+$out = [];
+$out[] = @file_get_contents('/etc/hostname') === false;
+$out[] = @file_put_contents(__DIR__ . '/x', '1') === false;
+$out[] = file_put_contents("$data/x", '1') === 1;
+$out[] = getenv('PHPX_TEST_SECRET') === false;
+$out[] = @file_get_contents('/proc/self/environ') === false;
+foreach (['sqlite:/tmp/phpx_denied.db', 'sqlite:file:/tmp/x?mode=rwc', 'pgsql:host=127.0.0.1;port=1'] as $dsn) {{
+    try {{ new PDO($dsn); $out[] = false; }}
+    catch (PDOException $e) {{ $out[] = str_contains($e->getMessage(), 'restricted profile denies'); }}
+}}
+$db = new PDO("sqlite:$data/ok.db");
+foreach (["ATTACH '$data/other.db' AS o", "VACUUM INTO '$data/copy.db'"] as $sql) {{
+    try {{ $db->exec($sql); $out[] = false; }} catch (PDOException $e) {{ $out[] = true; }}
+}}
+echo json_encode($out);
+"#,
+            data.display()
+        ),
+    )
+    .unwrap();
+    let s = Service::start(
+        &dir,
+        &[
+            "--workers=1",
+            "--profile=restricted",
+            &format!("--allow-write={}", data.display()),
+        ],
+    );
+    let r = s.get("/");
+    let expected = format!("[{}]", ["true"; 10].join(","));
+    assert_eq!(r.body, expected, "{}", s.log());
+    let environ = fs::read(format!("/proc/{}/environ", r.worker_pid())).unwrap();
+    assert!(!String::from_utf8_lossy(&environ).contains("PHPX_TEST_SECRET"));
+}
+
+#[test]
+fn malformed_requests_do_not_reach_a_worker() {
+    let dir = temp_dir("malformed");
+    fs::write(dir.join("index.php"), "<?php echo json_encode($_GET);").unwrap();
+    let s = Service::start(&dir, &["--workers=1", "--max-body=100"]);
+    let send = |raw: &str| {
+        let mut c = TcpStream::connect(&s.addr).unwrap();
+        c.write_all(raw.as_bytes()).unwrap();
+        Response::read(c).status
+    };
+    for (raw, status) in [
+        ("GET\r\n\r\n", 400),
+        ("POST / HTTP/1.1\r\nContent-Length: +5\r\n\r\nhello", 400),
+        (
+            "POST / HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello",
+            400,
+        ),
+        ("POST / HTTP/1.1\r\nContent-Length: 101\r\n\r\n", 413),
+    ] {
+        assert_eq!(send(raw), status, "{raw:?}");
+    }
+    assert_eq!(
+        s.get("/?a[]=1&a[]=2&b[k][x]=3&c.d=4").body,
+        r#"{"a":["1","2"],"b":{"k":{"x":"3"}},"c_d":"4"}"#
+    );
+    assert!(s.stop().1.contains("requests=1 "));
+}

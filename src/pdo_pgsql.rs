@@ -10,9 +10,9 @@
 //! - Explicit uncertain-COMMIT reporting (`SQLSTATE 08006`) without automatic retry
 
 use std::io::{self, Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use phpx_openssl::{TlsStream, VerifyMode};
 
@@ -63,32 +63,73 @@ impl Default for PgTlsOptions {
     }
 }
 
-enum PgStream {
+enum Transport {
     Plain(TcpStream),
     Tls(TlsStream),
 }
 
+/// Longest wait for a server that is being connected to.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Connection whose blocking calls end at a deadline.
+struct PgStream {
+    transport: Transport,
+    /// Second handle on the same socket, to set timeouts below TLS.
+    socket: TcpStream,
+    deadline: Option<Instant>,
+}
+
+impl PgStream {
+    /// Time a blocking call may take; an error once the deadline has passed.
+    fn time_left(&self) -> io::Result<Option<Duration>> {
+        let left = self
+            .deadline
+            .map(|d| d.saturating_duration_since(Instant::now()));
+        if left.is_some_and(|d| d.is_zero()) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "execution time limit reached",
+            ));
+        }
+        Ok(left)
+    }
+
+    fn set_deadline(&mut self, deadline: Option<Instant>) {
+        if self.deadline.is_some() && deadline.is_none() {
+            let _ = self.socket.set_read_timeout(None);
+            let _ = self.socket.set_write_timeout(None);
+        }
+        self.deadline = deadline;
+    }
+}
+
 impl Read for PgStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.read(buf),
-            Self::Tls(s) => s.read(buf),
+        if let Some(left) = self.time_left()? {
+            self.socket.set_read_timeout(Some(left))?;
+        }
+        match &mut self.transport {
+            Transport::Plain(s) => s.read(buf),
+            Transport::Tls(s) => s.read(buf),
         }
     }
 }
 
 impl Write for PgStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        match self {
-            Self::Plain(s) => s.write(buf),
-            Self::Tls(s) => s.write(buf),
+        if let Some(left) = self.time_left()? {
+            self.socket.set_write_timeout(Some(left))?;
+        }
+        match &mut self.transport {
+            Transport::Plain(s) => s.write(buf),
+            Transport::Tls(s) => s.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Plain(s) => s.flush(),
-            Self::Tls(s) => s.flush(),
+        match &mut self.transport {
+            Transport::Plain(s) => s.flush(),
+            Transport::Tls(s) => s.flush(),
         }
     }
 }
@@ -174,9 +215,18 @@ impl PgConnection {
         password: &str,
         dbname: &str,
     ) -> Result<Self, PgError> {
-        Self::connect_with_tls(host, port, user, password, dbname, &PgTlsOptions::default())
+        Self::connect_with_tls(
+            host,
+            port,
+            user,
+            password,
+            dbname,
+            &PgTlsOptions::default(),
+            None,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn connect_with_tls(
         host: &str,
         port: u16,
@@ -184,20 +234,25 @@ impl PgConnection {
         password: &str,
         dbname: &str,
         tls: &PgTlsOptions,
+        deadline: Option<Instant>,
     ) -> Result<Self, PgError> {
         reject_nul("User name", user)?;
         reject_nul("Password", password)?;
         reject_nul("Database name", dbname)?;
         let addr = format!("{host}:{port}");
-        let tcp = TcpStream::connect(&addr).map_err(|e| PgError {
-            sqlstate: "08006".to_string(),
-            message: format!("PostgreSQL connect failed ({addr}): {e}"),
-            uncertain_commit: false,
-        })?;
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(30)));
-        let _ = tcp.set_write_timeout(Some(Duration::from_secs(30)));
-
-        let mut stream = negotiate_pg_tls(tcp, host, tls)?;
+        let give_up = Instant::now() + CONNECT_TIMEOUT;
+        let handshake_deadline = deadline.map_or(give_up, |d| d.min(give_up));
+        let connect_error = |e: io::Error| {
+            PgError::new("08006", format!("PostgreSQL connect failed ({addr}): {e}"))
+        };
+        let tcp = connect_tcp(&addr, handshake_deadline).map_err(connect_error)?;
+        let socket = tcp.try_clone().map_err(connect_error)?;
+        let transport = negotiate_pg_tls(tcp, host, tls)?;
+        let mut stream = PgStream {
+            transport,
+            socket,
+            deadline: Some(handshake_deadline),
+        };
 
         // StartupMessage: Int32(len) + Int32(196608 = v3.0) + key\0val\0... + \0
         let mut body = Vec::new();
@@ -331,6 +386,12 @@ impl PgConnection {
             }
         }
         Ok(conn)
+    }
+
+    /// Make blocking calls fail once `deadline` has passed. The connection is unusable after
+    /// that, because the server's answer is still pending on it.
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.stream.set_deadline(deadline);
     }
 
     pub fn in_transaction(&self) -> bool {
@@ -632,6 +693,27 @@ impl Drop for PgConnection {
     }
 }
 
+fn connect_tcp(addr: &str, deadline: Instant) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "host has no address");
+    for a in addr.to_socket_addrs()? {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        match TcpStream::connect_timeout(&a, left) {
+            Ok(tcp) => {
+                tcp.set_nodelay(true)?;
+                // For the TLS negotiation, which reads the socket directly.
+                tcp.set_read_timeout(Some(left))?;
+                tcp.set_write_timeout(Some(left))?;
+                return Ok(tcp);
+            }
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 fn push_msg(out: &mut Vec<u8>, tag: u8, payload: &[u8]) -> Result<(), PgError> {
     let len = wire_i32(payload.len().saturating_add(4))?;
     out.push(tag);
@@ -644,10 +726,10 @@ fn negotiate_pg_tls(
     mut tcp: TcpStream,
     host: &str,
     tls: &PgTlsOptions,
-) -> Result<PgStream, PgError> {
+) -> Result<Transport, PgError> {
     match tls.mode {
-        PgSslMode::Disable => return Ok(PgStream::Plain(tcp)),
-        PgSslMode::Allow => return Ok(PgStream::Plain(tcp)),
+        PgSslMode::Disable => return Ok(Transport::Plain(tcp)),
+        PgSslMode::Allow => return Ok(Transport::Plain(tcp)),
         PgSslMode::Prefer | PgSslMode::Require | PgSslMode::VerifyCa | PgSslMode::VerifyFull => {}
     }
 
@@ -674,11 +756,11 @@ fn negotiate_pg_tls(
                 .map_err(|e| {
                     PgError::new("08006", format!("PostgreSQL TLS failed: {}", e.message))
                 })?;
-            Ok(PgStream::Tls(tls_stream))
+            Ok(Transport::Tls(tls_stream))
         }
         b'N' => {
             if matches!(tls.mode, PgSslMode::Prefer) {
-                Ok(PgStream::Plain(tcp))
+                Ok(Transport::Plain(tcp))
             } else {
                 Err(PgError::new(
                     "08006",

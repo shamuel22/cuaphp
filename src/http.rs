@@ -2,11 +2,15 @@
 //!
 //! Each HTTP request executes inside a brand-new, fully isolated `Vm` context:
 //! zero shared PHP heap, statics, superglobals, output buffers, or DB handles.
-//! Supports concurrent requests via worker threads, preserves multiple `Set-Cookie`
-//! headers without folding, supports file-backed `$_SESSION`, and never emits a
-//! duplicate HTTP response after headers have been sent.
+//! Preserves multiple `Set-Cookie` headers without folding, supports file-backed
+//! `$_SESSION`, and never emits a second response after headers have been sent.
+//!
+//! This module parses requests and executes them. `service` runs them in supervised worker
+//! processes; [`start_http_server`] runs them on threads of the calling process, for embedding
+//! and tests, without crash containment.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -17,31 +21,33 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::budget::{ExecutionBudget, LimitKind};
+use crate::capability::Capabilities;
 use crate::compile;
 use crate::ext_hash::{os_random_bytes, to_hex};
-use crate::heap::{ArrayKey, PhpArray};
-use crate::host::BufferHost;
+use crate::heap::{ArrayKey, Heap, PhpArray};
+use crate::host::{DiagnosticKind, Host};
+use crate::ini::IniSettings;
 use crate::json::{json_decode, json_encode};
 use crate::source::SourceFile;
 use crate::value::Value;
-use crate::vm::{ExecutionBudget, Vm};
+use crate::vm::Vm;
 
 static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADER_COUNT: usize = 128;
-const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_HTTP_CONNECTIONS: usize = 256;
+pub(crate) const MAX_HTTP_CONNECTIONS: usize = 256;
 /// Time a client has to deliver its complete request, however slowly it trickles in.
-const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(30);
+pub(crate) const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(30);
 
 static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
 /// One slot of the connection cap, returned when the connection ends (even by panic).
-struct ConnectionSlot;
+pub(crate) struct ConnectionSlot;
 
 impl ConnectionSlot {
-    fn acquire() -> Option<Self> {
+    pub(crate) fn acquire() -> Option<Self> {
         ACTIVE_CONNECTIONS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < MAX_HTTP_CONNECTIONS).then_some(n + 1)
@@ -113,6 +119,10 @@ pub struct HttpContext {
     pub status_code: u16,
     pub headers: Vec<(String, String)>,
     pub headers_sent: bool,
+    /// Output goes to an HTTP client (false for the CLI).
+    pub is_web: bool,
+    /// Body bytes produced before the headers were sent.
+    pub pending_body: Vec<u8>,
     pub session_dir: PathBuf,
     pub session_id: Option<String>,
     pub session_started: bool,
@@ -127,7 +137,9 @@ impl Default for HttpContext {
             status_code: 200,
             headers: Vec::new(),
             headers_sent: false,
-            session_dir: std::env::temp_dir().join("phpx_sessions"),
+            is_web: false,
+            pending_body: Vec::new(),
+            session_dir: default_session_dir(),
             session_id: None,
             session_started: false,
             session_destroyed: false,
@@ -137,6 +149,25 @@ impl Default for HttpContext {
 }
 
 impl HttpContext {
+    /// Headers as sent: `Content-Length` is computed by the server, `Content-Type` defaults.
+    pub fn final_headers(&self) -> Vec<(String, String)> {
+        let mut headers = self.headers.clone();
+        headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("content-length")
+                && !k.eq_ignore_ascii_case("transfer-encoding")
+        });
+        if !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        {
+            headers.push((
+                "Content-Type".to_string(),
+                "text/html; charset=UTF-8".to_string(),
+            ));
+        }
+        headers
+    }
+
     /// Add or replace an HTTP response header (preserving multiple `Set-Cookie` headers).
     /// Rejects CR, LF, and NUL bytes to prevent HTTP response splitting.
     pub fn add_header(&mut self, raw_line: &str, replace: bool, status_override: Option<u16>) {
@@ -183,8 +214,7 @@ impl HttpContext {
     /// Lock and read the session, creating it if the client sent no valid ID. `None` if the
     /// operating system cannot provide an unpredictable ID or the lock.
     pub fn load_session(&mut self, vm_heap: &mut crate::heap::Heap) -> Option<PhpArray> {
-        let _ = fs::create_dir_all(&self.session_dir);
-        let _ = fs::set_permissions(&self.session_dir, fs::Permissions::from_mode(0o700));
+        prepare_session_dir(&self.session_dir).ok()?;
         // Strict session ID validation: only reuse an existing server-created 32-char hex session
         // file to prevent session fixation.
         let existing_valid = self
@@ -247,8 +277,9 @@ impl HttpContext {
             return;
         }
         if let Some(arr) = session_arr {
-            let _ = fs::create_dir_all(&self.session_dir);
-            let _ = fs::set_permissions(&self.session_dir, fs::Permissions::from_mode(0o700));
+            if prepare_session_dir(&self.session_dir).is_err() {
+                return;
+            }
             let mut temp_heap = crate::heap::Heap::new();
             let aid = copy_array_to_heap(arr, heap, &mut temp_heap);
             if let Ok(json_bytes) = json_encode(&Value::Array(aid), 0, &temp_heap) {
@@ -309,6 +340,40 @@ pub struct HttpServerConfig {
     pub doc_root: PathBuf,
     pub router: Option<PathBuf>,
     pub session_dir: PathBuf,
+    /// Largest accepted request body.
+    pub max_body: usize,
+}
+
+impl Default for HttpServerConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 8000,
+            doc_root: PathBuf::from("."),
+            router: None,
+            session_dir: default_session_dir(),
+            max_body: 16 * 1024 * 1024,
+        }
+    }
+}
+
+/// Per-user directory, so that another user cannot prepare it in advance.
+pub fn default_session_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("phpx_sessions_{}", phpx_os::effective_uid()))
+}
+
+/// Create the session directory private to this user, or refuse one owned by someone else.
+pub(crate) fn prepare_session_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    fs::create_dir_all(dir)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.uid() != phpx_os::effective_uid() {
+        return Err(std::io::Error::other(format!(
+            "session directory {} is not a directory owned by the current user",
+            dir.display()
+        )));
+    }
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
 }
 
 /// Handle to a running background HTTP server (used for tests & clean shutdown).
@@ -383,48 +448,28 @@ pub fn start_http_server(config: HttpServerConfig) -> Result<RunningHttpServer, 
     })
 }
 
-/// Blocking CLI server loop (`phpx serve ...`).
-pub fn serve_blocking(config: HttpServerConfig) -> Result<(), String> {
-    let bind_addr = format!("{}:{}", config.host, config.port);
-    let listener =
-        TcpListener::bind(&bind_addr).map_err(|e| format!("Failed to bind {bind_addr}: {e}"))?;
-    let local_addr = listener
-        .local_addr()
-        .map_err(|e| format!("Failed to inspect local_addr: {e}"))?;
-    eprintln!(
-        "PHPX Classic HTTP server listening on http://{} (root: {})",
-        local_addr,
-        config.doc_root.display()
-    );
-    let cfg = Arc::new(HttpServerConfig {
-        port: local_addr.port(),
-        ..config
-    });
-    for incoming in listener.incoming() {
-        let Ok(stream) = incoming else {
-            continue;
-        };
-        spawn_connection(stream, &cfg);
-    }
-    Ok(())
+/// One parsed HTTP request.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Request {
+    pub(crate) method: String,
+    pub(crate) uri: String,
+    pub(crate) path: String,
+    pub(crate) query: String,
+    /// `HTTP/1.1` or `HTTP/1.0`.
+    pub(crate) protocol: String,
+    pub(crate) remote_addr: String,
+    /// Lowercase names; repeated headers are joined.
+    pub(crate) headers: BTreeMap<String, String>,
+    pub(crate) body: Vec<u8>,
 }
 
-struct ParsedRequest {
-    method: String,
-    uri: String,
-    path: String,
-    query: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
-}
-
-enum RequestReadResult {
-    Ok(ParsedRequest),
+pub(crate) enum RequestReadResult {
+    Ok(Request),
     Error(u16, &'static str),
     Closed,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> RequestReadResult {
+pub(crate) fn read_http_request(stream: &TcpStream, max_body: usize) -> RequestReadResult {
     let Ok(cloned) = stream.try_clone() else {
         return RequestReadResult::Closed;
     };
@@ -453,7 +498,13 @@ fn read_http_request(stream: &mut TcpStream) -> RequestReadResult {
         None => (uri.clone(), String::new()),
     };
 
-    let mut headers = HashMap::new();
+    let protocol = match parts.get(2) {
+        Some(&"HTTP/1.0") => "HTTP/1.0",
+        _ => "HTTP/1.1",
+    };
+
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    let mut header_count = 0;
     let mut content_length = 0usize;
     let mut total_header_bytes = n;
     loop {
@@ -466,15 +517,23 @@ fn read_http_request(stream: &mut TcpStream) -> RequestReadResult {
             break;
         }
         total_header_bytes += read;
-        if total_header_bytes > MAX_HTTP_HEADER_BYTES || headers.len() >= MAX_HTTP_HEADER_COUNT {
+        if total_header_bytes > MAX_HTTP_HEADER_BYTES || header_count >= MAX_HTTP_HEADER_COUNT {
             return RequestReadResult::Error(431, "Request Header Fields Too Large");
         }
+        header_count += 1;
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim().to_string();
             if key == "content-length" {
+                // Digits only (`parse` accepts a sign), and never two different lengths: both are
+                // request smuggling vectors.
+                if !val.bytes().all(|b| b.is_ascii_digit())
+                    || headers.get("content-length").is_some_and(|old| *old != val)
+                {
+                    return RequestReadResult::Error(400, "Invalid Content-Length");
+                }
                 match val.parse::<usize>() {
-                    Ok(cl) if cl <= MAX_HTTP_BODY_BYTES => content_length = cl,
+                    Ok(cl) if cl <= max_body => content_length = cl,
                     Ok(_) => return RequestReadResult::Error(413, "Payload Too Large"),
                     Err(_) => return RequestReadResult::Error(400, "Invalid Content-Length"),
                 }
@@ -482,27 +541,44 @@ fn read_http_request(stream: &mut TcpStream) -> RequestReadResult {
             if key == "transfer-encoding" {
                 return RequestReadResult::Error(501, "Transfer-Encoding Not Supported");
             }
-            headers.insert(key, val);
+            match headers.entry(key) {
+                Entry::Vacant(e) => {
+                    e.insert(val);
+                }
+                Entry::Occupied(mut e) if e.key() != "content-length" => {
+                    let sep = if e.key() == "cookie" { "; " } else { ", " };
+                    let joined = format!("{}{sep}{val}", e.get());
+                    e.insert(joined);
+                }
+                Entry::Occupied(_) => {}
+            }
         }
     }
 
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 && reader.read_exact(&mut body).is_err() {
+    // Grow with the data received, not with the announced length.
+    let mut body = Vec::new();
+    let received = reader.take(content_length as u64).read_to_end(&mut body);
+    if received.is_err() || body.len() != content_length {
         return RequestReadResult::Error(400, "Incomplete Request Body");
     }
+    let remote_addr = stream
+        .peer_addr()
+        .map_or_else(|_| String::new(), |a| a.ip().to_string());
 
-    RequestReadResult::Ok(ParsedRequest {
+    RequestReadResult::Ok(Request {
         method,
         uri,
         path,
         query,
+        protocol: protocol.to_string(),
+        remote_addr,
         headers,
         body,
     })
 }
 
-fn resolve_safe_script(config: &HttpServerConfig, req_path: &str) -> Option<PathBuf> {
-    if let Some(router) = &config.router {
+fn resolve_safe_script(env: &RequestEnv, req_path: &str) -> Option<PathBuf> {
+    if let Some(router) = &env.router {
         return Some(router.clone());
     }
     if req_path.contains('\0') {
@@ -514,7 +590,7 @@ fn resolve_safe_script(config: &HttpServerConfig, req_path: &str) -> Option<Path
             return None;
         }
     }
-    let root_canon = fs::canonicalize(&config.doc_root).ok()?;
+    let root_canon = fs::canonicalize(&env.doc_root).ok()?;
     let candidate = if rel.is_empty() {
         root_canon.join("index.php")
     } else {
@@ -538,197 +614,243 @@ fn resolve_safe_script(config: &HttpServerConfig, req_path: &str) -> Option<Path
     Some(resolved)
 }
 
+/// Everything a request needs besides the request itself. One application generation: it never
+/// changes while requests run against it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RequestEnv {
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) doc_root: PathBuf,
+    pub(crate) router: Option<PathBuf>,
+    pub(crate) session_dir: PathBuf,
+    pub(crate) ini: IniSettings,
+    pub(crate) caps: Arc<Capabilities>,
+    pub(crate) wall_time: Option<Duration>,
+    pub(crate) native_depth: Option<usize>,
+}
+
+/// How a request ended, beyond what the client saw.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Completion {
+    pub(crate) limit: Option<LimitKind>,
+    pub(crate) internal_error: bool,
+    pub(crate) peak_memory: usize,
+}
+
+/// Send a complete response that involves no PHP.
+fn plain_response(host: &mut dyn Host, status: u16, text: &str) -> Completion {
+    let headers = [("Content-Type".to_string(), "text/plain".to_string())];
+    let _ = host.complete_response(status, &headers, text.as_bytes());
+    Completion::default()
+}
+
+/// Execute one request in a fresh VM and send the response through `host`.
+pub(crate) fn execute_request(req: Request, env: &RequestEnv, host: &mut dyn Host) -> Completion {
+    let Some(script_path) = resolve_safe_script(env, &req.path) else {
+        return plain_response(host, 404, "Not Found");
+    };
+    let Ok(source_bytes) = fs::read(&script_path) else {
+        return plain_response(host, 404, "Not Found");
+    };
+    let canonical = fs::canonicalize(&script_path).unwrap_or(script_path);
+
+    // Strict per-request clean VM context (zero shared state across requests!).
+    let mut vm = Vm::new(ExecutionBudget {
+        wall_time: env.wall_time,
+        ..ExecutionBudget::default()
+    });
+    vm.set_sapi("cli-server");
+    vm.set_ini(env.ini.clone());
+    vm.set_capabilities(Arc::clone(&env.caps));
+    if let Some(depth) = env.native_depth {
+        vm.set_max_native_depth(depth);
+    }
+    vm.report_fatals();
+    vm.http_mut().session_dir = env.session_dir.clone();
+
+    let source = SourceFile::new(canonical.clone(), source_bytes);
+    let result = match compile(&source) {
+        Ok(program) => {
+            populate_superglobals(&mut vm, req, env, &canonical);
+            vm.execute(&program, host)
+        }
+        Err(diag) => {
+            vm.display_diagnostic(host, &diag);
+            Err(diag)
+        }
+    };
+
+    let internal_error = result
+        .as_ref()
+        .is_err_and(|d| d.kind == DiagnosticKind::InternalError);
+    let http = vm.http_mut();
+    if !http.headers_sent {
+        if result.is_err() {
+            http.status_code = 500;
+        }
+        http.headers_sent = true;
+        let body = std::mem::take(&mut http.pending_body);
+        let _ = host.complete_response(http.status_code, &http.final_headers(), &body);
+    }
+    Completion {
+        limit: vm.limit_hit(),
+        internal_error,
+        peak_memory: vm.peak_memory(),
+    }
+}
+
+fn populate_superglobals(vm: &mut Vm, req: Request, env: &RequestEnv, script: &Path) {
+    let max_vars = env
+        .ini
+        .get("max_input_vars")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1000);
+    let header = |name: &str| req.headers.get(name).map_or("", String::as_str);
+    let is_form = header("content-type")
+        .to_ascii_lowercase()
+        .contains("application/x-www-form-urlencoded");
+    let form = is_form.then(|| String::from_utf8_lossy(&req.body).into_owned());
+    let form = form.as_deref().unwrap_or("");
+    let cookies = parse_cookies(header("cookie"));
+    if let Some(Value::Bytes(sid)) = cookies.get(&ArrayKey::Bytes(b"PHPXSESSID".to_vec())) {
+        vm.http_mut().session_id = Some(String::from_utf8_lossy(sid).into_owned());
+    }
+
+    let text = |s: &str| Value::Bytes(s.as_bytes().to_vec());
+    let mut server = PhpArray::new();
+    let mut set = |k: &str, v: Value| {
+        server.insert(ArrayKey::Bytes(k.as_bytes().to_vec()), v);
+    };
+    let script_name = script
+        .strip_prefix(fs::canonicalize(&env.doc_root).unwrap_or_default())
+        .map_or_else(|_| req.path.clone(), |p| format!("/{}", p.display()));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    set("REQUEST_METHOD", text(&req.method));
+    set("REQUEST_URI", text(&req.uri));
+    set("PATH_INFO", text(&req.path));
+    set("QUERY_STRING", text(&req.query));
+    set("SERVER_PROTOCOL", text(&req.protocol));
+    set(
+        "SERVER_SOFTWARE",
+        text(concat!("PHPX/", env!("CARGO_PKG_VERSION"))),
+    );
+    set("SERVER_NAME", text(&env.host));
+    set("SERVER_PORT", text(&env.port.to_string()));
+    set("REMOTE_ADDR", text(&req.remote_addr));
+    set("SCRIPT_NAME", text(&script_name));
+    set("PHP_SELF", text(&script_name));
+    set("SCRIPT_FILENAME", text(&script.to_string_lossy()));
+    set("DOCUMENT_ROOT", text(&env.doc_root.to_string_lossy()));
+    set("REQUEST_TIME", Value::Int(now.as_secs() as i64));
+    set("REQUEST_TIME_FLOAT", Value::Float(now.as_secs_f64()));
+    for (k, v) in &req.headers {
+        match k.as_str() {
+            "content-type" => set("CONTENT_TYPE", text(v)),
+            "content-length" => set("CONTENT_LENGTH", text(v)),
+            // `HTTP_PROXY` would be read as the proxy setting by HTTP clients (httpoxy).
+            "proxy" => continue,
+            _ => {}
+        }
+        let name = format!("HTTP_{}", k.to_ascii_uppercase().replace('-', "_"));
+        set(&name, text(v));
+    }
+
+    let get = parse_query_string(&req.query, max_vars, vm.heap_mut());
+    let post = parse_query_string(form, max_vars, vm.heap_mut());
+    let mut request = parse_query_string(&req.query, max_vars, vm.heap_mut());
+    let form_again = parse_query_string(form, max_vars, vm.heap_mut());
+    for (k, v) in form_again.raw_entries().iter().flatten() {
+        if let Some(old) = request.insert(k.clone(), v.clone()) {
+            vm.heap_mut().release_value(&old);
+        }
+    }
+    vm.set_superglobal_array(b"_GET", get);
+    vm.set_superglobal_array(b"_POST", post);
+    vm.set_superglobal_array(b"_COOKIE", cookies);
+    vm.set_superglobal_array(b"_REQUEST", request);
+    vm.set_superglobal_array(b"_SERVER", server);
+    vm.set_raw_request_body(req.body);
+}
+
+/// Collects a whole response in memory.
+#[derive(Default)]
+struct CollectHost {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Host for CollectHost {
+    fn write_stdout(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.body.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_stderr(&mut self, _: &[u8]) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn begin_response(&mut self, status: u16, headers: &[(String, String)]) -> std::io::Result<()> {
+        self.status = status;
+        self.headers = headers.to_vec();
+        Ok(())
+    }
+}
+
+/// Send an error produced by the server itself.
+pub(crate) fn write_error(stream: &mut TcpStream, status: u16, text: &str, is_head: bool) {
+    let mut headers = vec![("Content-Type".to_string(), "text/plain".to_string())];
+    if status == 503 {
+        headers.push(("Retry-After".to_string(), "1".to_string()));
+    }
+    let _ = write_http_response(stream, status, &headers, text.as_bytes(), is_head);
+}
+
 fn handle_connection(mut stream: TcpStream, config: &HttpServerConfig) {
-    let req = match read_http_request(&mut stream) {
+    let req = match read_http_request(&stream, config.max_body) {
         RequestReadResult::Ok(r) => r,
         RequestReadResult::Error(code, msg) => {
-            let _ = write_http_response(
-                &mut stream,
-                code,
-                &[("Content-Type".to_string(), "text/plain".to_string())],
-                msg.as_bytes(),
-                false,
-            );
+            write_error(&mut stream, code, msg, false);
             return;
         }
         RequestReadResult::Closed => return,
     };
-
+    let mut ini = IniSettings::default();
+    ini.configure("display_errors", "1");
+    let env = RequestEnv {
+        host: config.host.clone(),
+        port: config.port,
+        doc_root: config.doc_root.clone(),
+        router: config.router.clone(),
+        session_dir: config.session_dir.clone(),
+        ini,
+        ..RequestEnv::default()
+    };
     let is_head = req.method == "HEAD";
-    let Some(script_path) = resolve_safe_script(config, &req.path) else {
-        let _ = write_http_response(
-            &mut stream,
-            404,
-            &[("Content-Type".to_string(), "text/plain".to_string())],
-            b"Not Found",
-            is_head,
-        );
-        return;
-    };
-
-    let Ok(source_bytes) = fs::read(&script_path) else {
-        let _ = write_http_response(
-            &mut stream,
-            404,
-            &[("Content-Type".to_string(), "text/plain".to_string())],
-            b"Not Found",
-            is_head,
-        );
-        return;
-    };
-
-    let canonical = fs::canonicalize(&script_path).unwrap_or(script_path);
-    let source = SourceFile::new(canonical.clone(), source_bytes);
-    let program = match compile(&source) {
-        Ok(p) => p,
-        Err(diag) => {
-            let body = diag.format_cli();
-            let _ = write_http_response(
-                &mut stream,
-                500,
-                &[("Content-Type".to_string(), "text/plain".to_string())],
-                &body,
-                is_head,
-            );
-            return;
-        }
-    };
-
-    // Strict per-request clean VM context (zero shared state across requests!).
-    let mut vm = Vm::new(ExecutionBudget::default());
-    vm.set_sapi("cli-server");
-    vm.http_mut().session_dir = config.session_dir.clone();
-
-    let get_arr = parse_query_string(&req.query);
-    let post_arr = if req.headers.get("content-type").is_some_and(|ct| {
-        ct.to_ascii_lowercase()
-            .contains("application/x-www-form-urlencoded")
-    }) {
-        parse_query_string(&String::from_utf8_lossy(&req.body))
-    } else {
-        PhpArray::new()
-    };
-    let cookie_arr = parse_cookies(req.headers.get("cookie").map(String::as_str).unwrap_or(""));
-    if let Some(Value::Bytes(sid_bytes)) = cookie_arr.get(&ArrayKey::Bytes(b"PHPXSESSID".to_vec()))
-    {
-        vm.http_mut().session_id = Some(String::from_utf8_lossy(sid_bytes).into_owned());
-    }
-
-    let mut request_arr = PhpArray::new();
-    for (k, v) in get_arr.raw_entries().iter().flatten() {
-        request_arr.insert(k.clone(), v.clone());
-    }
-    for (k, v) in post_arr.raw_entries().iter().flatten() {
-        request_arr.insert(k.clone(), v.clone());
-    }
-
-    let mut server_arr = PhpArray::new();
-    server_arr.insert(
-        ArrayKey::Bytes(b"REQUEST_METHOD".to_vec()),
-        Value::Bytes(req.method.as_bytes().to_vec()),
-    );
-    server_arr.insert(
-        ArrayKey::Bytes(b"REQUEST_URI".to_vec()),
-        Value::Bytes(req.uri.as_bytes().to_vec()),
-    );
-    server_arr.insert(
-        ArrayKey::Bytes(b"PATH_INFO".to_vec()),
-        Value::Bytes(req.path.as_bytes().to_vec()),
-    );
-    server_arr.insert(
-        ArrayKey::Bytes(b"QUERY_STRING".to_vec()),
-        Value::Bytes(req.query.as_bytes().to_vec()),
-    );
-    server_arr.insert(
-        ArrayKey::Bytes(b"SERVER_NAME".to_vec()),
-        Value::Bytes(config.host.as_bytes().to_vec()),
-    );
-    server_arr.insert(
-        ArrayKey::Bytes(b"SERVER_PORT".to_vec()),
-        Value::Bytes(config.port.to_string().into_bytes()),
-    );
-    server_arr.insert(
-        ArrayKey::Bytes(b"SCRIPT_FILENAME".to_vec()),
-        Value::Bytes(canonical.to_string_lossy().into_owned().into_bytes()),
-    );
-    server_arr.insert(
-        ArrayKey::Bytes(b"DOCUMENT_ROOT".to_vec()),
-        Value::Bytes(config.doc_root.to_string_lossy().into_owned().into_bytes()),
-    );
-    for (k, v) in &req.headers {
-        if k == "content-type" {
-            server_arr.insert(
-                ArrayKey::Bytes(b"CONTENT_TYPE".to_vec()),
-                Value::Bytes(v.as_bytes().to_vec()),
-            );
-        } else if k == "content-length" {
-            server_arr.insert(
-                ArrayKey::Bytes(b"CONTENT_LENGTH".to_vec()),
-                Value::Bytes(v.as_bytes().to_vec()),
-            );
-        }
-        let php_key = format!("HTTP_{}", k.to_ascii_uppercase().replace('-', "_"));
-        server_arr.insert(
-            ArrayKey::Bytes(php_key.into_bytes()),
-            Value::Bytes(v.as_bytes().to_vec()),
-        );
-    }
-
-    vm.set_superglobal_array(b"_GET", get_arr);
-    vm.set_superglobal_array(b"_POST", post_arr);
-    vm.set_superglobal_array(b"_COOKIE", cookie_arr);
-    vm.set_superglobal_array(b"_REQUEST", request_arr);
-    vm.set_superglobal_array(b"_SERVER", server_arr);
-    vm.set_raw_request_body(req.body);
-
-    let mut host = BufferHost::default();
-    let exec_res = vm.execute(&program, &mut host);
-
-    let (status, mut headers, body) = match exec_res {
-        Ok(_) => (
-            vm.http().status_code,
-            vm.http().headers.clone(),
-            host.stdout,
-        ),
-        Err(diag) => {
-            if vm.http().headers_sent || !host.stdout.is_empty() {
-                // Never emit a second HTTP response once body/headers were already produced!
-                (
-                    vm.http().status_code,
-                    vm.http().headers.clone(),
-                    host.stdout,
-                )
-            } else {
-                (
-                    500,
-                    vec![("Content-Type".to_string(), "text/plain".to_string())],
-                    diag.format_cli(),
-                )
-            }
-        }
-    };
-
-    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
-    if !headers
-        .iter()
-        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-    {
-        headers.push((
-            "Content-Type".to_string(),
-            "text/html; charset=UTF-8".to_string(),
-        ));
-    }
-
-    let _ = write_http_response(&mut stream, status, &headers, &body, is_head);
+    let mut host = CollectHost::default();
+    execute_request(req, &env, &mut host);
+    let _ = write_http_response(&mut stream, host.status, &host.headers, &host.body, is_head);
 }
 
-fn write_http_response(
-    stream: &mut TcpStream,
+/// How the client learns where the body ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Framing {
+    Length(usize),
+    Chunked,
+    /// HTTP/1.0 without a known length: the end of the connection.
+    Close,
+    /// Statuses that never have a body.
+    None,
+}
+
+/// Status line and header block.
+pub(crate) fn response_head(
     status: u16,
     headers: &[(String, String)],
-    body: &[u8],
-    is_head: bool,
-) -> std::io::Result<()> {
+    framing: Framing,
+) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -747,15 +869,33 @@ fn write_http_response(
         501 => "Not Implemented",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
-        _ => "OK",
+        304 => "Not Modified",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
+        _ => "Status",
     };
-    let mut resp = Vec::with_capacity(256 + if is_head { 0 } else { body.len() });
-    resp.extend_from_slice(format!("HTTP/1.1 {status} {reason}\r\n").as_bytes());
+    let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
     for (k, v) in headers {
-        resp.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+        head.push_str(&format!("{k}: {v}\r\n"));
     }
-    resp.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
-    resp.extend_from_slice(b"Connection: close\r\n\r\n");
+    match framing {
+        Framing::Length(n) => head.push_str(&format!("Content-Length: {n}\r\n")),
+        Framing::Chunked => head.push_str("Transfer-Encoding: chunked\r\n"),
+        Framing::Close | Framing::None => {}
+    }
+    head.push_str("Connection: close\r\n\r\n");
+    head.into_bytes()
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    is_head: bool,
+) -> std::io::Result<()> {
+    let mut resp = Vec::with_capacity(256 + if is_head { 0 } else { body.len() });
+    resp.extend_from_slice(&response_head(status, headers, Framing::Length(body.len())));
     if !is_head {
         resp.extend_from_slice(body);
     }
@@ -763,24 +903,95 @@ fn write_http_response(
     stream.flush()
 }
 
-fn parse_query_string(qs: &str) -> PhpArray {
+/// Parse `a=1&b[]=2&c[k][x]=3` as PHP does.
+fn parse_query_string(qs: &str, max_vars: usize, heap: &mut Heap) -> PhpArray {
     let mut arr = PhpArray::new();
-    if qs.is_empty() {
-        return arr;
-    }
-    for pair in qs.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (raw_k, raw_v) = match pair.split_once('=') {
-            Some((k, v)) => (k, v),
-            None => (pair, ""),
-        };
-        let k = url_decode(raw_k);
-        let v = url_decode(raw_v);
-        arr.insert(ArrayKey::from_value(&Value::Bytes(k)), Value::Bytes(v));
+    for pair in qs.split('&').filter(|p| !p.is_empty()).take(max_vars) {
+        let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+        let name = url_decode(raw_k);
+        let val = Value::Bytes(url_decode(raw_v));
+        insert_input_var(&mut arr, &name, val, heap);
     }
     arr
+}
+
+/// Nesting beyond which PHP drops an input variable (`max_input_nesting_level`).
+const MAX_INPUT_NESTING: usize = 64;
+
+fn insert_input_var(arr: &mut PhpArray, name: &[u8], val: Value, heap: &mut Heap) {
+    let name = name.trim_ascii_start();
+    let bracket = name.iter().position(|b| *b == b'[').filter(|i| *i > 0);
+    let has_close = bracket.is_some_and(|i| name[i..].contains(&b']'));
+    let base_end = if has_close {
+        bracket.unwrap_or(name.len())
+    } else {
+        name.len()
+    };
+    // Characters that cannot appear in a variable name become underscores.
+    let base: Vec<u8> = name[..base_end]
+        .iter()
+        .map(|b| {
+            if matches!(b, b' ' | b'.' | b'[') {
+                b'_'
+            } else {
+                *b
+            }
+        })
+        .collect();
+    if base.is_empty() {
+        return;
+    }
+    let mut path: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut rest = &name[base_end..];
+    while let Some(inner) = rest.strip_prefix(b"[") {
+        let Some(close) = inner.iter().position(|b| *b == b']') else {
+            break;
+        };
+        path.push((close > 0).then(|| inner[..close].to_vec()));
+        rest = &inner[close + 1..];
+    }
+    if path.len() > MAX_INPUT_NESTING {
+        return;
+    }
+    store_input_var(arr, Some(base), &path, val, heap);
+}
+
+fn store_input_var(
+    arr: &mut PhpArray,
+    key: Option<Vec<u8>>,
+    path: &[Option<Vec<u8>>],
+    val: Value,
+    heap: &mut Heap,
+) {
+    let key = key.map(|k| ArrayKey::from_value(&Value::Bytes(k)));
+    let new = match path.split_first() {
+        None => val,
+        Some((next, deeper)) => {
+            // Reuse the nested array built by earlier variables.
+            let existing = key.as_ref().and_then(|k| match arr.get(k) {
+                Some(Value::Array(id)) => Some(*id),
+                _ => None,
+            });
+            let id = existing.unwrap_or_else(|| heap.alloc_array(PhpArray::new()));
+            let mut sub = std::mem::take(heap.array_mut(id));
+            store_input_var(&mut sub, next.clone(), deeper, val, heap);
+            *heap.array_mut(id) = sub;
+            if existing.is_some() {
+                return;
+            }
+            Value::Array(id)
+        }
+    };
+    match key {
+        Some(k) => {
+            if let Some(old) = arr.insert(k, new) {
+                heap.release_value(&old);
+            }
+        }
+        None => {
+            arr.push(new);
+        }
+    }
 }
 
 fn parse_cookies(raw: &str) -> PhpArray {

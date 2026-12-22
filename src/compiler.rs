@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use crate::bytecode::{
     AttributeSpec, CallArg, CallSpec, CaptureBinding, CaptureSpec, CatchClause, ClassBlueprint,
     ClassConstSpec, ConstId, Constant, EnumCaseSpec, ExceptionRegion, FuncId, FunctionChunk,
-    Instruction, MethodSpec, ParamSpec, Program, PropertySpec, Reg, TypeHint, Visibility,
-    verify_program,
+    IncludeKind, Instruction, MethodSpec, ParamSpec, Program, PropertySpec, Reg, TypeHint,
+    Visibility, verify_program,
 };
 use crate::host::Diagnostic;
 use crate::source::{SourceFile, Span};
@@ -1204,6 +1204,24 @@ impl<'p, 's> FnCompiler<'p, 's> {
         self.compile_expr(expr)
     }
 
+    /// `a . b . c …` without recursion on the left operand: such chains can be very long.
+    fn compile_binary_chain(&mut self, expr: &Expr) -> Result<Reg, Diagnostic> {
+        let mut pending = Vec::new();
+        let mut cur = expr;
+        while let ExprKind::Binary { op, lhs, rhs } = &cur.kind {
+            pending.push((*op, rhs, cur.span));
+            cur = lhs;
+        }
+        let mut acc = self.compile_expr(cur)?;
+        for (op, rhs, span) in pending.into_iter().rev() {
+            let rreg = self.compile_expr(rhs)?;
+            let dst = self.alloc_reg(span)?;
+            self.emit(binary_instr(op, dst, acc, rreg), self.line(span));
+            acc = dst;
+        }
+        Ok(acc)
+    }
+
     fn compile_expr(&mut self, expr: &Expr) -> Result<Reg, Diagnostic> {
         let quiet = std::mem::take(&mut self.quiet_fetch);
         let line = self.line(expr.span);
@@ -1752,13 +1770,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     Ok(if *pre { out } else { cur })
                 }
             },
-            ExprKind::Binary { op, lhs, rhs } => {
-                let lreg = self.compile_expr(lhs)?;
-                let rreg = self.compile_expr(rhs)?;
-                let dst = self.alloc_reg(expr.span)?;
-                self.emit(binary_instr(*op, dst, lreg, rreg), line);
-                Ok(dst)
-            }
+            ExprKind::Binary { .. } => self.compile_binary_chain(expr),
             ExprKind::Logical { op, lhs, rhs } => {
                 let dst = self.alloc_reg(expr.span)?;
                 let lreg = self.compile_expr(lhs)?;
@@ -2352,6 +2364,21 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     Ok(dst)
                 }
             },
+            ExprKind::Call {
+                callee: CallTarget::Named(name),
+                args,
+            } if args.len() == 1
+                && name
+                    .rsplit(|b| *b == b'\\')
+                    .next()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(b"eval")) =>
+            {
+                let path = self.compile_expr(&args[0].value)?;
+                let dst = self.alloc_reg(expr.span)?;
+                let kind = IncludeKind::Eval;
+                self.emit(Instruction::IncludeFile { dst, path, kind }, line);
+                Ok(dst)
+            }
             ExprKind::Call { callee, args } => {
                 let spec_idx = self.compile_call_spec(args)?;
                 let dst = self.alloc_reg(expr.span)?;

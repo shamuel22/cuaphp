@@ -10,6 +10,9 @@ use crate::syntax::ast::{
 use crate::syntax::lexer::{StringPart, Token, TokenKind};
 
 const MAX_PARSE_DEPTH: usize = 256;
+/// Operators and postfixes chained in one expression. Each deepens the tree by one level, and
+/// the compiler recurses over it.
+const MAX_CHAIN: usize = 10_000;
 
 /// Parse a token stream into an AST. Whole-unit validation ensures no statement runs on parse error.
 pub fn parse(source: &SourceFile, tokens: &[Token]) -> Result<Program, Diagnostic> {
@@ -1321,8 +1324,13 @@ impl<'a> Parser<'a> {
 
     fn parse_expr_inner(&mut self, min_bp: u8) -> Result<Expr, Diagnostic> {
         let mut lhs = self.parse_prefix()?;
+        let mut chain = 0;
 
         loop {
+            chain += 1;
+            if chain > MAX_CHAIN {
+                return Err(self.parse_error("Expression is too long", self.peek().span));
+            }
             let tok = self.peek().clone();
 
             // Postfix `->prop`, `->method(...)`, `?->prop`, `?->method(...)`
@@ -1731,7 +1739,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::InterpolatedString(parts) => {
                 self.pos += 1;
-                Ok(desugar_interpolated(parts, tok.span))
+                self.parse_interpolated(parts, tok.span)
             }
             TokenKind::MagicDir => {
                 self.pos += 1;
@@ -2356,6 +2364,55 @@ impl<'a> Parser<'a> {
         Ok((args, end))
     }
 
+    /// Turn an interpolated string into concatenations.
+    fn parse_interpolated(
+        &mut self,
+        parts: Vec<StringPart>,
+        span: Span,
+    ) -> Result<Expr, Diagnostic> {
+        let mut acc: Option<Expr> = None;
+        for part in parts {
+            let next = match part {
+                StringPart::Literal(b) => Expr {
+                    kind: ExprKind::Bytes(b),
+                    span,
+                },
+                StringPart::Expr(tokens) => {
+                    let mut inner = Parser {
+                        tokens: &tokens,
+                        pos: 0,
+                        ..*self
+                    };
+                    let expr = inner.parse_expr(0)?;
+                    inner.expect_kind(&TokenKind::Eof)?;
+                    expr
+                }
+            };
+            acc = Some(match acc {
+                Some(lhs) => Expr {
+                    kind: ExprKind::Binary {
+                        op: BinaryOp::Concat,
+                        lhs: Box::new(lhs),
+                        rhs: Box::new(next),
+                    },
+                    span,
+                },
+                None if matches!(next.kind, ExprKind::Bytes(_)) => next,
+                None => Expr {
+                    kind: ExprKind::Cast {
+                        kind: CastKind::String,
+                        expr: Box::new(next),
+                    },
+                    span,
+                },
+            });
+        }
+        Ok(acc.unwrap_or(Expr {
+            kind: ExprKind::Bytes(Vec::new()),
+            span,
+        }))
+    }
+
     fn expr_to_lvalue(
         &self,
         expr: Expr,
@@ -2433,36 +2490,6 @@ impl<'a> Parser<'a> {
             self.source.line_col(span.start),
         )
     }
-}
-
-fn desugar_interpolated(parts: Vec<StringPart>, span: Span) -> Expr {
-    let mut iter = parts.into_iter().map(|p| match p {
-        StringPart::Literal(b) => Expr {
-            kind: ExprKind::Bytes(b),
-            span,
-        },
-        StringPart::Var(v) => Expr {
-            kind: ExprKind::Variable(v),
-            span,
-        },
-    });
-    let Some(mut acc) = iter.next() else {
-        return Expr {
-            kind: ExprKind::Bytes(Vec::new()),
-            span,
-        };
-    };
-    for next in iter {
-        acc = Expr {
-            kind: ExprKind::Binary {
-                op: BinaryOp::Concat,
-                lhs: Box::new(acc),
-                rhs: Box::new(next),
-            },
-            span,
-        };
-    }
-    acc
 }
 
 fn ident_to_type_hint(name: &[u8]) -> TypeHint {

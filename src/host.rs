@@ -21,6 +21,8 @@ pub struct Diagnostic {
     pub message: String,
     pub path: Option<PathBuf>,
     pub location: Option<LineCol>,
+    /// Replaces the prefix derived from `kind` (e.g. `Notice`).
+    pub label: Option<&'static str>,
 }
 
 impl Diagnostic {
@@ -30,6 +32,7 @@ impl Diagnostic {
             message: message.into(),
             path: Some(path),
             location: Some(location),
+            label: None,
         }
     }
 
@@ -39,6 +42,7 @@ impl Diagnostic {
             message: message.into(),
             path: Some(path),
             location: Some(location),
+            label: None,
         }
     }
 
@@ -48,6 +52,7 @@ impl Diagnostic {
             message: message.into(),
             path,
             location: line.map(|l| LineCol { line: l, col: 1 }),
+            label: None,
         }
     }
 
@@ -61,6 +66,7 @@ impl Diagnostic {
             message: message.into(),
             path,
             location: line.map(|l| LineCol { line: l, col: 1 }),
+            label: None,
         }
     }
 
@@ -70,6 +76,7 @@ impl Diagnostic {
             message: message.into(),
             path: None,
             location: None,
+            label: None,
         }
     }
 
@@ -79,19 +86,20 @@ impl Diagnostic {
             message: message.into(),
             path: None,
             location: None,
+            label: None,
         }
     }
 
     /// Format diagnostic matching PHP CLI (`display_errors=stderr`, `html_errors=0`).
     pub fn format_cli(&self) -> Vec<u8> {
-        let prefix = match self.kind {
+        let prefix = self.label.unwrap_or(match self.kind {
             DiagnosticKind::ParseError => "Parse error",
             DiagnosticKind::CompileError => "Fatal error",
             DiagnosticKind::Warning => "Warning",
             DiagnosticKind::RuntimeError => "Fatal error",
             DiagnosticKind::LimitExceeded => "Fatal error",
             DiagnosticKind::InternalError => "Internal error",
-        };
+        });
         let mut out = format!("{prefix}: {}", self.message);
         if let Some(path) = &self.path {
             out.push_str(&format!(" in {}", path.display()));
@@ -108,6 +116,30 @@ impl Diagnostic {
 pub trait Host {
     fn write_stdout(&mut self, bytes: &[u8]) -> io::Result<()>;
     fn write_stderr(&mut self, bytes: &[u8]) -> io::Result<()>;
+
+    /// Diagnostics hidden from the user (`display_errors=0`). Services write them to their log.
+    fn log(&mut self, _bytes: &[u8]) {}
+
+    /// Whether the client of the current request has gone away.
+    fn client_aborted(&self) -> bool {
+        false
+    }
+
+    /// Status and headers of an HTTP response; called once, before its first body byte.
+    fn begin_response(&mut self, _status: u16, _headers: &[(String, String)]) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// A whole response whose length is known, sent when the script has finished.
+    fn complete_response(
+        &mut self,
+        status: u16,
+        headers: &[(String, String)],
+        body: &[u8],
+    ) -> io::Result<()> {
+        self.begin_response(status, headers)?;
+        self.write_stdout(body)
+    }
 }
 
 /// Standard OS stdio host writing raw bytes directly without UTF-8 conversion.

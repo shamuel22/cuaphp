@@ -23,7 +23,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Built-in `phpinfo()` (`INFO_GENERAL`..`INFO_ALL`) supporting CLI plain-text and HTTP HTML output with `ob_*` capture, embedded PHPX logo, honest loaded-module table, and strict HTML escaping on live request variables (`src/phpinfo.rs`, `examples/phpinfo/index.php`, `tests/phpinfo.rs`).
 - Remaining engine & PDO contracts (`tests/h7_remaining_contracts.rs`, zero-leak heap checks): user classes extending `Exception`/`RuntimeException` (custom constructors with `parent::__construct`, `instanceof`, `previous` chaining, native callbacks, and `Generator::throw()`), shared variable scope in `include`/`require` (including `$this` in method includes) + `global $x`, array destructuring (`[$a, $b] = ...`, `list(...)`, keyed, skipped, nested), argument unpacking (`...$args` across user calls, constructors, built-ins, named keys, and generators), property array append & nested writes (`$this->items[] = $x`, `$obj->map['k'][] = $v`), user `Iterator`/`IteratorAggregate` objects in `foreach`, `PDOStatement::bindParam()` by reference, pure safe-Rust PostgreSQL SCRAM-SHA-256 & MD5 authentication, and real PostgreSQL TLS (`sslmode=require`/`verify-ca`/`verify-full`, `sslrootcert`) via minimal audited `crates/phpx-openssl` preserving core `#![forbid(unsafe_code)]`.
 
+- H7 supervised service (`docs/SERVICE.md`, ADR-002): `phpx serve` runs a supervisor with worker processes, one request at a time per worker, a bounded first-come queue, crash containment without retries, worker retirement, restart rate limiting, graceful drain, and reload with pre-flight check and rollback.
+- Independent budgets for memory, CPU time, elapsed time, call depth, and open streams. Sleeps, SQLite statements and lock waits, and PostgreSQL I/O end at the elapsed-time deadline.
+- Restricted capability profile (`--profile=restricted`, `--allow-read`, `--allow-write`, `--allow-net`, `--allow-env`).
+- Working `ini_set()`/`-d` directives, `set_error_handler()`, `set_exception_handler()`, `set_time_limit()`, `eval()`, `ignore_user_abort()`, `connection_aborted()`, automatic cycle collection, and signature-checked built-in functions (`src/native.rs`).
+- Expressions in strings and heredocs (`"{$a->b['c']}"`, `"$a[0]"`, `"${x}"`), `\u{...}` escapes, and nested query variables (`a[b][]=1`).
+- A→B→A isolation tests on one reused worker process (`tests/h7_service.rs`), budget and queue-worker tests (`tests/h7_budgets.rs`), and a CI job comparing PHPX with PHP 8.5.14 built from source.
+
+### Changed
+- `phpx serve` hides error messages from clients and logs them. Use `--display-errors` or `phpx -S` during development.
+- Unknown command-line options are errors.
+- Scripts have no instruction limit by default. Previously they stopped after 10,000,000 instructions.
+
 ### Fixed
+- Very long operator chains no longer overflow the native stack.
+- Conflicting or signed `Content-Length` headers are rejected. The `Proxy` request header is not exposed as `HTTP_PROXY`.
 - Remaining P0 and high-impact P1 findings of the Claude Opus audit, with regression tests in `tests/h7_opus_audit_p1.rs` (golden outputs captured from PHP 8.5, plus a zero-leak heap check per script):
   - **Heap/GC:** releasing nested values is iterative; the cycle sweep releases surviving children; the collector keeps values held only by native code; generation checks are unconditional.
   - **Control flow:** `foreach` state is unwound on `catch` and kept across generator suspension; `break`/`continue`/`return` run `finally`; `@` depth is restored on unwinding; exceptions cross callbacks, magic methods, and generators; objects whose constructor throws are not destructed; `exit()` runs shutdown functions before destroying globals.

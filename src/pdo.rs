@@ -3,11 +3,13 @@
 //! - Real PostgreSQL (via pure safe-Rust `pdo_pgsql` v3.0 wire protocol)
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use phpx_pdo_sqlite::{SqliteConnection, SqliteError, SqliteValue};
 
 use crate::bytecode::{CallSpec, UnitId};
+use crate::capability::Capabilities;
 use crate::heap::{
     ArrayKey, ExceptionObject, NativeHandle, ObjectId, ObjectInstance, PhpArray, RefId,
 };
@@ -167,6 +169,14 @@ pub(crate) enum PdoBackend {
 }
 
 impl PdoBackend {
+    /// End blocking operations at the request's wall deadline.
+    fn set_deadline(&mut self, deadline: Option<Instant>) {
+        match self {
+            Self::Sqlite(c) => c.set_deadline(deadline),
+            Self::Postgres(c) => c.set_deadline(deadline),
+        }
+    }
+
     fn is_postgres(&self) -> bool {
         matches!(self, Self::Postgres(_))
     }
@@ -444,7 +454,10 @@ impl Vm {
         let user = self.pdo_arg_string(spec, frames, 1);
         let pass = self.pdo_arg_string(spec, frames, 2);
 
-        let backend = match open_backend(&dsn, user, pass) {
+        let deadline = self.meter.wall_deadline();
+        let opened = open_backend(&dsn, user, pass, &self.caps, deadline);
+        self.clock_moved();
+        let backend = match opened {
             Ok(b) => b,
             // The constructor throws regardless of the error mode.
             Err(err) => return self.pdo_throw(&err, unit_id, line),
@@ -515,8 +528,13 @@ impl Vm {
         host: &mut dyn Host,
         op: impl FnOnce(&mut PdoBackend) -> Result<T, DbError>,
     ) -> Result<T, BuiltinOutcome> {
+        let deadline = self.meter.wall_deadline();
+        self.clock_moved();
         let result = match self.pdo.connections.get_mut(&call.conn_id) {
-            Some(conn) => op(&mut conn.backend),
+            Some(conn) => {
+                conn.backend.set_deadline(deadline);
+                op(&mut conn.backend)
+            }
             None => Err(DbError::closed()),
         };
         match result {
@@ -1154,9 +1172,34 @@ impl Vm {
     }
 }
 
-fn open_backend(dsn: &str, user: String, pass: String) -> Result<PdoBackend, DbError> {
+fn denied(e: std::io::Error) -> DbError {
+    DbError::new("HY000", format!("SQLSTATE[HY000] [14] {e}"))
+}
+
+fn open_backend(
+    dsn: &str,
+    user: String,
+    pass: String,
+    caps: &Capabilities,
+    deadline: Option<Instant>,
+) -> Result<PdoBackend, DbError> {
     if let Some(path) = dsn.strip_prefix("sqlite:") {
-        return Ok(PdoBackend::Sqlite(SqliteConnection::open(path)?));
+        if !caps.is_restricted() {
+            return Ok(PdoBackend::Sqlite(SqliteConnection::open(path)?));
+        }
+        // An empty name is a private temporary database.
+        if !path.is_empty() && path != ":memory:" {
+            // Never interpreted as a URI, whatever the library's build options.
+            if path.starts_with("file:") {
+                let e = std::io::Error::other("restricted profile denies SQLite URI filenames");
+                return Err(denied(e));
+            }
+            caps.check_path(Path::new(path), true).map_err(denied)?;
+        }
+        let mut conn = SqliteConnection::open(path)?;
+        // ATTACH and VACUUM INTO would open files that were not checked.
+        conn.forbid_attach();
+        return Ok(PdoBackend::Sqlite(conn));
     }
     let Some(rest) = dsn.strip_prefix("pgsql:") else {
         return Err(DbError::new(
@@ -1170,9 +1213,11 @@ fn open_backend(dsn: &str, user: String, pass: String) -> Result<PdoBackend, DbE
     let mut eff_user = user;
     let mut eff_pass = pass;
     // libpq's default would try TLS first; `prefer` also permits plaintext.
-    let mut sslmode = std::env::var("PGSSLMODE").unwrap_or_else(|_| "prefer".to_string());
-    let mut sslrootcert: Option<PathBuf> = std::env::var("PGSSLROOTCERT")
-        .ok()
+    let mut sslmode = caps
+        .env_var("PGSSLMODE")
+        .unwrap_or_else(|| "prefer".to_string());
+    let mut sslrootcert: Option<PathBuf> = caps
+        .env_var("PGSSLROOTCERT")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
     // Parameters may be separated by semicolons or, as in libpq conninfo strings, by spaces.
@@ -1210,10 +1255,17 @@ fn open_backend(dsn: &str, user: String, pass: String) -> Result<PdoBackend, DbE
         root_cert: sslrootcert,
     };
     if eff_user.is_empty() {
-        eff_user = std::env::var("USER").unwrap_or_else(|_| "postgres".to_string());
+        eff_user = caps
+            .env_var("USER")
+            .unwrap_or_else(|| "postgres".to_string());
     }
-    let conn =
-        PgConnection::connect_with_tls(&host, port, &eff_user, &eff_pass, &dbname, &tls_opts)?;
+    caps.check_net(&host, port).map_err(denied)?;
+    if let Some(cert) = &tls_opts.root_cert {
+        caps.check_path(cert, false).map_err(denied)?;
+    }
+    let conn = PgConnection::connect_with_tls(
+        &host, port, &eff_user, &eff_pass, &dbname, &tls_opts, deadline,
+    )?;
     Ok(PdoBackend::Postgres(conn))
 }
 

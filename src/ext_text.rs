@@ -3,7 +3,6 @@
 //! (`ob_*`), and core Composer/Laravel runtime helpers.
 
 use std::collections::HashMap;
-use std::fs;
 use std::path::PathBuf;
 
 use phpx_zlib::{ZlibFormat, compress as zlib_compress, decompress as zlib_decompress};
@@ -340,7 +339,7 @@ impl Vm {
             // --- ext-fileinfo ---
             b"mime_content_type" => {
                 let path = arg_s(self, 0);
-                match fs::read(&path) {
+                match self.read_file(&path) {
                     Ok(bytes) => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
                         detect_mime(&bytes).as_bytes().to_vec(),
                     )))),
@@ -379,9 +378,9 @@ impl Vm {
                 }
             }
             b"ob_flush" => {
-                if let Some(buf) = self.ob_stack.last_mut() {
-                    let data = std::mem::take(buf);
-                    let _ = host.write_stdout(&data);
+                if let Some(data) = self.ob_stack.pop() {
+                    let _ = self.write_output(&data, host);
+                    self.ob_stack.push(Vec::new());
                     Ok(Some(BuiltinOutcome::Value(Value::Bool(true))))
                 } else {
                     Ok(Some(BuiltinOutcome::Value(Value::Bool(false))))
@@ -395,28 +394,6 @@ impl Vm {
                     self.shutdown_callbacks.push(cb);
                 }
                 Ok(Some(BuiltinOutcome::Value(Value::Null)))
-            }
-            b"set_error_handler" => {
-                let prev = self.error_handlers.last().cloned().unwrap_or(Value::Null);
-                self.heap.retain_value(&prev);
-                if let Some(first) = spec.args.first() {
-                    let cb = self.read_deref(frames, first.reg);
-                    self.error_handlers.push(cb);
-                }
-                Ok(Some(BuiltinOutcome::Value(prev)))
-            }
-            b"restore_error_handler" => {
-                if let Some(old) = self.error_handlers.pop() {
-                    self.heap.release_value(&old);
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(true))))
-            }
-            b"error_get_last" => Ok(Some(BuiltinOutcome::Value(Value::Null))),
-            b"setlocale" => {
-                let loc = arg_b(self, 1);
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(
-                    if loc.is_empty() { b"C".to_vec() } else { loc },
-                ))))
             }
             b"version_compare" => {
                 let v1 = arg_s(self, 0);
@@ -595,25 +572,6 @@ impl Vm {
             b"php_uname" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
                 b"Linux localhost x86_64".to_vec(),
             )))),
-            b"scandir" => {
-                let dir = arg_s(self, 0);
-                let mut out = PhpArray::new();
-                if let Ok(rd) = fs::read_dir(&dir) {
-                    let mut names: Vec<String> = vec![".".to_string(), "..".to_string()];
-                    for entry in rd.flatten() {
-                        names.push(entry.file_name().to_string_lossy().into_owned());
-                    }
-                    names.sort();
-                    for n in names {
-                        out.push(Value::Bytes(n.into_bytes()));
-                    }
-                    Ok(Some(BuiltinOutcome::Value(Value::Array(
-                        self.heap.alloc_array(out),
-                    ))))
-                } else {
-                    Ok(Some(BuiltinOutcome::Value(Value::Bool(false))))
-                }
-            }
             _ => Ok(None),
         }
     }

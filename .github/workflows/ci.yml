@@ -51,3 +51,47 @@ jobs:
           cargo build --release --locked
           env -i PATH=/nonexistent ./target/release/phpx tools/compat/cases/1_03_precedence.php | od -An -tx1 | grep -q '31 34 0a'
           ! ldd ./target/release/phpx | grep -qi 'libphp'
+
+      - name: Keep the binary for the parity job
+        uses: actions/upload-artifact@v4
+        with:
+          name: phpx
+          path: target/release/phpx
+
+  parity:
+    name: Differential and HTTP parity vs PHP 8.5.14
+    needs: rust-and-compat
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies of the reference PHP
+        run: sudo apt-get update && sudo apt-get install -y build-essential pkg-config re2c bison libxml2-dev libsqlite3-dev zlib1g-dev libssl-dev libonig-dev libpcre2-8-0
+
+      - name: Cache the reference PHP
+        id: oracle
+        uses: actions/cache@v4
+        with:
+          path: ~/oracle
+          key: oracle-${{ runner.os }}-${{ hashFiles('tools/ci/build-oracle.sh') }}
+
+      - name: Build the reference PHP
+        if: steps.oracle.outputs.cache-hit != 'true'
+        run: tools/ci/build-oracle.sh ~/oracle
+
+      - name: Download PHPX
+        uses: actions/download-artifact@v4
+        with:
+          name: phpx
+          path: bin
+
+      - name: Differential cases
+        run: |
+          chmod +x bin/phpx
+          python3 tools/compat/compare.py --php ~/oracle/php/bin/php --engine bin/phpx --stage 4
+
+      - name: HTTP and PDO parity (in-process server and supervised service)
+        run: |
+          python3 tools/compat/verify_h6_parity.py --php ~/oracle/php/bin/php --engine bin/phpx --json "$RUNNER_TEMP/s.json"
+          python3 tools/compat/verify_h6_parity.py --php ~/oracle/php/bin/php --engine bin/phpx --serve --json "$RUNNER_TEMP/serve.json"

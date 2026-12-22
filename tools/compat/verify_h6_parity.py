@@ -3,7 +3,7 @@
 
 Runs the EXACT SAME unmodified `examples/invoice-app/public/index.php` against both:
   1. Pinned official PHP 8.5.14 (`php -S`)
-  2. PHPX (`phpx -S`)
+  2. PHPX (`phpx -S`, or the supervised `phpx serve` with --serve)
 and asserts identical HTTP statuses, JSON responses, multi-Set-Cookie preservation,
 redirects, HTML escaping, 404/422 handling, and SQLite database state across Scenarios 1, 2, 3.
 """
@@ -81,15 +81,21 @@ def req(port: int, method: str, path: str, body: str = "", headers=None):
     }
 
 
-def run_suite_against(binary: str, app_file: str) -> dict:
+def run_suite_against(binary: str, app_file: str, serve: bool = False) -> dict:
     tmpdir = tempfile.mkdtemp(prefix="phpx_h6_diff_")
     db_path = os.path.join(tmpdir, "invoices.sqlite")
     seed_sqlite(db_path)
     port = free_port()
     env = os.environ.copy()
     env["INVOICE_DB_DSN"] = f"sqlite:{db_path}"
+    root = os.path.dirname(app_file)
+    if serve:
+        command = [binary, "serve", f"--port={port}", f"--root={root}", f"--router={app_file}"]
+        command += ["--workers=2", f"--session-dir={tmpdir}/sessions"]
+    else:
+        command = [binary, "-S", f"127.0.0.1:{port}", "-t", root, app_file]
     proc = subprocess.Popen(
-        [binary, "-S", f"127.0.0.1:{port}", "-t", os.path.dirname(app_file), app_file],
+        command,
         env=env,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -141,12 +147,13 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--php", required=True)
     ap.add_argument("--engine", required=True)
+    ap.add_argument("--serve", action="store_true", help="run PHPX as the supervised service")
     ap.add_argument("--app", default="examples/invoice-app/public/index.php")
     ap.add_argument("--json", required=True)
     args = ap.parse_args()
 
     ref = run_suite_against(args.php, os.path.abspath(args.app))
-    cand = run_suite_against(args.engine, os.path.abspath(args.app))
+    cand = run_suite_against(args.engine, os.path.abspath(args.app), args.serve)
 
     diffs = []
     for name in sorted(ref.keys()):

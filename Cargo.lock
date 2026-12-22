@@ -7,6 +7,7 @@ name = "phpx"
 version = "0.1.0-alpha.0"
 dependencies = [
  "phpx-openssl",
+ "phpx-os",
  "phpx-pcre2",
  "phpx-pdo-sqlite",
  "phpx-zlib",
@@ -14,6 +15,10 @@ dependencies = [
 
 [[package]]
 name = "phpx-openssl"
+version = "0.1.0-alpha.0"
+
+[[package]]
+name = "phpx-os"
 version = "0.1.0-alpha.0"
 
 [[package]]

@@ -23,3 +23,4 @@ We will acknowledge receipt as promptly as possible, coordinate a verified fix w
 - **Audited FFI Boundaries:** Any native C/C++ library integration (TLS, cryptography, CSPRNG, database clients) is isolated outside the core engine with explicit ownership, lifetime, error-handling, and provenance documentation.
 - **Cryptography:** Security-sensitive primitives (TLS, password hashing, random number generation) must use established, maintained implementations—never ad-hoc substitutions.
 - **Isolation Boundaries:** An in-process VM alone is not a sandbox for hostile untrusted code. Multi-tenant isolation requires OS-level boundaries alongside PHPX's request isolation and resource budgets.
+- **Service:** `docs/SERVICE.md` states what the worker processes, budgets, and restricted profile guarantee, and what they do not.

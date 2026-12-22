@@ -12,7 +12,8 @@ pub struct Token {
 #[derive(Debug, Clone, PartialEq)]
 pub enum StringPart {
     Literal(Vec<u8>),
-    Var(Vec<u8>),
+    /// Tokens of an embedded expression, ending in `Eof`.
+    Expr(Vec<Token>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -297,8 +298,43 @@ pub fn lex(source: &SourceFile) -> Result<Vec<Token>, Diagnostic> {
         bytes: source.bytes(),
         pos: 0,
         in_php: false,
+        nesting: 0,
     };
     lexer.lex_all()
+}
+
+const MAX_STRING_NESTING: usize = 64;
+
+/// Where a template string ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Template {
+    Quoted,
+    Heredoc { end: usize, indent: usize },
+}
+
+fn finish_template(mut parts: Vec<StringPart>, buf: Vec<u8>) -> TokenKind {
+    if parts.is_empty() {
+        return TokenKind::Bytes(buf);
+    }
+    if !buf.is_empty() {
+        parts.push(StringPart::Literal(buf));
+    }
+    TokenKind::InterpolatedString(parts)
+}
+
+/// Append the UTF-8 encoding of a code point. Like PHP, also encodes surrogates.
+fn push_code_point(out: &mut Vec<u8>, code: u32) -> bool {
+    let tail = |shift: u32| 0x80 | ((code >> shift) & 0x3f) as u8;
+    match code {
+        0..=0x7f => out.push(code as u8),
+        0x80..=0x7ff => out.extend([0xc0 | (code >> 6) as u8, tail(0)]),
+        0x800..=0xffff => out.extend([0xe0 | (code >> 12) as u8, tail(6), tail(0)]),
+        0x1_0000..=0x10_ffff => {
+            out.extend([0xf0 | (code >> 18) as u8, tail(12), tail(6), tail(0)]);
+        }
+        _ => return false,
+    }
+    true
 }
 
 struct Lexer<'a> {
@@ -306,6 +342,8 @@ struct Lexer<'a> {
     bytes: &'a [u8],
     pos: usize,
     in_php: bool,
+    /// Strings inside expressions inside strings.
+    nesting: usize,
 }
 
 impl<'a> Lexer<'a> {
@@ -1008,60 +1046,82 @@ impl<'a> Lexer<'a> {
             );
         }
 
-        let mut lines: Vec<Vec<u8>> = Vec::new();
-        let closing_indent: usize;
-        loop {
-            if self.pos >= self.bytes.len() {
-                return Err(self.parse_error("syntax error, unterminated heredoc/nowdoc", start));
+        // Find the closing label: the first line that starts with it after optional indentation.
+        let body = self.pos;
+        let mut line_start = body;
+        let (body_end, indent) = loop {
+            let rest = &self.bytes[line_start..];
+            let indent = rest
+                .iter()
+                .take_while(|b| matches!(b, b' ' | b'\t'))
+                .count();
+            if let Some(after) = rest[indent..].strip_prefix(&label[..])
+                && !after.first().is_some_and(|b| is_ident_continue(*b))
+            {
+                self.pos = line_start + indent + label.len();
+                // The line break before the label is not part of the text.
+                let mut end = line_start.max(body);
+                if end > body {
+                    end -= 1;
+                    if end > body && self.bytes[end - 1] == b'\r' {
+                        end -= 1;
+                    }
+                }
+                break (end, indent);
             }
-            let line_start = self.pos;
-            let mut indent = 0;
-            while matches!(self.peek(), Some(b' ' | b'\t')) {
-                self.pos += 1;
-                indent += 1;
-            }
-            if self.bytes[self.pos..].starts_with(&label) {
-                let after = self.pos + label.len();
-                let boundary = after >= self.bytes.len() || !is_ident_continue(self.bytes[after]);
-                if boundary {
-                    self.pos = after;
-                    closing_indent = indent;
-                    break;
+            match rest.iter().position(|b| *b == b'\n') {
+                Some(n) => line_start += n + 1,
+                None => {
+                    return Err(
+                        self.parse_error("syntax error, unterminated heredoc/nowdoc", start)
+                    );
                 }
             }
-            // Read rest of line
-            while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+        };
+        let after_label = self.pos;
+        self.pos = body;
+        let heredoc = Template::Heredoc {
+            end: body_end,
+            indent,
+        };
+        let kind = if quote == Some(b'\'') {
+            let mut text = Vec::new();
+            self.skip_indent(indent, body_end)?;
+            while self.pos < body_end {
+                let b = self.bytes[self.pos];
                 self.pos += 1;
+                text.push(b);
+                if b == b'\n' {
+                    self.skip_indent(indent, body_end)?;
+                }
             }
-            let line_end = self.pos;
-            if self.pos < self.bytes.len() && self.bytes[self.pos] == b'\n' {
-                self.pos += 1;
-            }
-            let mut line = self.bytes[line_start..line_end].to_vec();
-            if line.ends_with(b"\r") {
-                line.pop();
-            }
-            lines.push(line);
-        }
-
-        // Strip PHP 7.3+ flexible heredoc closing indentation
-        let mut content = Vec::new();
-        for (idx, line) in lines.into_iter().enumerate() {
-            if idx > 0 {
-                content.push(b'\n');
-            }
-            let strip = line
-                .iter()
-                .take(closing_indent)
-                .take_while(|&&b| b == b' ' || b == b'\t')
-                .count();
-            content.extend_from_slice(&line[strip..]);
-        }
-
+            TokenKind::Bytes(text)
+        } else {
+            self.lex_template(heredoc, start)?
+        };
+        self.pos = after_label;
         Ok(Token {
-            kind: TokenKind::Bytes(content),
+            kind,
             span: Span::new(start, self.pos),
         })
+    }
+
+    /// Skip the indentation of a heredoc line, given by its closing label.
+    fn skip_indent(&mut self, indent: usize, end: usize) -> Result<(), Diagnostic> {
+        for _ in 0..indent {
+            match self.peek().filter(|_| self.pos < end) {
+                Some(b' ' | b'\t') => self.pos += 1,
+                // Blank lines may be shorter.
+                Some(b'\n' | b'\r') | None => break,
+                Some(_) => {
+                    return Err(self.parse_error(
+                        format!("Invalid body indentation level (expecting an indentation level of at least {indent})"),
+                        self.pos,
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn lex_single_quoted_string(&mut self) -> Result<Token, Diagnostic> {
@@ -1098,67 +1158,54 @@ impl<'a> Lexer<'a> {
     fn lex_double_quoted_string(&mut self) -> Result<Token, Diagnostic> {
         let start = self.pos;
         self.pos += 1;
+        let kind = self.lex_template(Template::Quoted, start)?;
+        Ok(Token {
+            kind,
+            span: Span::new(start, self.pos),
+        })
+    }
+
+    /// Text with escapes and embedded variables, up to its terminator.
+    fn lex_template(&mut self, template: Template, start: usize) -> Result<TokenKind, Diagnostic> {
         let mut parts: Vec<StringPart> = Vec::new();
         let mut buf = Vec::new();
-        let mut has_var = false;
-
-        while self.pos < self.bytes.len() {
+        let limit = match template {
+            Template::Quoted => self.bytes.len(),
+            Template::Heredoc { end, indent } => {
+                self.skip_indent(indent, end)?;
+                end
+            }
+        };
+        while self.pos < limit {
             let b = self.bytes[self.pos];
             self.pos += 1;
-            if b == b'"' {
-                if !has_var {
-                    return Ok(Token {
-                        kind: TokenKind::Bytes(buf),
-                        span: Span::new(start, self.pos),
-                    });
-                }
-                if !buf.is_empty() {
-                    parts.push(StringPart::Literal(buf));
-                }
-                return Ok(Token {
-                    kind: TokenKind::InterpolatedString(parts),
-                    span: Span::new(start, self.pos),
-                });
+            if b == b'"' && template == Template::Quoted {
+                return Ok(finish_template(parts, buf));
             }
-            if b == b'{' && self.peek() == Some(b'$') {
-                // Check for `{$var}` interpolation
-                let saved = self.pos;
-                self.pos += 1; // consume `$`
-                let vstart = self.pos;
-                if matches!(self.peek(), Some(c) if is_ident_start(c)) {
+            let embedded = match (b, self.peek()) {
+                (b'{', Some(b'$')) => Some(self.lex_embedded_expr()?),
+                (b'$', Some(b'{')) => {
                     self.pos += 1;
-                    while matches!(self.peek(), Some(c) if is_ident_continue(c)) {
-                        self.pos += 1;
-                    }
-                    let vend = self.pos;
-                    if self.peek() == Some(b'}') {
-                        self.pos += 1;
-                        has_var = true;
-                        if !buf.is_empty() {
-                            parts.push(StringPart::Literal(std::mem::take(&mut buf)));
-                        }
-                        parts.push(StringPart::Var(self.bytes[vstart..vend].to_vec()));
-                        continue;
-                    }
+                    Some(self.lex_dollar_brace()?)
                 }
-                self.pos = saved;
-                buf.push(b'{');
-                continue;
-            }
-            if b == b'$' && matches!(self.peek(), Some(c) if is_ident_start(c)) {
-                let vstart = self.pos;
-                self.pos += 1;
-                while matches!(self.peek(), Some(c) if is_ident_continue(c)) {
-                    self.pos += 1;
-                }
-                has_var = true;
+                (b'$', Some(c)) if is_ident_start(c) => Some(self.lex_simple_variable()?),
+                _ => None,
+            };
+            if let Some(tokens) = embedded {
                 if !buf.is_empty() {
                     parts.push(StringPart::Literal(std::mem::take(&mut buf)));
                 }
-                parts.push(StringPart::Var(self.bytes[vstart..self.pos].to_vec()));
+                parts.push(StringPart::Expr(tokens));
                 continue;
             }
-            if b == b'\\' && self.pos < self.bytes.len() {
+            if b == b'\n'
+                && let Template::Heredoc { end, indent } = template
+            {
+                buf.push(b);
+                self.skip_indent(indent, end)?;
+                continue;
+            }
+            if b == b'\\' && self.pos < limit {
                 let esc = self.bytes[self.pos];
                 match esc {
                     b'n' => {
@@ -1189,7 +1236,7 @@ impl<'a> Lexer<'a> {
                         buf.push(b'\\');
                         self.pos += 1;
                     }
-                    b'"' => {
+                    b'"' if template == Template::Quoted => {
                         buf.push(b'"');
                         self.pos += 1;
                     }
@@ -1212,6 +1259,29 @@ impl<'a> Lexer<'a> {
                             buf.push(b'x');
                             self.pos += 1;
                         }
+                    }
+                    b'u' if self.peek_at(1) == Some(b'{') => {
+                        let digits_at = self.pos + 2;
+                        let len = self.bytes[digits_at..limit]
+                            .iter()
+                            .position(|b| *b == b'}')
+                            .unwrap_or(0);
+                        let digits = &self.bytes[digits_at..digits_at + len];
+                        let code = std::str::from_utf8(digits)
+                            .ok()
+                            .filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()))
+                            .and_then(|d| u32::from_str_radix(d, 16).ok());
+                        let Some(code) = code else {
+                            return Err(self
+                                .parse_error("Invalid UTF-8 codepoint escape sequence", self.pos));
+                        };
+                        if !push_code_point(&mut buf, code) {
+                            return Err(self.parse_error(
+                                "Invalid UTF-8 codepoint escape sequence: Codepoint too large",
+                                self.pos,
+                            ));
+                        }
+                        self.pos = digits_at + len + 1;
                     }
                     b'0'..=b'7' => {
                         let mut val: u16 = 0;
@@ -1237,10 +1307,146 @@ impl<'a> Lexer<'a> {
                 buf.push(b);
             }
         }
-        Err(self.parse_error(
-            "syntax error, unexpected end of file, expecting string terminator",
-            start,
-        ))
+        match template {
+            Template::Heredoc { .. } => Ok(finish_template(parts, buf)),
+            Template::Quoted => Err(self.parse_error(
+                "syntax error, unexpected end of file, expecting string terminator",
+                start,
+            )),
+        }
+    }
+
+    fn eof_here(&self) -> Token {
+        Token {
+            kind: TokenKind::Eof,
+            span: Span::new(self.pos, self.pos),
+        }
+    }
+
+    /// Tokens up to the `}` that closes an embedded expression.
+    fn lex_until_brace(&mut self, tokens: &mut Vec<Token>) -> Result<(), Diagnostic> {
+        if self.nesting >= MAX_STRING_NESTING {
+            return Err(self.parse_error("String interpolation is nested too deeply", self.pos));
+        }
+        self.nesting += 1;
+        let mut depth = 0usize;
+        loop {
+            self.skip_ws_and_comments()?;
+            if self.pos >= self.bytes.len() {
+                return Err(self.parse_error("syntax error, unexpected end of file", self.pos));
+            }
+            let tok = self.lex_php_token()?;
+            match tok.kind {
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace if depth == 0 => {
+                    tokens.push(Token {
+                        kind: TokenKind::Eof,
+                        span: tok.span,
+                    });
+                    self.nesting -= 1;
+                    return Ok(());
+                }
+                TokenKind::RBrace => depth -= 1,
+                _ => {}
+            }
+            tokens.push(tok);
+        }
+    }
+
+    /// `{$expr}`, after the brace.
+    fn lex_embedded_expr(&mut self) -> Result<Vec<Token>, Diagnostic> {
+        let mut tokens = Vec::new();
+        self.lex_until_brace(&mut tokens)?;
+        Ok(tokens)
+    }
+
+    /// `${name}` or `${name[expr]}`, after the brace.
+    fn lex_dollar_brace(&mut self) -> Result<Vec<Token>, Diagnostic> {
+        let start = self.pos;
+        while matches!(self.peek(), Some(c) if is_ident_continue(c)) {
+            self.pos += 1;
+        }
+        let name = self.bytes[start..self.pos].to_vec();
+        if name.is_empty() || !matches!(self.peek(), Some(b'}' | b'[')) {
+            return Err(self.parse_error("syntax error, unsupported ${expression}", start));
+        }
+        let mut tokens = vec![Token {
+            kind: TokenKind::Variable(name),
+            span: Span::new(start, self.pos),
+        }];
+        self.lex_until_brace(&mut tokens)?;
+        Ok(tokens)
+    }
+
+    /// `$name`, `$name[key]` or `$name->prop`, after the dollar sign.
+    fn lex_simple_variable(&mut self) -> Result<Vec<Token>, Diagnostic> {
+        let ident = |s: &mut Self| {
+            let start = s.pos;
+            while matches!(s.peek(), Some(c) if is_ident_continue(c)) {
+                s.pos += 1;
+            }
+            (s.bytes[start..s.pos].to_vec(), Span::new(start, s.pos))
+        };
+        let (name, span) = ident(self);
+        let mut tokens = vec![Token {
+            kind: TokenKind::Variable(name),
+            span,
+        }];
+        let arrow = if self.starts_with(b"?->") {
+            Some((TokenKind::NullsafeArrow, 3))
+        } else if self.starts_with(b"->") {
+            Some((TokenKind::Arrow, 2))
+        } else {
+            None
+        };
+        if let Some((kind, len)) = arrow
+            && self.peek_at(len).is_some_and(is_ident_start)
+        {
+            self.pos += len;
+            tokens.push(Token { kind, span });
+            let (prop, span) = ident(self);
+            tokens.push(Token {
+                kind: TokenKind::Ident(prop),
+                span,
+            });
+        } else if self.peek() == Some(b'[') {
+            self.pos += 1;
+            let at = self.pos;
+            let kind = match self.peek() {
+                Some(b'$') if self.peek_at(1).is_some_and(is_ident_start) => {
+                    self.pos += 1;
+                    TokenKind::Variable(ident(self).0)
+                }
+                Some(c) if is_ident_start(c) => TokenKind::Bytes(ident(self).0),
+                Some(b'-' | b'0'..=b'9') => {
+                    self.pos += 1;
+                    while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        self.pos += 1;
+                    }
+                    // Decimal integers in canonical form become integer keys, as for any string.
+                    TokenKind::Bytes(self.bytes[at..self.pos].to_vec())
+                }
+                _ => {
+                    return Err(self.parse_error(
+                        "syntax error, unexpected character in string offset, expecting \"-\" or identifier or variable or number",
+                        at,
+                    ));
+                }
+            };
+            if self.peek() != Some(b']') {
+                return Err(self.parse_error(
+                    "syntax error, unexpected character in string offset, expecting \"]\"",
+                    self.pos,
+                ));
+            }
+            self.pos += 1;
+            let span = Span::new(at, self.pos);
+            for kind in [TokenKind::LBracket, kind, TokenKind::RBracket] {
+                tokens.push(Token { kind, span });
+            }
+        }
+        tokens.push(self.eof_here());
+        Ok(tokens)
     }
 
     fn peek(&self) -> Option<u8> {

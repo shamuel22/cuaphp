@@ -21,6 +21,8 @@ pub enum Value {
     Object(ObjectId),
     Generator(GeneratorId),
     WeakRef(WeakRefId),
+    /// Identifier of a host stream; plain data, not a heap handle.
+    Resource(i64),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -40,6 +42,7 @@ impl Value {
                 | Self::Int(_)
                 | Self::Float(_)
                 | Self::Bytes(_)
+                | Self::Resource(_)
         )
     }
 
@@ -55,6 +58,7 @@ impl Value {
             | Self::Exception(_)
             | Self::Object(_)
             | Self::Generator(_)
+            | Self::Resource(_)
             | Self::WeakRef(_) => true,
             Self::Ref(_) => unreachable!("deref_value unwraps Ref"),
         }
@@ -64,7 +68,7 @@ impl Value {
         match heap.deref_value(self) {
             Self::Undefined | Self::Null | Self::Bool(false) => 0,
             Self::Bool(true) => 1,
-            Self::Int(n) => *n,
+            Self::Int(n) | Self::Resource(n) => *n,
             Self::Float(f) => {
                 if f.is_nan() || f.is_infinite() {
                     0
@@ -91,7 +95,7 @@ impl Value {
         match heap.deref_value(self) {
             Self::Undefined | Self::Null | Self::Bool(false) => 0.0,
             Self::Bool(true) => 1.0,
-            Self::Int(n) => *n as f64,
+            Self::Int(n) | Self::Resource(n) => *n as f64,
             Self::Float(f) => *f,
             Self::Bytes(b) => match parse_leading_number(b) {
                 Some(Number::Int(n)) => n as f64,
@@ -128,6 +132,7 @@ impl Value {
             Self::Object(id) => heap.object(*id).class_name.clone(),
             Self::Generator(_) => b"Generator".to_vec(),
             Self::WeakRef(_) => b"WeakReference".to_vec(),
+            Self::Resource(n) => format!("Resource id #{n}").into_bytes(),
             Self::Ref(_) => unreachable!(),
         }
     }
@@ -217,6 +222,9 @@ impl Value {
             Self::Bool(true) => out.extend_from_slice(b"bool(true)\n"),
             Self::Bool(false) => out.extend_from_slice(b"bool(false)\n"),
             Self::Int(n) => out.extend_from_slice(format!("int({n})\n").as_bytes()),
+            Self::Resource(n) => {
+                out.extend_from_slice(format!("resource({n}) of type (stream)\n").as_bytes());
+            }
             Self::Float(f) => {
                 out.extend_from_slice(format!("float({})\n", format_php_float_repr(*f)).as_bytes());
             }
@@ -451,7 +459,7 @@ impl Value {
         match (self.normalize(heap), rhs.normalize(heap)) {
             (Self::Null, Self::Null) => true,
             (Self::Bool(a), Self::Bool(b)) => a == b,
-            (Self::Int(a), Self::Int(b)) => a == b,
+            (Self::Int(a), Self::Int(b)) | (Self::Resource(a), Self::Resource(b)) => a == b,
             (Self::Float(a), Self::Float(b)) => a == b,
             (Self::Bytes(a), Self::Bytes(b)) => a == b,
             (Self::Array(a), Self::Array(b)) => {
@@ -609,6 +617,7 @@ impl Value {
             Self::Generator(_) => "Generator",
             Self::WeakRef(_) => "WeakReference",
             Self::Exception(_) => "object",
+            Self::Resource(_) => "resource",
             Self::Ref(_) => unreachable!(),
         }
     }

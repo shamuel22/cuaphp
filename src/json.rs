@@ -43,6 +43,7 @@ fn encode_value(
     }
     let pretty = (flags & JSON_PRETTY_PRINT) != 0;
     match heap.deref_value(val) {
+        Value::Resource(_) => return Err("Type is not supported".to_string()),
         Value::Undefined | Value::Null => out.extend_from_slice(b"null"),
         Value::Bool(true) => out.extend_from_slice(b"true"),
         Value::Bool(false) => out.extend_from_slice(b"false"),

@@ -39,6 +39,7 @@ fn phpinfo_http_html_and_xss_escaping() {
         doc_root: root.clone(),
         router: Some(root.join("index.php")),
         session_dir: std::env::temp_dir().join("phpx_test_phpinfo_sess"),
+        ..HttpServerConfig::default()
     };
     let server = start_http_server(cfg).expect("spawn server");
     let addr = server.addr.clone();

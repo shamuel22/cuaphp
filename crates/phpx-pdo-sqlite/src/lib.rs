@@ -5,6 +5,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
 use std::ptr;
+use std::time::Instant;
 
 #[repr(C)]
 struct sqlite3 {
@@ -23,6 +24,13 @@ const SQLITE_CONSTRAINT: c_int = 19;
 
 const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
+
+const SQLITE_LIMIT_ATTACHED: c_int = 7;
+
+/// SQLite virtual machine instructions between two deadline checks.
+const PROGRESS_OPS: c_int = 10_000;
+/// Wait for another connection's lock: PDO's default.
+const BUSY_TIMEOUT_MS: c_int = 60_000;
 
 const SQLITE_INTEGER: c_int = 1;
 const SQLITE_FLOAT: c_int = 2;
@@ -43,6 +51,13 @@ unsafe extern "C" {
     ) -> c_int;
     fn sqlite3_close_v2(db: *mut sqlite3) -> c_int;
     fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int;
+    fn sqlite3_limit(db: *mut sqlite3, id: c_int, new_val: c_int) -> c_int;
+    fn sqlite3_progress_handler(
+        db: *mut sqlite3,
+        n_ops: c_int,
+        callback: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+        arg: *mut c_void,
+    );
     fn sqlite3_prepare_v2(
         db: *mut sqlite3,
         z_sql: *const c_char,
@@ -112,6 +127,19 @@ pub struct SqliteQueryResult {
 /// Safe owned handle to a `sqlite3*` database connection.
 pub struct SqliteConnection {
     db: *mut sqlite3,
+    /// Read by `past_deadline` through a raw pointer while a statement runs. Boxed so that its
+    /// address survives moves of the connection.
+    deadline: Box<Option<Instant>>,
+}
+
+/// SQLite progress callback: a nonzero result interrupts the statement.
+///
+/// # Safety
+/// `arg` must point to a live `Option<Instant>` that nothing is mutating.
+unsafe extern "C" fn past_deadline(arg: *mut c_void) -> c_int {
+    // SAFETY: guaranteed by the caller; see `set_deadline`.
+    let deadline = unsafe { *arg.cast::<Option<Instant>>() };
+    c_int::from(deadline.is_some_and(|d| Instant::now() >= d))
 }
 
 impl SqliteConnection {
@@ -146,12 +174,42 @@ impl SqliteConnection {
                 message: msg,
             });
         }
-        // Set a sensible 5-second busy timeout for concurrent writes.
         // SAFETY: `db` is a live open connection handle.
         unsafe {
-            sqlite3_busy_timeout(db, 5_000);
+            sqlite3_busy_timeout(db, BUSY_TIMEOUT_MS);
         }
-        Ok(Self { db })
+        Ok(Self {
+            db,
+            deadline: Box::new(None),
+        })
+    }
+
+    /// Interrupt statements, and stop waiting for locks, once `deadline` has passed.
+    pub fn set_deadline(&mut self, deadline: Option<Instant>) {
+        if *self.deadline == deadline && deadline.is_none() {
+            return;
+        }
+        *self.deadline = deadline;
+        let busy = deadline.map_or(BUSY_TIMEOUT_MS, |d| {
+            let left = d.saturating_duration_since(Instant::now()).as_millis();
+            c_int::try_from(left).map_or(BUSY_TIMEOUT_MS, |ms| ms.min(BUSY_TIMEOUT_MS))
+        });
+        let arg: *mut Option<Instant> = &mut *self.deadline;
+        // SAFETY: `self.db` is open. The callback only runs inside calls on `self.db`, all of
+        // which take `&mut self`, so the boxed value is alive and not being written then. The
+        // connection is closed before the box is dropped.
+        unsafe {
+            sqlite3_busy_timeout(self.db, busy);
+            sqlite3_progress_handler(self.db, PROGRESS_OPS, Some(past_deadline), arg.cast());
+        }
+    }
+
+    /// Refuse `ATTACH` and every form of `VACUUM`, which can open other files.
+    pub fn forbid_attach(&mut self) {
+        // SAFETY: `self.db` is a live open connection handle.
+        unsafe {
+            sqlite3_limit(self.db, SQLITE_LIMIT_ATTACHED, 0);
+        }
     }
 
     /// Execute one or more semicolon-separated SQL statements without bound parameters.

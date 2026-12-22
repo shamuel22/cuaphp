@@ -98,6 +98,7 @@ fn classic_http_cookies_escaping_redirects_sessions_and_isolation() {
         doc_root: router.parent().unwrap().to_path_buf(),
         router: Some(router),
         session_dir: sess_dir.clone(),
+        ..HttpServerConfig::default()
     })
     .expect("start http server");
 
