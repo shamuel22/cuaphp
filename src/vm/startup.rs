@@ -831,7 +831,12 @@ impl Vm {
             // An undefined function: let the call fail as usual.
             return Ok(());
         }
-        Err(self.end_trial(format!("it calls {name}()")))
+        // Functions behind the built-in date classes have no name a user would know.
+        let why = match name.strip_prefix("__date") {
+            Some(_) => "it creates a datetime object".to_string(),
+            None => format!("it calls {name}()"),
+        };
+        Err(self.end_trial(why))
     }
 
     /// Refuse to create an object implemented natively.
@@ -859,7 +864,7 @@ impl Vm {
                 "it leaves a stream open",
             ),
             (
-                self.http.session_started || !self.http.headers.is_empty(),
+                self.http.session.active || !self.http.headers.is_empty(),
                 "it starts a session or sends headers",
             ),
             (
@@ -897,6 +902,7 @@ impl Vm {
             superglobals: self.superglobals.clone(),
             last_json_error: self.last_json_error,
             mb: self.mb.clone(),
+            date_problems: self.date_problems.clone(),
             shutdown_callbacks: self.shutdown_callbacks.clone(),
             error_handlers: self.error_handlers.clone(),
             error_handler_masks: self.error_handler_masks.clone(),

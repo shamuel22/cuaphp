@@ -191,6 +191,7 @@ fn table() -> &'static NameMap<&'static [u8], Native> {
     static TABLE: OnceLock<NameMap<&'static [u8], Native>> = OnceLock::new();
     TABLE.get_or_init(|| {
         [
+            crate::date::FUNCTIONS,
             crate::dump::FUNCTIONS,
             crate::ext_array::FUNCTIONS,
             crate::ext_class::FUNCTIONS,
@@ -209,6 +210,7 @@ fn table() -> &'static NameMap<&'static [u8], Native> {
             crate::ext_pcre::FUNCTIONS,
             crate::ext_runtime::FUNCTIONS,
             crate::ext_serialize::FUNCTIONS,
+            crate::ext_session::FUNCTIONS,
             crate::ext_string::FUNCTIONS,
             crate::json::FUNCTIONS,
             crate::vm::throwables::FUNCTIONS,
@@ -221,8 +223,11 @@ fn table() -> &'static NameMap<&'static [u8], Native> {
                 .iter()
                 .map(|sig| parse_decl(sig, None)),
         )
-        .map(|n| (n.name.as_bytes(), n))
-        .collect()
+        .fold(NameMap::default(), |mut all, n| {
+            let twice = all.insert(n.name.as_bytes(), n);
+            debug_assert!(twice.is_none(), "{} is declared twice", twice.unwrap().name);
+            all
+        })
     })
 }
 
@@ -441,7 +446,8 @@ impl Vm {
         }
         let strict = frames
             .last()
-            .is_some_and(|f| self.chunk(f.func_ref).strict_types);
+            // `strict_types` is about calls written in the file, not those the engine makes.
+            .is_some_and(|f| !f.is_scratch && self.chunk(f.func_ref).strict_types);
         let mut args = Vec::with_capacity(fixed + extra.len());
         let mut slots = Vec::with_capacity(fixed + extra.len());
         let all = regs.into_iter().chain(extra.into_iter().map(Some));

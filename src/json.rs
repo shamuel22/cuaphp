@@ -536,36 +536,6 @@ fn encode<S: Source>(
     Ok((out, encoder.error))
 }
 
-/// A heap on its own, without classes.
-struct Plain<'a>(&'a mut Heap);
-
-impl Source for Plain<'_> {
-    fn heap(&mut self) -> &mut Heap {
-        self.0
-    }
-
-    fn room(&mut self, _: usize) -> Result<(), Stop> {
-        Ok(())
-    }
-
-    fn open(&mut self, oid: ObjectId) -> Result<Open, Stop> {
-        Ok(Open::Properties(self.properties(oid)))
-    }
-
-    fn properties(&mut self, oid: ObjectId) -> Vec<(Vec<u8>, Value)> {
-        plain_properties(self.0, oid, &|_| true)
-    }
-}
-
-/// Encode an array of a heap that belongs to no VM. Fails for data JSON cannot represent.
-pub fn encode_array(id: ArrayId, heap: &mut Heap) -> Option<Vec<u8>> {
-    heap.retain_value(&Value::Array(id));
-    match encode(&mut Plain(heap), Value::Array(id), 0, 512) {
-        Ok((out, _)) => Some(out),
-        Err(_) => None,
-    }
-}
-
 struct Script<'a, 'b, 'c> {
     vm: &'a mut Vm,
     c: &'a mut Call<'b, 'c>,
@@ -630,13 +600,27 @@ impl Source for Script<'_, '_, '_> {
     }
 
     fn properties(&mut self, oid: ObjectId) -> Vec<(Vec<u8>, Value)> {
+        let view = self.vm.date_view(oid);
+        let object = self.vm.heap.object(oid);
+        let hidden: Vec<Vec<u8>> = match &view {
+            Some(_) => {
+                let state = |k: &&Vec<u8>| crate::date::is_state(object, k);
+                object.prop_order.iter().filter(state).cloned().collect()
+            }
+            None => Vec::new(),
+        };
         let name = normalize_class_name(&self.vm.heap.object(oid).class_name);
         let def = self.vm.classes.get(&name).cloned();
-        plain_properties(&mut self.vm.heap, oid, &|key| {
+        let mut out = plain_properties(&mut self.vm.heap, oid, &|key| {
+            if hidden.iter().any(|h| h == key) {
+                return false;
+            }
             let props = def.iter().flat_map(|d| &d.properties);
             let known = props.into_iter().find(|p| p.key == key);
             known.is_none_or(|p| p.visibility == Visibility::Public)
-        })
+        });
+        out.extend(view.into_iter().flatten());
+        out
     }
 }
 
@@ -690,11 +674,6 @@ fn decode(
         }
     }
     result
-}
-
-/// Decode a document into arrays, with default limits.
-pub fn decode_array(bytes: &[u8], heap: &mut Heap) -> Option<Value> {
-    decode(bytes, OBJECT_AS_ARRAY, 512, heap, &mut || true).ok()
 }
 
 impl Decoder<'_> {

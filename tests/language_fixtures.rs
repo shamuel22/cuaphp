@@ -139,3 +139,18 @@ fn filter_hash_zlib() {
 fn mbstring() {
     check("mbstring");
 }
+
+#[test]
+fn date() {
+    check("date");
+}
+
+#[test]
+fn syntax_and_streams() {
+    check("syntax_and_streams");
+}
+
+#[test]
+fn strict_callbacks() {
+    check("strict_callbacks");
+}

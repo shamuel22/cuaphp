@@ -14,25 +14,21 @@ use std::collections::btree_map::Entry;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::budget::{ExecutionBudget, LimitKind};
 use crate::capability::Capabilities;
-use crate::ext_hash::{os_random_bytes, to_hex};
 use crate::heap::{ArrayKey, Heap, PhpArray};
 use crate::host::{DiagnosticKind, Host};
 use crate::ini::IniSettings;
-use crate::json::{decode_array, encode_array};
 use crate::value::Value;
 use crate::vm::Vm;
 use crate::vm::startup::Startup;
-
-static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADER_COUNT: usize = 128;
@@ -123,11 +119,7 @@ pub struct HttpContext {
     /// Body bytes produced before the headers were sent.
     pub pending_body: Vec<u8>,
     pub session_dir: PathBuf,
-    pub session_id: Option<String>,
-    pub session_started: bool,
-    pub session_destroyed: bool,
-    /// Exclusive lock on the session, held until the request ends.
-    session_lock: Option<Arc<fs::File>>,
+    pub(crate) session: crate::ext_session::Session,
 }
 
 impl Default for HttpContext {
@@ -139,10 +131,7 @@ impl Default for HttpContext {
             is_web: false,
             pending_body: Vec::new(),
             session_dir: default_session_dir(),
-            session_id: None,
-            session_started: false,
-            session_destroyed: false,
-            session_lock: None,
+            session: crate::ext_session::Session::default(),
         }
     }
 }
@@ -209,126 +198,6 @@ impl HttpContext {
             self.headers.push((hname, hval));
         }
     }
-
-    /// Lock and read the session, creating it if the client sent no valid ID. `None` if the
-    /// operating system cannot provide an unpredictable ID or the lock.
-    pub fn load_session(&mut self, vm_heap: &mut crate::heap::Heap) -> Option<PhpArray> {
-        prepare_session_dir(&self.session_dir).ok()?;
-        // Strict session ID validation: only reuse an existing server-created 32-char hex session
-        // file to prevent session fixation.
-        let existing_valid = self
-            .session_id
-            .as_deref()
-            .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-            .filter(|s| session_file_path(&self.session_dir, s).is_file())
-            .map(ToOwned::to_owned);
-        let sid = match existing_valid {
-            Some(s) => s,
-            None => {
-                let rand_bytes = os_random_bytes(16).ok()?;
-                let generated = String::from_utf8_lossy(&to_hex(&rand_bytes)).into_owned();
-                self.session_id = Some(generated.clone());
-                self.add_header(
-                    &format!("Set-Cookie: PHPXSESSID={generated}; Path=/; HttpOnly"),
-                    false,
-                    None,
-                );
-                generated
-            }
-        };
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(self.session_dir.join(format!("sess_{sid}.lock")))
-            .ok()?;
-        lock.lock().ok()?;
-        self.session_lock = Some(Arc::new(lock));
-        let path = session_file_path(&self.session_dir, &sid);
-        if let Ok(bytes) = fs::read(&path)
-            && let Some(Value::Array(aid)) = decode_array(&bytes, vm_heap)
-        {
-            let arr = vm_heap.array(aid).clone();
-            for (_, v) in arr.raw_entries().iter().flatten() {
-                vm_heap.retain_value(v);
-            }
-            vm_heap.release_array(aid);
-            return Some(arr);
-        }
-        Some(PhpArray::new())
-    }
-
-    pub fn save_or_destroy_session(
-        &self,
-        session_arr: Option<&PhpArray>,
-        heap: &crate::heap::Heap,
-    ) {
-        if !self.session_started {
-            return;
-        }
-        let Some(sid) = &self.session_id else {
-            return;
-        };
-        let path = session_file_path(&self.session_dir, sid);
-        if self.session_destroyed {
-            let _ = fs::remove_file(&path);
-            return;
-        }
-        if let Some(arr) = session_arr {
-            if prepare_session_dir(&self.session_dir).is_err() {
-                return;
-            }
-            let mut temp_heap = crate::heap::Heap::new();
-            let aid = copy_array_to_heap(arr, heap, &mut temp_heap);
-            if let Some(json_bytes) = encode_array(aid, &mut temp_heap) {
-                let seq = SESSION_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-                let tmp = self.session_dir.join(format!("sess_{sid}_{seq}.tmp"));
-                let written = fs::OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .mode(0o600)
-                    .open(&tmp)
-                    .and_then(|mut f| f.write_all(&json_bytes));
-                if written.is_ok() {
-                    let _ = fs::rename(&tmp, &path);
-                }
-            }
-            temp_heap.release_array(aid);
-        }
-    }
-}
-
-fn copy_array_to_heap(
-    arr: &PhpArray,
-    src_heap: &crate::heap::Heap,
-    dst_heap: &mut crate::heap::Heap,
-) -> crate::heap::ArrayId {
-    let mut out = PhpArray::new();
-    for (k, v) in arr.raw_entries().iter().flatten() {
-        let cloned = match src_heap.deref_value(v) {
-            Value::Null | Value::Undefined => Value::Null,
-            Value::Bool(b) => Value::Bool(*b),
-            Value::Int(n) => Value::Int(*n),
-            Value::Float(f) => Value::Float(*f),
-            Value::Bytes(b) => Value::Bytes(b.clone()),
-            Value::Array(sub_id) => {
-                let sub = copy_array_to_heap(src_heap.array(*sub_id), src_heap, dst_heap);
-                Value::Array(sub)
-            }
-            other => Value::Bytes(other.to_echo_bytes(src_heap)),
-        };
-        out.insert(k.clone(), cloned);
-    }
-    dst_heap.alloc_array(out)
-}
-
-fn session_file_path(dir: &Path, sid: &str) -> PathBuf {
-    let safe: String = sid
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-        .collect();
-    dir.join(format!("sess_{safe}.json"))
 }
 
 /// Configuration for the Classic HTTP server.
@@ -722,9 +591,6 @@ fn populate_superglobals(vm: &mut Vm, req: Request, env: &RequestEnv, script: &P
     let form = is_form.then(|| String::from_utf8_lossy(&req.body).into_owned());
     let form = form.as_deref().unwrap_or("");
     let cookies = parse_cookies(header("cookie"));
-    if let Some(Value::Bytes(sid)) = cookies.get(&ArrayKey::Bytes(b"PHPXSESSID".to_vec())) {
-        vm.http_mut().session_id = Some(String::from_utf8_lossy(sid).into_owned());
-    }
 
     let text = |s: &str| Value::Bytes(s.as_bytes().to_vec());
     let mut server = PhpArray::new();

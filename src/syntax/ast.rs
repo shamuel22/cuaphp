@@ -66,6 +66,8 @@ pub enum StmtKind {
     },
     Break(Option<u32>),
     Continue(Option<u32>),
+    Goto(Vec<u8>),
+    Label(Vec<u8>),
     Unset(Vec<LValue>),
     Global(Vec<Name>),
     /// `static $x = init, $y;` inside a function body.

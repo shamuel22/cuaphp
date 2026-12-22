@@ -48,8 +48,6 @@ pub const LOADED_MODULES: &[(&str, &str, &str)] = &[
         "enabled",
         "DateTimeImmutable, DateTime, DateTimeZone, DateInterval",
     ),
-    ("dom", "enabled", "DOMDocument XML/HTML tree API"),
-    ("fileinfo", "enabled", "Magic-byte MIME detection (finfo_*)"),
     ("filter", "enabled", "filter_var validation & sanitization"),
     (
         "hash",
@@ -94,12 +92,6 @@ pub const LOADED_MODULES: &[(&str, &str, &str)] = &[
         "enabled",
         "Arrays, strings, math, streams, output buffering, HTTP helpers",
     ),
-    (
-        "tokenizer",
-        "enabled",
-        "token_get_all / token_name backed by PHPX lexer",
-    ),
-    ("xml", "enabled", "XML parser utilities"),
     (
         "zlib",
         "enabled",

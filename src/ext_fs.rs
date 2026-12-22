@@ -1,12 +1,12 @@
 //! Files and streams. Every host access goes through [`crate::capability::Capabilities`].
 
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
 use crate::capability::WriteMode;
-use crate::heap::PhpArray;
+use crate::heap::{ArrayKey, PhpArray};
 use crate::native::{Call, Fail, NativeDecl, NativeResult, array_value, string};
 use crate::value::Value;
 use crate::vm::Vm;
@@ -49,6 +49,24 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
         "stream_get_contents(mixed $stream, ?int $length = null, int $offset = -1)",
         stream_get_contents,
     ),
+    ("stream_get_meta_data(mixed $stream)", stream_get_meta_data),
+    (
+        "stream_get_line(mixed $stream, int $length, string $ending = \"\")",
+        stream_get_line,
+    ),
+    ("stream_isatty(mixed $stream)", stream_isatty),
+    ("stream_is_local(mixed $stream)", |vm, c| {
+        // Remote streams do not exist.
+        match &c.args[0] {
+            Value::Resource(_) => with_stream(vm, c, |_, _, _| Ok(Value::Bool(true))),
+            _ => Ok(Value::Bool(!c.text(0).contains("://"))),
+        }
+    }),
+    ("stream_supports_lock(mixed $stream)", |vm, c| {
+        with_stream(vm, c, |_, _, s| {
+            Ok(Value::Bool(matches!(s.backend, Backend::File(_))))
+        })
+    }),
     ("is_resource(mixed $value)", is_resource),
     ("get_resource_type(mixed $resource)", get_resource_type),
     ("get_resource_id(mixed $resource)", get_resource_id),
@@ -118,6 +136,9 @@ pub(crate) struct Stream {
     buf: Vec<u8>,
     pos: usize,
     eof: bool,
+    /// Name and mode it was opened with.
+    uri: String,
+    mode: String,
 }
 
 const READ_CHUNK: usize = 8192;
@@ -132,7 +153,19 @@ impl Stream {
             buf: Vec::new(),
             pos: 0,
             eof: false,
+            uri: String::new(),
+            mode: "r".to_string(),
         }
+    }
+
+    fn named(mut self, uri: &str, mode: &str) -> Self {
+        self.uri = uri.to_string();
+        self.mode = mode.to_string();
+        self
+    }
+
+    pub(crate) fn is_writable(&self) -> bool {
+        self.writable
     }
 
     /// Read more data; false at end of file.
@@ -433,7 +466,11 @@ fn fopen(vm: &mut Vm, c: &mut Call) -> NativeResult {
         _ => None,
     };
     let stream = if let Some((backend, readable)) = special {
-        Stream::new(backend, readable, true)
+        // Memory can be opened for reading only; it is then empty.
+        let writable = !readable || write_mode.is_some();
+        let mut s = Stream::new(backend, readable, writable);
+        s.append = readable && write_mode == Some(WriteMode::Append);
+        s
     } else if let Some(wm) = write_mode {
         if path.is_empty() {
             return Err(c.throw(vm, b"ValueError", "Path must not be empty"));
@@ -455,7 +492,122 @@ fn fopen(vm: &mut Vm, c: &mut Call) -> NativeResult {
             None => return Ok(Value::Bool(false)),
         }
     };
-    Ok(vm.add_stream(stream))
+    Ok(vm.add_stream(stream.named(&path, &c.text(1))))
+}
+
+fn stream_get_meta_data(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    with_stream(vm, c, |vm, _, s| {
+        let (mut wrapper, mut mode) = ("PHP", s.mode.clone());
+        let (kind, seekable) = match &s.backend {
+            Backend::File(f) => {
+                if !s.uri.starts_with("php://") {
+                    wrapper = "plainfile";
+                }
+                ("STDIO", f.metadata().is_ok_and(|m| m.is_file()))
+            }
+            Backend::Memory(_) => {
+                mode = match (s.writable, s.append) {
+                    (false, _) => "rb",
+                    (true, false) => "w+b",
+                    (true, true) => "a+b",
+                }
+                .to_string();
+                let kind = match s.uri.as_str() {
+                    "php://input" => "Input",
+                    "php://memory" => "MEMORY",
+                    _ => "TEMP",
+                };
+                (kind, true)
+            }
+            Backend::Output if s.uri == "php://output" => {
+                mode = "wb".to_string();
+                ("Output", false)
+            }
+            Backend::Output | Backend::Stderr => ("STDIO", false),
+            Backend::Dir(..) => {
+                wrapper = "plainfile";
+                ("dir", true)
+            }
+        };
+        let mut out = PhpArray::new();
+        let mut set = |k: &str, v| {
+            out.insert(ArrayKey::Bytes(k.into()), v);
+        };
+        if kind != "TEMP" {
+            set("timed_out", Value::Bool(false));
+            set("blocked", Value::Bool(true));
+            set("eof", Value::Bool(s.eof && s.available() == 0));
+        }
+        set("wrapper_type", string(wrapper));
+        set("stream_type", string(kind));
+        set("mode", string(mode));
+        set("unread_bytes", Value::Int(s.available() as i64));
+        set("seekable", Value::Bool(seekable));
+        if !s.uri.is_empty() {
+            set("uri", string(s.uri.as_str()));
+        }
+        Ok(array_value(vm, out))
+    })
+}
+
+fn stream_get_line(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let max = match c.int(1, 0) {
+        0 => usize::MAX,
+        n => match usize::try_from(n) {
+            Ok(n) => n,
+            Err(_) => {
+                let rule = "must be greater than or equal to 0";
+                return Err(c.value_error(vm, 1, "length", rule));
+            }
+        },
+    };
+    let end = c.bytes(2).to_vec();
+    with_stream(vm, c, |vm, c, s| {
+        if !s.readable {
+            return not_readable(vm, c);
+        }
+        let mut scanned: usize = 0;
+        loop {
+            let window = &s.buf[s.pos..];
+            if !end.is_empty() {
+                // The delimiter may have arrived in two pieces.
+                let from = scanned.saturating_sub(end.len() - 1);
+                let found = window[from..]
+                    .windows(end.len())
+                    .position(|w| w == end.as_slice());
+                if let Some(i) = found.map(|i| from + i).filter(|i| *i <= max) {
+                    let line = s.take(i);
+                    s.take(end.len());
+                    return Ok(Value::Bytes(line));
+                }
+            }
+            scanned = window.len();
+            if scanned >= max {
+                return Ok(Value::Bytes(s.take(max)));
+            }
+            vm.reserve_memory(c.frames, scanned)?;
+            if !matches!(s.fill(), Ok(true)) {
+                let rest = s.take(max);
+                let done = rest.is_empty();
+                return Ok(if done {
+                    Value::Bool(false)
+                } else {
+                    Value::Bytes(rest)
+                });
+            }
+        }
+    })
+}
+
+fn stream_isatty(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    with_stream(vm, c, |_, _, s| {
+        Ok(Value::Bool(match &s.backend {
+            Backend::File(f) => f.is_terminal(),
+            Backend::Output if s.uri != "php://output" => io::stdout().is_terminal(),
+            Backend::Stderr => io::stderr().is_terminal(),
+            _ => false,
+        }))
+    })
 }
 
 impl Vm {
@@ -477,9 +629,15 @@ impl Vm {
         let stdin = stdin
             .unwrap_or_else(|_| Stream::new(Backend::Memory(io::Cursor::default()), true, false));
         for (name, s) in [
-            ("STDIN", stdin),
-            ("STDOUT", Stream::new(Backend::Output, false, true)),
-            ("STDERR", Stream::new(Backend::Stderr, false, true)),
+            ("STDIN", stdin.named("php://stdin", "r")),
+            (
+                "STDOUT",
+                Stream::new(Backend::Output, false, true).named("php://stdout", "wb"),
+            ),
+            (
+                "STDERR",
+                Stream::new(Backend::Stderr, false, true).named("php://stderr", "wb"),
+            ),
         ] {
             let v = self.add_stream(s);
             self.constants.insert(name.into(), v);
@@ -517,7 +675,7 @@ pub(crate) fn with_stream<T>(
     };
     let Some(mut s) = vm.streams.remove(&id) else {
         let msg = format!(
-            "{}(): supplied resource is not a valid stream resource",
+            "{}(): Argument #1 ($stream) must be an open stream resource",
             c.name
         );
         return Err(c.throw(vm, b"TypeError", msg));

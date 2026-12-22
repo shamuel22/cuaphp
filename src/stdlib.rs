@@ -31,12 +31,6 @@ impl Vm {
     ) -> Result<Option<BuiltinOutcome>, Diagnostic> {
         let key = normalize_class_name(class_name);
         self.check_trial_object(&key)?;
-        if let Some(res) = self.construct_date_object(&key, spec, frames, unit_id, line) {
-            return Ok(Some(res));
-        }
-        if let Some(res) = self.construct_dom_object(&key) {
-            return Ok(Some(res));
-        }
         match key.as_str() {
             "pdo" => {
                 let out = self.construct_pdo(spec, frames, unit_id, line);
@@ -141,12 +135,6 @@ impl Vm {
         line: Option<u32>,
     ) -> Result<Option<BuiltinOutcome>, Diagnostic> {
         let ckey = normalize_class_name(cname);
-        if let Some(res) = self.call_date_object_method(oid, &ckey, mlower, spec, frames) {
-            return Ok(Some(res));
-        }
-        if let Some(res) = self.call_dom_object_method(oid, &ckey, mlower, spec, frames) {
-            return Ok(Some(res));
-        }
         match ckey.as_str() {
             "pdo" => {
                 let out = self.call_pdo_method(oid, mlower, spec, frames, host, unit_id, line);
@@ -493,34 +481,34 @@ impl Vm {
                     &cdef.name,
                 )?))
             }
+            b"newinstancewithoutconstructor" => {
+                let (_, made) = self.instantiate_bare(&cdef.name, frames, host)?;
+                Ok(BuiltinOutcome::Value(Value::Object(made)))
+            }
             b"newinstance" | b"newinstanceargs" => {
                 let mut args = Vec::new();
                 if mlower == b"newinstanceargs" {
-                    if let Some(first) = spec.args.first() {
-                        let av = self.read_deref(frames, first.reg);
-                        if let Value::Array(aid) = av {
-                            let entries: Vec<Value> = self
-                                .heap
-                                .array(aid)
-                                .raw_entries()
-                                .iter()
-                                .flatten()
-                                .map(|(_, v)| v.clone())
-                                .collect();
-                            for ev in entries {
-                                args.push(self.heap.clone_deref(&ev));
-                            }
-                            self.heap.release_array(aid);
-                        } else {
-                            self.heap.release_value(&av);
+                    let list = spec.args.first().map(|a| self.read_deref(frames, a.reg));
+                    if let Some(Value::Array(aid)) = list {
+                        for (key, v) in self.heap.array(aid).raw_entries().to_vec().iter().flatten()
+                        {
+                            // String keys name parameters.
+                            let name = match key {
+                                ArrayKey::Bytes(name) => Some(name.clone()),
+                                ArrayKey::Int(_) => None,
+                            };
+                            args.push((name, self.heap.clone_deref(v)));
                         }
+                    }
+                    if let Some(list) = list {
+                        self.heap.release_value(&list);
                     }
                 } else {
                     for a in &spec.args {
-                        args.push(self.read_deref(frames, a.reg));
+                        args.push((None, self.read_deref(frames, a.reg)));
                     }
                 }
-                let inst = self.instantiate_class_with_values(&cdef.name, args, frames, host)?;
+                let inst = self.instantiate_named(&cdef.name, args, frames, host)?;
                 Ok(BuiltinOutcome::Value(inst))
             }
             _ => Ok(BuiltinOutcome::Undefined),
@@ -943,9 +931,6 @@ impl Vm {
         unit_id: UnitId,
         line: Option<u32>,
     ) -> Result<Option<BuiltinOutcome>, Diagnostic> {
-        if let Some(res) = self.try_invoke_date_builtin(lower, spec, frames) {
-            return Ok(Some(res));
-        }
         if let Some(res) = self.try_invoke_text_and_misc_builtin(lower, spec, frames, host)? {
             return Ok(Some(res));
         }
@@ -1036,12 +1021,6 @@ impl Vm {
                     .is_some_and(|c| c.kind == ClassKind::Enum);
                 Ok(Some(BuiltinOutcome::Value(Value::Bool(found))))
             }
-            b"function_exists" => {
-                let fname = self.arg_bytes(spec, frames, 0);
-                let lower: Vec<u8> = fname.iter().map(u8::to_ascii_lowercase).collect();
-                let found = self.user_function(&lower).is_some() || is_builtin_function(&lower);
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(found))))
-            }
             b"is_object" => Ok(Some(BuiltinOutcome::Value(Value::Bool(
                 spec.args.first().is_some_and(|x| {
                     matches!(
@@ -1107,9 +1086,6 @@ impl Vm {
                     ty.as_bytes().to_vec(),
                 ))))
             }
-            b"phpversion" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
-                b"8.5.14".to_vec(),
-            )))),
             b"phpinfo" => {
                 let flags = spec.args.first().map_or(crate::phpinfo::INFO_ALL, |a| {
                     frames.last().unwrap().regs[a.reg.0 as usize].to_int(&self.heap)
@@ -1124,12 +1100,6 @@ impl Vm {
                     .cloned()
                     .unwrap_or_else(|| Value::Bytes(b"cli".to_vec())),
             ))),
-            b"time" => {
-                let secs = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs() as i64);
-                Ok(Some(BuiltinOutcome::Value(Value::Int(secs))))
-            }
             b"extension_loaded" => {
                 let ext = self.arg_string(spec, frames, 0).to_ascii_lowercase();
                 let loaded =
@@ -1177,7 +1147,22 @@ impl Vm {
                 }
                 Ok(Some(BuiltinOutcome::Value(Value::Int(prev))))
             }
-            b"setcookie" => Ok(Some(self.set_cookie(spec, frames, host, unit_id, line))),
+            b"setcookie" => Ok(Some(self.set_cookie(
+                spec,
+                frames,
+                host,
+                unit_id,
+                line,
+                "setcookie",
+            ))),
+            b"setrawcookie" => Ok(Some(self.set_cookie(
+                spec,
+                frames,
+                host,
+                unit_id,
+                line,
+                "setrawcookie",
+            ))),
             b"headers_sent" => Ok(Some(BuiltinOutcome::Value(Value::Bool(
                 self.http.headers_sent,
             )))),
@@ -1189,36 +1174,6 @@ impl Vm {
                 Ok(Some(BuiltinOutcome::Value(Value::Array(
                     self.heap.alloc_array(arr),
                 ))))
-            }
-            b"session_start" => {
-                if !self.http.session_started {
-                    let Some(loaded) = self.http.load_session(&mut self.heap) else {
-                        return Ok(Some(BuiltinOutcome::Value(Value::Bool(false))));
-                    };
-                    self.http.session_started = true;
-                    self.http.session_destroyed = false;
-                    self.set_superglobal_array(b"_SESSION", loaded);
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(true))))
-            }
-            b"session_id" => {
-                let prev = self.http.session_id.clone().unwrap_or_default();
-                if let Some(first) = spec.args.first() {
-                    let s = String::from_utf8_lossy(
-                        &frames.last().unwrap().regs[first.reg.0 as usize]
-                            .to_echo_bytes(&self.heap),
-                    )
-                    .into_owned();
-                    if !s.is_empty() {
-                        self.http.session_id = Some(s);
-                    }
-                }
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(prev.into_bytes()))))
-            }
-            b"session_destroy" => {
-                self.http.session_destroyed = true;
-                self.set_superglobal_array(b"_SESSION", PhpArray::new());
-                Ok(Some(BuiltinOutcome::Value(Value::Bool(true))))
             }
             b"zend_version" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
                 format!("phpx-{}", env!("CARGO_PKG_VERSION")).into_bytes(),
@@ -1262,6 +1217,7 @@ impl Vm {
         host: &mut dyn Host,
         unit_id: UnitId,
         line: Option<u32>,
+        function: &str,
     ) -> BuiltinOutcome {
         const PARAMS: [&[u8]; 7] = [
             b"name",
@@ -1292,7 +1248,7 @@ impl Vm {
             slots[idx] = Some(self.heap.deref_value(reg).clone());
         }
 
-        match self.build_cookie(&slots) {
+        match self.build_cookie(&slots, function == "setrawcookie") {
             Ok(cookie) => {
                 if cookie.contains('\0') {
                     let msg = "Header may not contain NUL bytes".to_string();
@@ -1310,14 +1266,18 @@ impl Vm {
             }
             Err((class, msg)) => BuiltinOutcome::Throw(self.alloc_exc(
                 class,
-                format!("setcookie(): {msg}"),
+                format!("{function}(): {msg}"),
                 unit_id,
                 line,
             )),
         }
     }
 
-    fn build_cookie(&self, slots: &[Option<Value>; 7]) -> Result<String, (&'static [u8], String)> {
+    fn build_cookie(
+        &self,
+        slots: &[Option<Value>; 7],
+        raw: bool,
+    ) -> Result<String, (&'static [u8], String)> {
         const FORBIDDEN: &str =
             r#"cannot contain ",", ";", " ", "\t", "\r", "\n", "\013", or "\014""#;
         let is_forbidden =
@@ -1394,14 +1354,21 @@ impl Vm {
             ));
         }
 
-        let http_date =
-            |ts: i64| crate::ext_date::format_php_date("D, d M Y H:i:s \\G\\M\\T", ts, 0);
+        let http_date = |ts: i64| crate::date::utc_date("D, d M Y H:i:s \\G\\M\\T", ts);
         let mut cookie = format!("{name}=");
         if value.is_empty() {
             // An empty value deletes the cookie.
             cookie.push_str(&format!("deleted; expires={}; Max-Age=0", http_date(1)));
         } else {
-            cookie.push_str(&url_encode(value.as_bytes()));
+            if raw {
+                if value.contains(is_forbidden) {
+                    let msg = format!("Argument #2 ($value) {FORBIDDEN}");
+                    return Err(value_error(msg));
+                }
+                cookie.push_str(&value);
+            } else {
+                cookie.push_str(&url_encode(value.as_bytes()));
+            }
             if expires > 0 {
                 // 9999-12-31T23:59:59Z
                 if expires > 253_402_300_799 {
@@ -1409,7 +1376,7 @@ impl Vm {
                         "\"expires\" option cannot have a year greater than 9999".into(),
                     ));
                 }
-                let max_age = (expires - crate::ext_date::now_unix_secs()).max(0);
+                let max_age = (expires - crate::date::now_unix_secs()).max(0);
                 cookie.push_str(&format!(
                     "; expires={}; Max-Age={max_age}",
                     http_date(expires)
@@ -1458,23 +1425,17 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "call_user_func_array(callable $callback, array $args)",
     "class_alias(string $class, string $alias, bool $autoload = ?)",
     "class_exists(string $class, bool $autoload = ?)",
-    "date(string $format, ?int $timestamp = ?)",
-    "date_default_timezone_get()",
-    "date_default_timezone_set(string $timezoneId)",
     "defined(string $constant_name)",
     "enum_exists(string $enum, bool $autoload = ?)",
     "extension_loaded(string $extension)",
-    "function_exists(string $function)",
     "gc_collect_cycles()",
     "get_class(object $object = ?)",
     "get_loaded_extensions(bool $zend_extensions = ?)",
     "getcwd()",
     "gettype(mixed $value)",
-    "gmdate(string $format, ?int $timestamp = ?)",
     "header(string $header, bool $replace = ?, int $response_code = ?)",
     "headers_list()",
     "headers_sent(mixed &$filename = ?, mixed &$line = ?)",
-    "hrtime(bool $as_number = ?)",
     "http_response_code(int $response_code = ?)",
     "interface_exists(string $interface, bool $autoload = ?)",
     "is_array(mixed $value)",
@@ -1485,18 +1446,11 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "is_numeric(mixed $value)",
     "is_object(mixed $value)",
     "is_string(mixed $value)",
-    "microtime(bool $as_float = ?)",
-    "mime_content_type(mixed $filename)",
-    "mktime(int $hour, ?int $minute = ?, ?int $second = ?, ?int $month = ?, ?int $day = ?, ?int $year = ?)",
     "php_sapi_name()",
-    "php_uname(string $mode = ?)",
     "phpinfo(int $flags = ?)",
-    "phpversion(?string $extension = ?)",
     "register_shutdown_function(callable $callback, mixed ...$args)",
-    "session_destroy()",
-    "session_id(?string $id = ?)",
-    "session_start(array $options = ?)",
     "setcookie(string $name, string $value = ?, array|int $expires_or_options = ?, string $path = ?, string $domain = ?, bool $secure = ?, bool $httponly = ?)",
+    "setrawcookie(string $name, string $value = ?, array|int $expires_or_options = ?, string $path = ?, string $domain = ?, bool $secure = ?, bool $httponly = ?)",
     "spl_object_hash(object $object)",
     "spl_object_id(object $object)",
     "str_contains(string $haystack, string $needle)",
@@ -1504,12 +1458,8 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "str_starts_with(string $haystack, string $needle)",
     "strlen(string $string)",
     "strtolower(string $string)",
-    "strtotime(string $datetime, ?int $baseTimestamp = ?)",
     "strtoupper(string $string)",
     "sys_get_temp_dir()",
-    "time()",
-    "token_get_all(string $code, int $flags = ?)",
-    "token_name(int $id)",
     "zend_version()",
 ];
 

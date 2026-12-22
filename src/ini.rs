@@ -47,8 +47,24 @@ const DIRECTIVES: &[(&str, &str, Scope)] = &[
     ("post_max_size", "16M", Scope::System),
     ("precision", "14", Scope::Fixed),
     ("serialize_precision", "-1", Scope::Fixed),
-    ("session.name", "PHPXSESSID", Scope::Fixed),
+    ("session.cache_expire", "180", Scope::All),
+    ("session.cache_limiter", "nocache", Scope::All),
+    ("session.cookie_domain", "", Scope::All),
+    ("session.cookie_httponly", "1", Scope::All),
+    ("session.cookie_lifetime", "0", Scope::All),
+    ("session.cookie_partitioned", "0", Scope::All),
+    ("session.cookie_path", "/", Scope::All),
+    ("session.cookie_samesite", "", Scope::All),
+    ("session.cookie_secure", "0", Scope::All),
+    ("session.gc_divisor", "100", Scope::All),
+    ("session.gc_maxlifetime", "1440", Scope::All),
+    ("session.gc_probability", "1", Scope::All),
+    ("session.name", "PHPXSESSID", Scope::All),
     ("session.save_handler", "files", Scope::Fixed),
+    ("session.use_cookies", "1", Scope::Fixed),
+    ("session.use_only_cookies", "1", Scope::Fixed),
+    ("session.use_strict_mode", "1", Scope::Fixed),
+    ("session.use_trans_sid", "0", Scope::Fixed),
     ("short_open_tag", "0", Scope::Fixed),
     ("zend.assertions", "-1", Scope::Fixed),
 ];
@@ -78,6 +94,9 @@ impl IniSettings {
         if *scope == Scope::Fixed {
             return value == *default;
         }
+        if !is_acceptable(key, &value) {
+            return false;
+        }
         self.configured.insert(key, value);
         true
     }
@@ -97,6 +116,9 @@ impl IniSettings {
         let old = self.get(name)?.to_string();
         let (key, _, scope) = directive(name)?;
         let value = normalize(key, value);
+        if !is_acceptable(key, &value) {
+            return None;
+        }
         match scope {
             Scope::All => {
                 self.overrides.insert(key, value);
@@ -135,6 +157,11 @@ impl IniSettings {
             .map(Duration::from_secs)
     }
 
+    /// A directive that holds a number.
+    pub fn number(&self, name: &str) -> i64 {
+        self.get(name).map_or(0, parse_quantity)
+    }
+
     pub fn error_reporting(&self) -> i64 {
         parse_quantity(self.get("error_reporting").unwrap_or("30719"))
     }
@@ -155,6 +182,23 @@ pub enum DisplayErrors {
     /// PHPX default: diagnostics never mix with program output.
     Stderr,
     Stdout,
+}
+
+/// Whether PHP allows the value.
+fn is_acceptable(key: &str, value: &str) -> bool {
+    match key {
+        "date.timezone" => crate::date::is_identifier(value),
+        "session.name" => {
+            value.parse::<f64>().is_err()
+                && !value.is_empty()
+                && !value.contains(|c| "=,;.[ \t\r\n\x0b\x0c\0".contains(c))
+        }
+        // They become part of a header.
+        "session.cookie_path" | "session.cookie_domain" | "session.cookie_samesite" => {
+            !value.contains(|c| ",; \t\r\n\x0b\x0c\0".contains(c))
+        }
+        _ => true,
+    }
 }
 
 fn normalize(key: &str, value: &str) -> String {

@@ -330,3 +330,34 @@ fn deeply_nested_source_is_rejected_or_compiled() {
         ));
     }
 }
+
+#[test]
+fn long_dates_and_sessions_are_bounded() {
+    check(&[
+        (
+            "var_dump(strtotime(str_repeat(\"\\x01\", 1 << 21)));",
+            "bool(false)",
+        ),
+        (
+            "var_dump(strtotime(str_repeat('-', 1 << 17)));",
+            "bool(false)",
+        ),
+        (
+            "echo date_parse(str_repeat('(', 1 << 20))['error_count'] > 0 ? 'refused' : 'read';",
+            "refused",
+        ),
+        (
+            "var_dump(@DateTime::createFromFormat(str_repeat('Y', 1 << 20), str_repeat('1', 1 << 20)));",
+            "bool(false)",
+        ),
+        ("echo strlen(date(str_repeat('c', 1 << 21)));", MEMORY),
+        (
+            "ob_start(); session_save_path(sys_get_temp_dir() . '/phpx_rc_' . getmypid()); session_start();
+             $a = []; for ($i = 0; $i < 5000; $i++) $a = [$a]; $_SESSION['a'] = $a;
+             try { session_write_close(); } catch (Error $e) { echo $e->getMessage(); }
+             session_start(); var_dump(session_decode('a|' . str_repeat('a:1:{i:0;', 100000)));
+             rmdir(session_save_path());",
+            "Maximum nesting level of serialize() reachedbool(false)",
+        ),
+    ]);
+}

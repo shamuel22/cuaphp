@@ -1,0 +1,18 @@
+array(1) {
+  [0]=>
+  int(2)
+}
+array(1) {
+  ["a"]=>
+  string(1) "5"
+}
+array(1) {
+  [0]=>
+  int(2)
+}
+array(1) {
+  [0]=>
+  string(1) "1"
+}
+strlen(): Argument #1 ($string) must be of type string, int given
+f(): Argument #1 ($s) must be of type string, int given, cal

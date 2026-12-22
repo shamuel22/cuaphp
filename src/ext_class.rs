@@ -191,7 +191,15 @@ fn get_object_vars(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let object = vm.heap.object(oid).clone();
     let class = vm.class_def(&object.class_name).cloned();
     let mut out = PhpArray::new();
+    // PHP shows no properties of dates and zones here, unlike in a cast.
+    let view = vm.date_view(oid).map(|v| match &v[..] {
+        [(name, _), ..] if name == b"from_string" => v,
+        _ => Vec::new(),
+    });
     for key in &object.prop_order {
+        if view.is_some() && crate::date::is_state(&object, key) {
+            continue;
+        }
         let Some(v) = object
             .props
             .get(key)
@@ -209,6 +217,9 @@ fn get_object_vars(vm: &mut Vm, c: &mut Call) -> NativeResult {
         };
         let v = crate::ext_array::keep(vm, v);
         out.insert(ArrayKey::from_value(&Value::Bytes(name)), v);
+    }
+    for (name, v) in view.into_iter().flatten() {
+        out.insert(ArrayKey::Bytes(name), v);
     }
     Ok(array_value(vm, out))
 }

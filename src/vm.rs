@@ -158,7 +158,7 @@ pub(crate) struct CallFrame {
     /// Number of arguments passed.
     pub(crate) passed: usize,
     /// Holds the arguments of a built-in called from native code, in its first registers.
-    is_scratch: bool,
+    pub(crate) is_scratch: bool,
     /// The built-in a scratch frame is for.
     native_name: Option<Vec<u8>>,
     /// `Vm::suppress_depth` at frame entry, restored on every exit and exception landing.
@@ -276,6 +276,7 @@ pub struct Vm {
     pub(crate) next_stream_id: i64,
     pub(crate) last_json_error: i64,
     pub(crate) mb: crate::ext_mbstring::Settings,
+    pub(crate) date_problems: Option<crate::date::Problems>,
     pub(crate) raw_request_body: Vec<u8>,
     pub(crate) pdo: PdoRegistry,
     pub(crate) http: HttpContext,
@@ -403,6 +404,7 @@ impl Vm {
             next_stream_id: 1,
             last_json_error: 0,
             mb: crate::ext_mbstring::Settings::default(),
+            date_problems: None,
             raw_request_body: Vec::new(),
             pdo: PdoRegistry::default(),
             http: HttpContext::default(),
@@ -462,7 +464,10 @@ impl Vm {
     pub fn set_ini(&mut self, ini: IniSettings) {
         self.budget.memory_limit = ini.memory_limit();
         self.budget.cpu_time = ini.max_execution_time();
-        if let Some(tz) = ini.get("date.timezone").filter(|tz| *tz != "UTC") {
+        if let Some(tz) = ini
+            .get("date.timezone")
+            .filter(|tz| crate::date::is_identifier(tz))
+        {
             self.default_timezone = tz.to_string();
         }
         self.ini = ini;
@@ -956,6 +961,23 @@ impl Vm {
         Ok(unit)
     }
 
+    /// Report what the compiler found questionable in a file.
+    fn report_deprecations(&mut self, unit: UnitId, host: &mut dyn Host) {
+        let program = Arc::clone(&self.units[unit.0]);
+        if program.source_path.is_none() {
+            return;
+        }
+        for (line, message) in &program.deprecations {
+            let error = PhpError {
+                level: E_DEPRECATED,
+                message: String::from_utf8_lossy(message).into_owned(),
+                file: program.source_path.clone(),
+                line: *line,
+            };
+            self.report_error(host, error);
+        }
+    }
+
     fn declare_function(&mut self, func: FuncRef) -> Result<(), Diagnostic> {
         let chunk = self.chunk(func);
         let lower = chunk.name.to_ascii_lowercase();
@@ -1044,6 +1066,7 @@ impl Vm {
             Ok(unit) => unit,
             Err(diag) => return self.shutdown(&mut Vec::new(), Err(diag), host),
         };
+        self.report_deprecations(entry_unit, host);
         self.load_preloaded_units();
         let entry_ref = FuncRef {
             unit: entry_unit,
@@ -1120,6 +1143,14 @@ impl Vm {
                 break;
             }
         }
+        // Before the objects of the script go, as the session may hold some.
+        if self.http.session.active {
+            let close = Value::Bytes(b"session_write_close".to_vec());
+            let outcome = self
+                .invoke_callable_returning_value(frames, close, Vec::new(), host)
+                .map(|v| self.heap.release_value(&v));
+            self.note_shutdown_outcome(&mut result, outcome, host);
+        }
         // Flush any remaining active output buffers to host.
         while !self.ob_stack.is_empty() {
             let outcome = self.empty_buffer(frames, host, true, true);
@@ -1139,11 +1170,6 @@ impl Vm {
             self.release_frame(frame);
             let outcome = self.process_finalizers(frames, host);
             self.note_shutdown_outcome(&mut result, outcome, host);
-        }
-        // Persist active HTTP session before releasing superglobals.
-        if self.http.session_started {
-            let sess_arr = self.read_superglobal_array(b"_SESSION");
-            self.http.save_or_destroy_session(sess_arr, &self.heap);
         }
         for cb in std::mem::take(&mut self.autoloaders) {
             self.heap.release_value(&cb);
@@ -4618,25 +4644,13 @@ impl Vm {
         })
     }
 
-    pub(crate) fn instantiate_class_with_values(
+    /// Create an object without running its constructor.
+    pub(crate) fn instantiate_bare(
         &mut self,
         class_name: &[u8],
-        args: Vec<Value>,
         frames: &mut Vec<CallFrame>,
         host: &mut dyn Host,
-    ) -> Result<Value, Diagnostic> {
-        let args = args.into_iter().map(|v| (None, v)).collect();
-        self.instantiate_named(class_name, args, frames, host)
-    }
-
-    /// Create an object, with arguments that may be named.
-    pub(crate) fn instantiate_named(
-        &mut self,
-        class_name: &[u8],
-        args: Vec<(Option<Vec<u8>>, Value)>,
-        frames: &mut Vec<CallFrame>,
-        host: &mut dyn Host,
-    ) -> Result<Value, Diagnostic> {
+    ) -> Result<(Arc<ClassDef>, ObjectId), Diagnostic> {
         let key = normalize_class_name(class_name);
         let refusal = match self.classes.get(&key) {
             None => Some(format!(
@@ -4651,18 +4665,32 @@ impl Vm {
             }),
         };
         if let Some(msg) = refusal {
-            self.release_all(args.into_iter().map(|(_, v)| v));
             return Err(self.raise_error(frames, b"Error", msg));
         }
         let cdef = Arc::clone(&self.classes[&key]);
-        if let Err(diag) = self.resolve_class_thunks(frames, &cdef, host) {
-            self.release_all(args.into_iter().map(|(_, v)| v));
-            return Err(diag);
-        }
+        self.resolve_class_thunks(frames, &cdef, host)?;
         let oid = self.allocate_instance(&cdef);
         if cdef.is_throwable {
             self.locate_throwable(frames, oid);
         }
+        Ok((cdef, oid))
+    }
+
+    /// Create an object, with arguments that may be named.
+    pub(crate) fn instantiate_named(
+        &mut self,
+        class_name: &[u8],
+        args: Vec<(Option<Vec<u8>>, Value)>,
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
+    ) -> Result<Value, Diagnostic> {
+        let (cdef, oid) = match self.instantiate_bare(class_name, frames, host) {
+            Ok(made) => made,
+            Err(diag) => {
+                self.release_all(args.into_iter().map(|(_, v)| v));
+                return Err(diag);
+            }
+        };
         let Some(ctor) = cdef.methods.get(b"__construct".as_slice()) else {
             self.release_all(args.into_iter().map(|(_, v)| v));
             return Ok(Value::Object(oid));
@@ -4882,9 +4910,6 @@ impl Vm {
     fn builtin_class_const(&self, class: &[u8], name: &[u8]) -> Option<Value> {
         match normalize_class_name(class).as_str() {
             "pdo" => self.pdo_class_const(name),
-            "datetime" | "datetimeimmutable" | "datetimeinterface" => {
-                crate::ext_date::date_format_const(name)
-            }
             _ => None,
         }
     }
@@ -5397,6 +5422,7 @@ impl Vm {
         host: &mut dyn Host,
     ) -> Result<(), Diagnostic> {
         let new_unit = self.load_unit(prog)?;
+        self.report_deprecations(new_unit, host);
         let new_ref = FuncRef {
             unit: new_unit,
             func: FuncId(0),
@@ -5642,7 +5668,11 @@ impl Vm {
         let object = self.heap.object(oid).clone();
         let class = self.class_def(&object.class_name).cloned();
         let mut arr = PhpArray::new();
+        let view = self.date_view(oid);
         for key in &object.prop_order {
+            if view.is_some() && crate::date::is_state(&object, key) {
+                continue;
+            }
             let Some(value) = object.props.get(key) else {
                 continue;
             };
@@ -5664,7 +5694,21 @@ impl Vm {
             let value = self.heap.clone_deref(value);
             arr.insert(ArrayKey::from_value(&Value::Bytes(name)), value);
         }
+        for (name, value) in view.into_iter().flatten() {
+            arr.insert(ArrayKey::Bytes(name), value);
+        }
         arr
+    }
+
+    /// What PHP shows of a date object in place of its private state.
+    pub(crate) fn date_view(&self, oid: ObjectId) -> Option<Vec<(Vec<u8>, Value)>> {
+        let class = &self.heap.object(oid).class_name;
+        let is_date = [&b"DateTimeInterface"[..], b"DateTimeZone", b"DateInterval"]
+            .iter()
+            .any(|c| self.class_is_instance_of(class, c));
+        is_date
+            .then(|| crate::date::view(self.heap.object(oid)))
+            .flatten()
     }
 
     /// Array of references to the properties of an object visible from the current scope.
@@ -6905,7 +6949,6 @@ pub(crate) fn uninstantiable_kind(kind: ClassKind) -> Option<&'static str> {
 fn builtin_class_ancestors(class: &str) -> &'static [&'static str] {
     match class {
         "generator" => &["iterator", "traversable"],
-        "datetime" | "datetimeimmutable" => &["datetimeinterface"],
         "pdostatement" => &["iteratoraggregate", "traversable"],
         "reflectionclass" | "reflectionparameter" | "reflectionproperty" => {
             &["reflector", "stringable"]
@@ -6913,7 +6956,6 @@ fn builtin_class_ancestors(class: &str) -> &'static [&'static str] {
         "reflectionmethod" => &["reflectionfunctionabstract", "reflector", "stringable"],
         "reflectionnamedtype" => &["reflectiontype", "stringable"],
         "reflectionattribute" => &["reflector"],
-        "domdocument" | "domelement" => &["domnode"],
         _ => &[],
     }
 }
@@ -6924,13 +6966,7 @@ pub(crate) fn is_builtin_class(name: &[u8]) -> bool {
         || crate::prelude::file_of(&key).is_some()
         || matches!(
             key.as_str(),
-            "pdo"
-                | "stdclass"
-                | "closure"
-                | "weakreference"
-                | "datetimeinterface"
-                | "datetimezone"
-                | "dateinterval"
+            "pdo" | "stdclass" | "closure" | "weakreference"
         )
 }
 

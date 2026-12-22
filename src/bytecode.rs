@@ -957,6 +957,8 @@ pub struct Program {
     pub hoisted_classes: Vec<u32>,
     /// `__COMPILER_HALT_OFFSET__`.
     pub halt_offset: Option<usize>,
+    /// What compiling the file warned about, with lines. Reported each time it is loaded.
+    pub deprecations: Vec<(u32, Vec<u8>)>,
 }
 
 /// Bytecode verification failure.

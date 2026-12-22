@@ -139,6 +139,7 @@ struct Rlimit {
     max: u64,
 }
 
+const CLOCK_MONOTONIC: c_int = 1;
 const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
 const RLIMIT_NOFILE: c_int = 7;
 const RLIMIT_AS: c_int = 9;
@@ -161,14 +162,23 @@ unsafe extern "C" {
 
 // --- Clocks ---
 
+/// Time since an arbitrary fixed point, unaffected by changes of the system clock.
+pub fn monotonic_time() -> Duration {
+    read_clock(CLOCK_MONOTONIC)
+}
+
 /// CPU time consumed by the calling thread.
 pub fn thread_cpu_time() -> Duration {
+    read_clock(CLOCK_THREAD_CPUTIME_ID)
+}
+
+fn read_clock(clock: c_int) -> Duration {
     let mut ts = Timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `ts` is a valid, writable `timespec` for the duration of the call.
-    let rc = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut ts) };
+    let rc = unsafe { clock_gettime(clock, &mut ts) };
     if rc != 0 {
         return Duration::ZERO;
     }

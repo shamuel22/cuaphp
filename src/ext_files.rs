@@ -19,6 +19,12 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
     ("lstat(string $filename)", |vm, c| stat(vm, c, false)),
     ("fstat(mixed $stream)", |vm, c| with_stream(vm, c, |vm, _, s| Ok(match &s.backend {
         Backend::File(f) => f.metadata().map_or(Value::Bool(false), |m| stat_array(vm, &m)),
+        // What PHP reports for memory streams.
+        Backend::Memory(m) => {
+            let mode = if s.is_writable() { 0o100666 } else { 0o100444 };
+            let size = m.get_ref().len() as i64;
+            stat_fields(vm, [12, 0, mode, 1, 0, 0, -1, size, 0, 0, 0, -1, -1])
+        }
         _ => Value::Bool(false),
     }))),
     ("fileperms(string $filename)", |vm, c| property(vm, c, |m| i64::from(m.mode()))),
@@ -133,25 +139,33 @@ fn plain_change(
 
 fn stat_array(vm: &mut Vm, m: &fs::Metadata) -> Value {
     let fields = [
-        ("dev", m.dev() as i64),
-        ("ino", m.ino() as i64),
-        ("mode", i64::from(m.mode())),
-        ("nlink", m.nlink() as i64),
-        ("uid", i64::from(m.uid())),
-        ("gid", i64::from(m.gid())),
-        ("rdev", m.rdev() as i64),
-        ("size", m.size() as i64),
-        ("atime", m.atime()),
-        ("mtime", m.mtime()),
-        ("ctime", m.ctime()),
-        ("blksize", m.blksize() as i64),
-        ("blocks", m.blocks() as i64),
+        m.dev() as i64,
+        m.ino() as i64,
+        i64::from(m.mode()),
+        m.nlink() as i64,
+        i64::from(m.uid()),
+        i64::from(m.gid()),
+        m.rdev() as i64,
+        m.size() as i64,
+        m.atime(),
+        m.mtime(),
+        m.ctime(),
+        m.blksize() as i64,
+        m.blocks() as i64,
+    ];
+    stat_fields(vm, fields)
+}
+
+fn stat_fields(vm: &mut Vm, fields: [i64; 13]) -> Value {
+    let names = [
+        "dev", "ino", "mode", "nlink", "uid", "gid", "rdev", "size", "atime", "mtime", "ctime",
+        "blksize", "blocks",
     ];
     let mut out = PhpArray::new();
-    for (_, n) in fields {
+    for n in fields {
         out.push(Value::Int(n));
     }
-    for (name, n) in fields {
+    for (name, n) in names.into_iter().zip(fields) {
         out.insert(ArrayKey::Bytes(name.into()), Value::Int(n));
     }
     array_value(vm, out)

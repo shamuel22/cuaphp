@@ -1,0 +1,139 @@
+
+Deprecated: a(): Implicitly marking parameter $x as nullable is deprecated, the explicit nullable type must be used instead in %DIR%/syntax_and_streams.php on line 3
+
+Deprecated: a(): Implicitly marking parameter $u as nullable is deprecated, the explicit nullable type must be used instead in %DIR%/syntax_and_streams.php on line 3
+
+Deprecated: a(): Implicitly marking parameter $r as nullable is deprecated, the explicit nullable type must be used instead in %DIR%/syntax_and_streams.php on line 3
+
+Deprecated: C::m(): Implicitly marking parameter $c as nullable is deprecated, the explicit nullable type must be used instead in %DIR%/syntax_and_streams.php on line 4
+
+Deprecated: {closure:C::m():4}(): Implicitly marking parameter $z as nullable is deprecated, the explicit nullable type must be used instead in %DIR%/syntax_and_streams.php on line 4
+
+Deprecated: D::g(): Implicitly marking parameter $s as nullable is deprecated, the explicit nullable type must be used instead in %DIR%/syntax_and_streams.php on line 5
+0
+1
+2
+14 15 out
+no jump
+inner
+finally1
+finally2
+z
+after
+end 0
+finally1
+finally2
+z
+end 1
+x1
+x2
+done 3
+0123
+two
+one
+#0 %DIR%/syntax_and_streams.php(42): t('a\\b\n\t\x01\xFF'q')
+#1 {main}
+#0 %DIR%/syntax_and_streams.php(42): t('\e"\xC3\xA9\x7F~\f\v\r\x00')
+#1 {main}
+#0 %DIR%/syntax_and_streams.php(42): t('\\234567890123\\\\')
+#1 {main}
+#0 %DIR%/syntax_and_streams.php(42): t('\n23456789012345...')
+#1 {main}
+array(8) {
+  ["timed_out"]=>
+  bool(false)
+  ["blocked"]=>
+  bool(true)
+  ["eof"]=>
+  bool(false)
+  ["wrapper_type"]=>
+  string(9) "plainfile"
+  ["stream_type"]=>
+  string(5) "STDIO"
+  ["mode"]=>
+  string(2) "r+"
+  ["unread_bytes"]=>
+  int(0)
+  ["seekable"]=>
+  bool(true)
+}
+array(9) {
+  ["timed_out"]=>
+  bool(false)
+  ["blocked"]=>
+  bool(true)
+  ["eof"]=>
+  bool(false)
+  ["wrapper_type"]=>
+  string(3) "PHP"
+  ["stream_type"]=>
+  string(6) "MEMORY"
+  ["mode"]=>
+  string(3) "w+b"
+  ["unread_bytes"]=>
+  int(0)
+  ["seekable"]=>
+  bool(true)
+  ["uri"]=>
+  string(12) "php://memory"
+}
+array(6) {
+  ["wrapper_type"]=>
+  string(3) "PHP"
+  ["stream_type"]=>
+  string(4) "TEMP"
+  ["mode"]=>
+  string(2) "rb"
+  ["unread_bytes"]=>
+  int(0)
+  ["seekable"]=>
+  bool(true)
+  ["uri"]=>
+  string(10) "php://temp"
+}
+array(9) {
+  ["timed_out"]=>
+  bool(false)
+  ["blocked"]=>
+  bool(true)
+  ["eof"]=>
+  bool(false)
+  ["wrapper_type"]=>
+  string(3) "PHP"
+  ["stream_type"]=>
+  string(6) "Output"
+  ["mode"]=>
+  string(2) "wb"
+  ["unread_bytes"]=>
+  int(0)
+  ["seekable"]=>
+  bool(false)
+  ["uri"]=>
+  string(12) "php://output"
+}
+string(3) "abc"
+string(2) "de"
+string(1) "f"
+string(2) "gh"
+bool(false)
+stream_get_meta_data(): Argument #1 ($stream) must be an open stream resource
+Array
+(
+    [dev] => 12
+    [ino] => 0
+    [mode] => 33206
+    [nlink] => 1
+    [uid] => 0
+    [gid] => 0
+    [rdev] => -1
+    [size] => 3
+    [atime] => 0
+    [mtime] => 0
+    [ctime] => 0
+    [blksize] => -1
+    [blocks] => -1
+)
+1 US/Eastern EST
+
+Warning: ini_set(): Invalid date.timezone value 'Mars/Base', using 'UTC' instead in %DIR%/syntax_and_streams.php on line 53
+bool(false)

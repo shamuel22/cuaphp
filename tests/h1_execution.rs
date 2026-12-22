@@ -18,6 +18,7 @@ fn single_fn_program(
 ) -> Program {
     Program {
         halt_offset: None,
+        deprecations: Vec::new(),
         hoisted_classes: Vec::new(),
         hoisted_functions: Vec::new(),
         source_path: None,

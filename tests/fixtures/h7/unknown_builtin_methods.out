@@ -10,7 +10,6 @@ Call to undefined method ReflectionMethod::bogusMethod()
 Call to undefined method ReflectionProperty::bogusMethod()
 Call to undefined method ReflectionParameter::bogusMethod()
 Call to undefined method ReflectionNamedType::bogusMethod()
-Call to undefined method DOMDocument::bogusMethod()
 Call to undefined method PDO::bogusMethod()
 Call to undefined method PDOStatement::bogusMethod()
 Undefined constant PDO::NOPE

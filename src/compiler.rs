@@ -32,6 +32,7 @@ pub fn compile(source: &SourceFile, ast: &ast::Program) -> Result<Program, Diagn
         hoisted_functions: Vec::new(),
         hoisted_classes: Vec::new(),
         halt_offset: None,
+        deprecations: Vec::new(),
     };
 
     state
@@ -45,6 +46,7 @@ pub fn compile(source: &SourceFile, ast: &ast::Program) -> Result<Program, Diagn
     }
     let end_line = source.line_col(source.bytes().len()).line;
     main_fn.emit(Instruction::Halt, end_line);
+    main_fn.resolve_gotos()?;
     let main_chunk = main_fn.finish_chunk();
     state.functions[0] = main_chunk;
 
@@ -56,6 +58,7 @@ pub fn compile(source: &SourceFile, ast: &ast::Program) -> Result<Program, Diagn
         hoisted_functions: state.hoisted_functions,
         hoisted_classes: state.hoisted_classes,
         halt_offset: state.halt_offset,
+        deprecations: state.deprecations,
     };
     verify_program(&program).map_err(|err| {
         Diagnostic::internal_error(format!("bytecode verification failed: {err}"))
@@ -112,6 +115,7 @@ struct ProgramCompiler<'a> {
     hoisted_functions: Vec<FuncId>,
     hoisted_classes: Vec<u32>,
     halt_offset: Option<usize>,
+    deprecations: Vec<(u32, Vec<u8>)>,
     /// Names of the functions being compiled, outermost first.
     fn_scope: Vec<Vec<u8>>,
 }
@@ -446,6 +450,21 @@ impl<'a> ProgramCompiler<'a> {
                         TypeHint::Nullable(_) | TypeHint::Mixed | TypeHint::Null
                     )
                 {
+                    let accepts_null = matches!(&resolved, TypeHint::Union(parts)
+                        if parts.iter().any(|t| matches!(t, TypeHint::Null | TypeHint::Mixed)));
+                    if !accepts_null {
+                        let (function, param) = (fn_c.name.clone(), &p.name);
+                        let message = [
+                            &function[..],
+                            b"(): Implicitly marking parameter $",
+                            param,
+                            b" as nullable is deprecated, the explicit nullable type must be \
+                              used instead",
+                        ]
+                        .concat();
+                        let line = fn_c.line(p.span);
+                        fn_c.prog.deprecations.push((line, message));
+                    }
                     TypeHint::Nullable(Box::new(resolved))
                 } else {
                     resolved
@@ -475,6 +494,7 @@ impl<'a> ProgramCompiler<'a> {
         }
         let end_line = fn_c.line(end_span);
         fn_c.emit(Instruction::Return { src: None }, end_line);
+        fn_c.resolve_gotos()?;
         let mut chunk = fn_c.finish_chunk();
         chunk.params = param_specs;
         chunk.captures = capture_specs;
@@ -680,6 +700,8 @@ impl<'a> ProgramCompiler<'a> {
 }
 
 struct LoopContext {
+    /// Tells loops apart, for `goto`.
+    id: u32,
     break_patches: Vec<usize>,
     continue_patches: Vec<usize>,
     is_foreach: bool,
@@ -691,6 +713,18 @@ struct FinallyContext {
     loops_len: usize,
     /// True inside the `finally` body itself, false inside `try` / `catch` bodies.
     in_finally_body: bool,
+    id: u32,
+}
+
+/// Where a label or `goto` stands: what is open around it.
+struct JumpPoint {
+    name: Vec<u8>,
+    pc: usize,
+    span: Span,
+    loops: Vec<u32>,
+    /// `finally` bodies.
+    finally: Vec<u32>,
+    foreach_depth: u32,
 }
 
 struct FnCompiler<'p, 's> {
@@ -707,6 +741,9 @@ struct FnCompiler<'p, 's> {
     free_temps: Vec<Reg>,
     loops: Vec<LoopContext>,
     finally_ctx: Vec<FinallyContext>,
+    scopes: u32,
+    labels: Vec<JumpPoint>,
+    gotos: Vec<JumpPoint>,
     static_count: u32,
     /// Set immediately before compiling the operand of `isset` / `??` / `empty`.
     quiet_fetch: bool,
@@ -757,6 +794,9 @@ impl<'p, 's> FnCompiler<'p, 's> {
             free_temps: Vec::new(),
             loops: Vec::new(),
             finally_ctx: Vec::new(),
+            scopes: 0,
+            labels: Vec::new(),
+            gotos: Vec::new(),
             static_count: 0,
             quiet_fetch: false,
             chained: false,
@@ -955,7 +995,9 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     },
                     self.line(cond.span),
                 );
+                let id = self.new_scope();
                 self.loops.push(LoopContext {
+                    id,
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
                     is_foreach: false,
@@ -975,7 +1017,9 @@ impl<'p, 's> FnCompiler<'p, 's> {
             }
             StmtKind::DoWhile { body, cond } => {
                 let body_start = self.current_pc();
+                let id = self.new_scope();
                 self.loops.push(LoopContext {
+                    id,
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
                     is_foreach: false,
@@ -1047,7 +1091,9 @@ impl<'p, 's> FnCompiler<'p, 's> {
                         line,
                     ));
                 }
+                let id = self.new_scope();
                 self.loops.push(LoopContext {
+                    id,
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
                     is_foreach: false,
@@ -1117,7 +1163,9 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     },
                     line,
                 );
+                let id = self.new_scope();
                 self.loops.push(LoopContext {
+                    id,
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
                     is_foreach: true,
@@ -1177,7 +1225,9 @@ impl<'p, 's> FnCompiler<'p, 's> {
 
                 let default_jmp = self.emit_placeholder(Instruction::Jump { target: 0 }, line);
 
+                let id = self.new_scope();
                 self.loops.push(LoopContext {
+                    id,
                     break_patches: Vec::new(),
                     continue_patches: Vec::new(),
                     is_foreach: false,
@@ -1260,6 +1310,30 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 } else {
                     self.loops[target_idx].continue_patches.push(pc);
                 }
+                Ok(())
+            }
+            StmtKind::Label(name) => {
+                if self.labels.iter().any(|l| l.name == *name) {
+                    let msg = format!("Label '{}' already defined", String::from_utf8_lossy(name));
+                    return Err(self.error_at(msg, stmt.span));
+                }
+                let point = self.jump_point(name, stmt.span);
+                self.labels.push(point);
+                // An instruction of its own, so that a label before `try` is outside of it.
+                let target = self.current_pc() + 1;
+                self.emit(Instruction::Jump { target }, line);
+                Ok(())
+            }
+            StmtKind::Goto(name) => {
+                let point = self.jump_point(name, stmt.span);
+                self.gotos.push(point);
+                self.emit_placeholder(
+                    Instruction::JumpFinally {
+                        target: 0,
+                        foreach_depth: 0,
+                    },
+                    line,
+                );
                 Ok(())
             }
             StmtKind::Unset(targets) => {
@@ -1431,9 +1505,11 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     .filter(|c| c.in_finally_body)
                     .count() as u32;
                 if finally_body.is_some() {
+                    let id = self.new_scope();
                     self.finally_ctx.push(FinallyContext {
                         loops_len: self.loops.len(),
                         in_finally_body: false,
+                        id,
                     });
                 }
                 let try_start = self.current_pc();
@@ -1498,6 +1574,60 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 Ok(())
             }
         }
+    }
+
+    fn new_scope(&mut self) -> u32 {
+        self.scopes += 1;
+        self.scopes
+    }
+
+    fn error_at(&self, msg: impl Into<String>, span: Span) -> Diagnostic {
+        let source = &self.prog.source;
+        Diagnostic::compile_error(
+            msg,
+            source.path().to_path_buf(),
+            source.line_col(span.start),
+        )
+    }
+
+    fn jump_point(&self, name: &[u8], span: Span) -> JumpPoint {
+        let finally = self.finally_ctx.iter().filter(|c| c.in_finally_body);
+        JumpPoint {
+            name: name.to_vec(),
+            pc: self.current_pc() as usize,
+            span,
+            loops: self.loops.iter().map(|l| l.id).collect(),
+            finally: finally.map(|c| c.id).collect(),
+            foreach_depth: self.foreach_depth(self.loops.len()),
+        }
+    }
+
+    /// Connect each `goto` of the function with its label.
+    fn resolve_gotos(&mut self) -> Result<(), Diagnostic> {
+        for goto in std::mem::take(&mut self.gotos) {
+            let Some(label) = self.labels.iter().find(|l| l.name == goto.name) else {
+                let msg = format!(
+                    "'goto' to undefined label '{}'",
+                    String::from_utf8_lossy(&goto.name)
+                );
+                return Err(self.error_at(msg, goto.span));
+            };
+            let problem = if !goto.loops.starts_with(&label.loops) {
+                "'goto' into loop or switch statement is disallowed"
+            } else if !goto.finally.starts_with(&label.finally) {
+                "jump into a finally block is disallowed"
+            } else if goto.finally.len() > label.finally.len() {
+                "jump out of a finally block is disallowed"
+            } else {
+                self.instructions[goto.pc] = Instruction::JumpFinally {
+                    target: label.pc as u32,
+                    foreach_depth: label.foreach_depth,
+                };
+                continue;
+            };
+            return Err(self.error_at(problem, goto.span));
+        }
+        Ok(())
     }
 
     /// Number of `foreach` loops among the outermost `len` open loops.

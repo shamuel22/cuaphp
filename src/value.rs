@@ -357,6 +357,12 @@ impl Value {
                 }
                 let oa = heap.object(*a);
                 let ob = heap.object(*b);
+                if let (Some(x), Some(y)) = (crate::date::instant(oa), crate::date::instant(ob)) {
+                    return x == y;
+                }
+                if crate::date::are_intervals(oa, ob) {
+                    return false;
+                }
                 oa.class_name.eq_ignore_ascii_case(&ob.class_name)
                     && oa.props.len() == ob.props.len()
                     && heap
@@ -439,6 +445,12 @@ impl Value {
                     return Some(Ordering::Equal);
                 }
                 let (oa, ob) = (heap.object(*a), heap.object(*b));
+                if let (Some(x), Some(y)) = (crate::date::instant(oa), crate::date::instant(ob)) {
+                    return Some(x.cmp(&y));
+                }
+                if crate::date::are_intervals(oa, ob) {
+                    return None;
+                }
                 if !oa.class_name.eq_ignore_ascii_case(&ob.class_name) {
                     return None;
                 }

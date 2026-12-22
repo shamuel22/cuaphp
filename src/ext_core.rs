@@ -1,5 +1,6 @@
 //! Built-ins on plain values: extremes, integer conversion, version numbers.
 
+use crate::native::string;
 use std::cmp::Ordering;
 
 use crate::native::{Call, NativeDecl, NativeResult};
@@ -7,6 +8,9 @@ use crate::value::{Value, given_type_name};
 use crate::vm::Vm;
 
 pub(crate) const FUNCTIONS: &[NativeDecl] = &[
+    ("php_uname(string $mode = \"a\")", php_uname),
+    ("phpversion(?string $extension = null)", phpversion),
+    ("function_exists(string $function)", function_exists),
     ("max(mixed $value, mixed ...$values)", |vm, c| {
         extreme(vm, c, Ordering::Greater)
     }),
@@ -81,6 +85,60 @@ fn extreme(vm: &mut Vm, c: &mut Call, want: Ordering) -> NativeResult {
     let best = best.clone();
     vm.finish_compare(c.frames)?;
     Ok(vm.heap.clone_deref(&best))
+}
+
+fn php_uname(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let mode = if c.given(0) {
+        c.text(0)
+    } else {
+        "a".to_string()
+    };
+    // The kernel's own words, without a library call.
+    let read = |name: &str| {
+        let text = std::fs::read_to_string(format!("/proc/sys/kernel/{name}"));
+        text.map_or_else(|_| "unknown".to_string(), |t| t.trim().to_string())
+    };
+    let field = |c| match c {
+        's' => read("ostype"),
+        'n' => read("hostname"),
+        'r' => read("osrelease"),
+        'v' => read("version"),
+        _ => std::env::consts::ARCH.to_string(),
+    };
+    match mode.as_str() {
+        "a" => Ok(string(
+            ["s", "n", "r", "v", "m"]
+                .map(|m| field(m.chars().next().unwrap_or('m')))
+                .join(" "),
+        )),
+        "s" | "n" | "r" | "v" | "m" => Ok(string(field(mode.chars().next().unwrap_or('m')))),
+        _ => {
+            let what = "must be one of \"a\", \"m\", \"n\", \"r\", \"s\", or \"v\"";
+            Err(c.value_error(vm, 0, "mode", what))
+        }
+    }
+}
+
+fn phpversion(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let _ = &vm;
+    let known = !c.has(0) || {
+        let name = c.text(0);
+        crate::phpinfo::extension_names().any(|n| n.eq_ignore_ascii_case(&name))
+    };
+    Ok(if known {
+        string("8.5.14")
+    } else {
+        Value::Bool(false)
+    })
+}
+
+fn function_exists(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let name = c.bytes(0).to_ascii_lowercase();
+    let name = name.strip_prefix(b"\\").unwrap_or(&name);
+    // Names with two underscores are the engine's own helpers.
+    let found = vm.user_function(name).is_some()
+        || !name.starts_with(b"__") && crate::stdlib::is_builtin_function(name);
+    Ok(Value::Bool(found))
 }
 
 fn intval(vm: &mut Vm, c: &mut Call) -> NativeResult {

@@ -240,6 +240,30 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Return => self.parse_return_stmt(),
             TokenKind::Try => self.parse_try_stmt(),
+            TokenKind::Ident(ref name) if matches!(self.next_kind(), Some(TokenKind::Colon)) => {
+                let (name, span) = (name.clone(), self.peek().span);
+                self.pos += 2;
+                Ok(Stmt {
+                    kind: StmtKind::Label(name),
+                    span,
+                })
+            }
+            TokenKind::Ident(ref word)
+                if word.eq_ignore_ascii_case(b"goto")
+                    && matches!(self.next_kind(), Some(TokenKind::Ident(_))) =>
+            {
+                let start = self.peek().span;
+                self.pos += 1;
+                let TokenKind::Ident(name) = self.peek().kind.clone() else {
+                    unreachable!("checked above");
+                };
+                self.pos += 1;
+                let end = self.expect_stmt_end()?;
+                Ok(Stmt {
+                    kind: StmtKind::Goto(name),
+                    span: start.merge(end),
+                })
+            }
             _ => {
                 let expr = self.parse_expr(0)?;
                 let end_span = self.expect_stmt_end()?;

@@ -58,15 +58,6 @@ echo gzdecode($gz), "\n";
 $dt = new DateTimeImmutable('2026-12-21T10:30:00Z');
 $dt2 = $dt->add(new DateInterval('P2DT1H'));
 echo $dt->format('Y-m-d H:i'), ' -> ', $dt2->format('Y-m-d H:i'), "\n";
-
-// 6. ext-dom & ext-tokenizer
-$dom = new DOMDocument();
-$dom->loadXML('<root><item>alpha</item><item>beta</item></root>');
-$items = $dom->getElementsByTagName('item');
-echo count($items), ':', $items[0]->textContent, ',', $items[1]->textContent, "\n";
-
-$toks = token_get_all('<?php echo 1;');
-echo count($toks) >= 2 ? 'tok_ok' : 'tok_bad', "\n";
 "#;
 
     let (rc, out, err) = run_php(code.as_bytes());
@@ -93,8 +84,6 @@ echo count($toks) >= 2 ? 'tok_ok' : 'tok_bad', "\n";
     assert_eq!(lines[11], "dev@phpx.io:no");
     assert_eq!(lines[12], "hello world hello world hello world");
     assert_eq!(lines[13], "2026-12-21 10:30 -> 2026-12-23 11:30");
-    assert_eq!(lines[14], "2:alpha,beta");
-    assert_eq!(lines[15], "tok_ok");
 }
 
 #[test]

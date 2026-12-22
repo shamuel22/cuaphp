@@ -159,7 +159,11 @@ impl Dumper<'_> {
                 let obj = heap.object(*oid);
                 let cdef = self.vm.classes.get(&normalize_class_name(&obj.class_name));
                 let mut out = Vec::with_capacity(obj.prop_order.len());
+                let view = self.vm.date_view(*oid);
                 for name in &obj.prop_order {
+                    if view.is_some() && crate::date::is_state(obj, name) {
+                        continue;
+                    }
                     let Some(v) = obj.props.get(name) else {
                         continue;
                     };
@@ -180,6 +184,7 @@ impl Dumper<'_> {
                         value,
                     });
                 }
+                out.extend(view.into_iter().flatten().map(|(k, v)| set(&k, v)));
                 out
             }
             Value::Closure(cid) => {

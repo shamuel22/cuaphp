@@ -1350,6 +1350,13 @@ impl Vm {
             );
             return Err(self.error(frames, msg));
         }
+        // Built-in classes written in PHP know what they do, but `__set()` acts for the script.
+        let on_its_own = |f: &CallFrame| {
+            self.is_internal(f.func_ref.unit) && !self.chunk(f.func_ref).name.ends_with(b"::__set")
+        };
+        if frames.last().is_some_and(on_its_own) {
+            return Ok(());
+        }
         for _ in 0..256 {
             if key == "stdclass" {
                 return Ok(());

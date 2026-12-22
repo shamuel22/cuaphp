@@ -89,7 +89,7 @@ fn log(msg: &str) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);
-    let ts = crate::ext_date::format_php_date("Y-m-d\\TH:i:s\\Z", now, 0);
+    let ts = crate::date::utc_date("Y-m-d\\TH:i:s\\Z", now);
     // One write per line keeps concurrent lines whole.
     let _ = io::stderr().write_all(format!("[{ts}] {msg}\n").as_bytes());
 }

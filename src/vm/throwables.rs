@@ -567,8 +567,11 @@ impl Vm {
             Value::Bool(b) => b.to_string().into_bytes(),
             Value::Int(n) => n.to_string().into_bytes(),
             Value::Float(f) => format_php_float_repr(*f).into_bytes(),
-            Value::Bytes(b) if b.len() > 15 => [b"'", &b[..15], b"...'"].concat(),
-            Value::Bytes(b) => [b"'", &b[..], b"'"].concat(),
+            Value::Bytes(b) => {
+                let shown = escape(&b[..b.len().min(15)]);
+                let dots: &[u8] = if b.len() > 15 { b"..." } else { b"" };
+                [b"'", &shown[..], dots, b"'"].concat()
+            }
             Value::Array(_) => b"Array".to_vec(),
             Value::Resource(n) => format!("Resource id #{n}").into_bytes(),
             obj => {
@@ -784,4 +787,30 @@ fn func_get_arg(vm: &mut Vm, c: &mut Call) -> NativeResult {
             Err(c.value_error(vm, 0, "position", what))
         }
     }
+}
+
+/// Text as shown in stack traces: on one line and in ASCII.
+fn escape(text: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    for &b in text {
+        let short = match b {
+            b'\n' => b'n',
+            b'\r' => b'r',
+            b'\t' => b't',
+            0x0c => b'f',
+            0x0b => b'v',
+            0x1b => b'e',
+            b'\\' => b'\\',
+            0x20..=0x7e => {
+                out.push(b);
+                continue;
+            }
+            _ => {
+                out.extend(format!("\\x{b:02X}").bytes());
+                continue;
+            }
+        };
+        out.extend([b'\\', short]);
+    }
+    out
 }

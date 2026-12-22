@@ -96,23 +96,6 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
         "getopt(string $short_options, array $long_options = [], mixed &$rest_index = null)",
         getopt,
     ),
-    ("getdate(?int $timestamp = null)", getdate),
-    ("checkdate(int $month, int $day, int $year)", checkdate),
-    ("idate(string $format, ?int $timestamp = null)", |vm, c| {
-        if c.bytes(0).len() != 1 {
-            return Err(c.value_error(vm, 0, "format", "must be one character"));
-        }
-        if !b"BdhHiILmNosStUwWyYzZ".contains(&c.bytes(0)[0]) {
-            return Err(c.value_error(vm, 0, "format", "must be a valid date format token"));
-        }
-        let args = c
-            .args
-            .iter()
-            .filter(|v| !matches!(v, Value::Undefined | Value::Null));
-        let args = args.cloned().collect();
-        let v = c.invoke(vm, &string("date"), args)?;
-        Ok(Value::Int(v.to_int(&vm.heap)))
-    }),
     (
         "parse_ini_string(string $ini_string, bool $process_sections = false, int $scanner_mode = INI_SCANNER_NORMAL)",
         |vm, c| {
@@ -154,7 +137,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
         Ok(Value::Int(phpx_os::effective_uid().into()))
     }),
     ("gettimeofday(bool $as_float = false)", |vm, c| {
-        let now = crate::ext_date::now_unix_float();
+        let now = crate::date::now_unix_float();
         if c.boolean(0, false) {
             return Ok(Value::Float(now));
         }
@@ -211,6 +194,19 @@ fn ini_get(vm: &mut Vm, c: &mut Call) -> NativeResult {
 fn ini_set(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let name = c.text(0);
     let value = String::from_utf8_lossy(&c.args[1].to_echo_bytes(&vm.heap)).into_owned();
+    if name == "date.timezone" && !crate::date::is_identifier(&value) {
+        let now = vm.ini.get(&name).unwrap_or("UTC");
+        let msg = format!("Invalid date.timezone value '{value}', using '{now}' instead");
+        c.warn(vm, msg);
+        return Ok(Value::Bool(false));
+    }
+    if name.starts_with("session.") && vm.http.session.active {
+        c.warn(
+            vm,
+            "Session ini settings cannot be changed when a session is active",
+        );
+        return Ok(Value::Bool(false));
+    }
     let Some(old) = vm.ini.set(&name, &value) else {
         return Ok(Value::Bool(false));
     };
@@ -386,7 +382,7 @@ fn memory_reset_peak_usage(_: &mut Vm, _: &mut Call) -> NativeResult {
 }
 
 /// Sleep, waking at the wall deadline. The next budget check then ends the script.
-fn wait(vm: &mut Vm, d: Duration) {
+pub(crate) fn wait(vm: &mut Vm, d: Duration) {
     std::thread::sleep(vm.meter.bounded_wait(d));
     vm.clock_moved();
 }
@@ -606,51 +602,6 @@ fn getopt(vm: &mut Vm, c: &mut Call) -> NativeResult {
         c.assign(vm, 2, Value::Int(i as i64));
     }
     Ok(array_value(vm, out))
-}
-
-fn getdate(vm: &mut Vm, c: &mut Call) -> NativeResult {
-    let ts = if c.given(0) {
-        c.int(0, 0)
-    } else {
-        crate::ext_date::now_unix_secs()
-    };
-    let mut out = PhpArray::new();
-    for (name, format, number) in [
-        ("seconds", "s", true),
-        ("minutes", "i", true),
-        ("hours", "G", true),
-        ("mday", "j", true),
-        ("wday", "w", true),
-        ("mon", "n", true),
-        ("year", "Y", true),
-        ("yday", "z", true),
-        ("weekday", "l", false),
-        ("month", "F", false),
-    ] {
-        let v = c.invoke(vm, &string("date"), vec![string(format), Value::Int(ts)])?;
-        let v = if number {
-            Value::Int(v.to_int(&vm.heap))
-        } else {
-            v
-        };
-        out.insert(ArrayKey::Bytes(name.into()), v);
-    }
-    out.insert(ArrayKey::Int(0), Value::Int(ts));
-    Ok(array_value(vm, out))
-}
-
-fn checkdate(_: &mut Vm, c: &mut Call) -> NativeResult {
-    let (m, d, y) = (c.int(0, 0), c.int(1, 0), c.int(2, 0));
-    let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-    let days = match m {
-        2 => 28 + i64::from(leap),
-        4 | 6 | 9 | 11 => 30,
-        1..=12 => 31,
-        _ => 0,
-    };
-    Ok(Value::Bool(
-        (1..=32767).contains(&y) && (1..=days).contains(&d),
-    ))
 }
 
 /// `parse_ini_string()`, for the part of the format configuration files use.
