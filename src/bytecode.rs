@@ -725,6 +725,8 @@ pub struct FunctionChunk {
     pub exception_regions: Vec<ExceptionRegion>,
     /// Number of `static $var` cells declared in the body.
     pub static_count: u32,
+    /// Line of the declaration.
+    pub line: u32,
 }
 
 /// Immutable, verified bytecode program for one PHP source file.

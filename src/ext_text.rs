@@ -432,10 +432,7 @@ impl Vm {
                     .args
                     .first()
                     .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let id = match v {
-                    Value::Object(oid) => ((oid.generation << 16) ^ (oid.index as u64)) as i64,
-                    _ => 0,
-                };
+                let id = i64::from(self.heap.object_handle(&v));
                 self.heap.release_value(&v);
                 Ok(Some(BuiltinOutcome::Value(Value::Int(id))))
             }
@@ -444,10 +441,7 @@ impl Vm {
                     .args
                     .first()
                     .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let s = match v {
-                    Value::Object(oid) => format!("{:016x}{:016x}", oid.generation, oid.index),
-                    _ => String::new(),
-                };
+                let s = format!("{:032x}", self.heap.object_handle(&v));
                 self.heap.release_value(&v);
                 Ok(Some(BuiltinOutcome::Value(Value::Bytes(s.into_bytes()))))
             }

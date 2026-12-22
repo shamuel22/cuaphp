@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -467,6 +468,8 @@ pub struct WeakRefObject {
 struct Slot<T> {
     generation: u64,
     refcount: usize,
+    /// PHP object handle (`#n` in dumps, `spl_object_id()`); 0 for values that are not objects.
+    handle: u32,
     value: Option<T>,
 }
 
@@ -502,6 +505,40 @@ pub struct Heap {
     released_natives: Vec<NativeHandle>,
     next_gen: u64,
     large_copy: bool,
+    last_handle: u32,
+    free_handles: Vec<u32>,
+    /// Nesting of the running recursive comparison, and whether one went too deep.
+    compare_depth: Cell<u32>,
+    compare_overflow: Cell<bool>,
+}
+
+/// Nested containers a comparison descends into before giving up, like PHP's recursion guard.
+const MAX_COMPARE_DEPTH: u32 = 10_000;
+
+/// Store `value` in a free slot, or a new one, with a reference count of one.
+fn place<T>(
+    slots: &mut Vec<Slot<T>>,
+    free: &mut Vec<usize>,
+    generation: u64,
+    handle: u32,
+    value: T,
+) -> usize {
+    let slot = Slot {
+        generation,
+        refcount: 1,
+        handle,
+        value: Some(value),
+    };
+    match free.pop() {
+        Some(index) => {
+            slots[index] = slot;
+            index
+        }
+        None => {
+            slots.push(slot);
+            slots.len() - 1
+        }
+    }
 }
 
 impl Heap {
@@ -516,6 +553,50 @@ impl Heap {
         let g = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1).max(1);
         g
+    }
+
+    /// Next object handle: the most recently freed one first, as in PHP.
+    fn take_handle(&mut self) -> u32 {
+        self.free_handles.pop().unwrap_or_else(|| {
+            self.last_handle += 1;
+            self.last_handle
+        })
+    }
+
+    fn free_handle(&mut self, handle: u32) {
+        if handle != 0 {
+            self.free_handles.push(handle);
+        }
+    }
+
+    /// PHP object handle of an object-like value (0 for everything else).
+    pub fn object_handle(&self, val: &Value) -> u32 {
+        match self.deref_value(val) {
+            Value::Object(id) => self.objects[id.index].handle,
+            Value::Closure(id) => self.closures[id.index].handle,
+            Value::Exception(id) => self.exceptions[id.index].handle,
+            Value::Generator(id) => self.generators[id.index].handle,
+            Value::WeakRef(id) => self.weak_refs[id.index].handle,
+            _ => 0,
+        }
+    }
+
+    /// Run a comparison one level deeper; `None` once the nesting is too deep to be finite.
+    pub(crate) fn compare_nested<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let depth = self.compare_depth.get();
+        if depth >= MAX_COMPARE_DEPTH || self.compare_overflow.get() {
+            self.compare_overflow.set(true);
+            return None;
+        }
+        self.compare_depth.set(depth + 1);
+        let out = f();
+        self.compare_depth.set(depth);
+        Some(out)
+    }
+
+    /// Whether a comparison was cut short by [`Heap::compare_nested`] since the last call.
+    pub(crate) fn take_compare_overflow(&self) -> bool {
+        self.compare_overflow.get() && self.compare_overflow.replace(false)
     }
 
     /// Live values able to take part in a reference cycle, in O(1).
@@ -596,22 +677,14 @@ impl Heap {
 
     pub fn alloc_array(&mut self, array: PhpArray) -> ArrayId {
         let generation = self.alloc_gen();
-        if let Some(index) = self.free_arrays.pop() {
-            self.arrays[index] = Slot {
-                generation,
-                refcount: 1,
-                value: Some(array),
-            };
-            ArrayId { index, generation }
-        } else {
-            let index = self.arrays.len();
-            self.arrays.push(Slot {
-                generation,
-                refcount: 1,
-                value: Some(array),
-            });
-            ArrayId { index, generation }
-        }
+        let index = place(
+            &mut self.arrays,
+            &mut self.free_arrays,
+            generation,
+            0,
+            array,
+        );
+        ArrayId { index, generation }
     }
 
     pub fn array(&self, id: ArrayId) -> &PhpArray {
@@ -667,28 +740,18 @@ impl Heap {
 
     pub fn alloc_ref(&mut self, inner: Value) -> RefId {
         let generation = self.alloc_gen();
-        if let Some(index) = self.free_refs.pop() {
-            self.refs[index] = Slot {
-                generation,
-                refcount: 1,
-                value: Some(inner),
-            };
-            RefId { index, generation }
-        } else {
-            let index = self.refs.len();
-            self.refs.push(Slot {
-                generation,
-                refcount: 1,
-                value: Some(inner),
-            });
-            RefId { index, generation }
-        }
+        let index = place(&mut self.refs, &mut self.free_refs, generation, 0, inner);
+        RefId { index, generation }
     }
 
     pub fn ref_val(&self, id: RefId) -> &Value {
         let slot = &self.refs[id.index];
         assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.value.as_ref().expect("live ref handle")
+    }
+
+    pub fn ref_refcount(&self, id: RefId) -> usize {
+        self.refs[id.index].refcount
     }
 
     pub fn set_ref_val(&mut self, id: RefId, new_val: Value) {
@@ -715,22 +778,15 @@ impl Heap {
 
     pub fn alloc_closure(&mut self, closure: ClosureObject) -> ClosureId {
         let generation = self.alloc_gen();
-        if let Some(index) = self.free_closures.pop() {
-            self.closures[index] = Slot {
-                generation,
-                refcount: 1,
-                value: Some(closure),
-            };
-            ClosureId { index, generation }
-        } else {
-            let index = self.closures.len();
-            self.closures.push(Slot {
-                generation,
-                refcount: 1,
-                value: Some(closure),
-            });
-            ClosureId { index, generation }
-        }
+        let handle = self.take_handle();
+        let index = place(
+            &mut self.closures,
+            &mut self.free_closures,
+            generation,
+            handle,
+            closure,
+        );
+        ClosureId { index, generation }
     }
 
     pub fn closure(&self, id: ClosureId) -> &ClosureObject {
@@ -753,22 +809,15 @@ impl Heap {
 
     pub fn alloc_exception(&mut self, exc: ExceptionObject) -> ExceptionId {
         let generation = self.alloc_gen();
-        if let Some(index) = self.free_exceptions.pop() {
-            self.exceptions[index] = Slot {
-                generation,
-                refcount: 1,
-                value: Some(exc),
-            };
-            ExceptionId { index, generation }
-        } else {
-            let index = self.exceptions.len();
-            self.exceptions.push(Slot {
-                generation,
-                refcount: 1,
-                value: Some(exc),
-            });
-            ExceptionId { index, generation }
-        }
+        let handle = self.take_handle();
+        let index = place(
+            &mut self.exceptions,
+            &mut self.free_exceptions,
+            generation,
+            handle,
+            exc,
+        );
+        ExceptionId { index, generation }
     }
 
     pub fn exception(&self, id: ExceptionId) -> &ExceptionObject {
@@ -797,22 +846,15 @@ impl Heap {
 
     pub fn alloc_object(&mut self, obj: ObjectInstance) -> ObjectId {
         let generation = self.alloc_gen();
-        if let Some(index) = self.free_objects.pop() {
-            self.objects[index] = Slot {
-                generation,
-                refcount: 1,
-                value: Some(obj),
-            };
-            ObjectId { index, generation }
-        } else {
-            let index = self.objects.len();
-            self.objects.push(Slot {
-                generation,
-                refcount: 1,
-                value: Some(obj),
-            });
-            ObjectId { index, generation }
-        }
+        let handle = self.take_handle();
+        let index = place(
+            &mut self.objects,
+            &mut self.free_objects,
+            generation,
+            handle,
+            obj,
+        );
+        ObjectId { index, generation }
     }
 
     pub fn is_object_live(&self, id: ObjectId) -> bool {
@@ -873,7 +915,9 @@ impl Heap {
         let Some(obj) = slot.value.take() else {
             return;
         };
+        let handle = slot.handle;
         self.free_objects.push(id.index);
+        self.free_handle(handle);
         // WeakReferences need no eager invalidation: `weak_ref_get` checks the target generation.
         self.forget_native(id);
         push_reversed(work, |out| obj.collect_children(out));
@@ -883,22 +927,15 @@ impl Heap {
 
     pub fn alloc_generator(&mut self, gen_obj: GeneratorObject) -> GeneratorId {
         let generation = self.alloc_gen();
-        if let Some(index) = self.free_generators.pop() {
-            self.generators[index] = Slot {
-                generation,
-                refcount: 1,
-                value: Some(gen_obj),
-            };
-            GeneratorId { index, generation }
-        } else {
-            let index = self.generators.len();
-            self.generators.push(Slot {
-                generation,
-                refcount: 1,
-                value: Some(gen_obj),
-            });
-            GeneratorId { index, generation }
-        }
+        let handle = self.take_handle();
+        let index = place(
+            &mut self.generators,
+            &mut self.free_generators,
+            generation,
+            handle,
+            gen_obj,
+        );
+        GeneratorId { index, generation }
     }
 
     pub fn is_generator_live(&self, id: GeneratorId) -> bool {
@@ -943,7 +980,9 @@ impl Heap {
         let Some(g) = slot.value.take() else {
             return;
         };
+        let handle = slot.handle;
         self.free_generators.push(id.index);
+        self.free_handle(handle);
         push_reversed(work, |out| g.collect_children(out));
     }
 
@@ -958,22 +997,15 @@ impl Heap {
                 None
             },
         };
-        if let Some(index) = self.free_weak_refs.pop() {
-            self.weak_refs[index] = Slot {
-                generation,
-                refcount: 1,
-                value: Some(wr),
-            };
-            WeakRefId { index, generation }
-        } else {
-            let index = self.weak_refs.len();
-            self.weak_refs.push(Slot {
-                generation,
-                refcount: 1,
-                value: Some(wr),
-            });
-            WeakRefId { index, generation }
-        }
+        let handle = self.take_handle();
+        let index = place(
+            &mut self.weak_refs,
+            &mut self.free_weak_refs,
+            generation,
+            handle,
+            wr,
+        );
+        WeakRefId { index, generation }
     }
 
     pub fn weak_ref_get(&self, id: WeakRefId) -> Option<ObjectId> {
@@ -1066,6 +1098,7 @@ impl Heap {
                     id.index,
                     id.generation,
                 ) {
+                    self.free_handle(self.closures[id.index].handle);
                     push_reversed(work, |out| c.collect_children(out));
                 }
             }
@@ -1076,16 +1109,20 @@ impl Heap {
                     id.index,
                     id.generation,
                 ) {
+                    self.free_handle(self.exceptions[id.index].handle);
                     work.extend(e.previous.map(|b| *b));
                 }
             }
             Value::WeakRef(id) => {
-                drop_count(
+                let freed = drop_count(
                     &mut self.weak_refs,
                     &mut self.free_weak_refs,
                     id.index,
                     id.generation,
                 );
+                if freed.is_some() {
+                    self.free_handle(self.weak_refs[id.index].handle);
+                }
             }
             Value::Object(id) => {
                 let slot = &mut self.objects[id.index];
@@ -1362,7 +1399,9 @@ impl Heap {
                 && let Some(obj) = slot.value.take()
             {
                 slot.refcount = 0;
+                let handle = slot.handle;
                 self.free_objects.push(oid.index);
+                self.free_handle(handle);
                 self.forget_native(oid);
                 obj.collect_children(&mut children);
                 collected += 1;
@@ -1382,12 +1421,14 @@ impl Heap {
         }
         for idx in final_garbage.dead_closures {
             if let Some(c) = take_dead(&mut self.closures, &mut self.free_closures, idx) {
+                self.free_handle(self.closures[idx].handle);
                 c.collect_children(&mut children);
                 collected += 1;
             }
         }
         for idx in final_garbage.dead_generators {
             if let Some(g) = take_dead(&mut self.generators, &mut self.free_generators, idx) {
+                self.free_handle(self.generators[idx].handle);
                 g.collect_children(&mut children);
                 collected += 1;
             }

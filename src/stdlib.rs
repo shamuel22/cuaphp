@@ -2475,7 +2475,6 @@ const DISPATCHED_FUNCTIONS: &[&str] = &[
     "preg_replace",
     "preg_replace_callback",
     "preg_split",
-    "print_r",
     "property_exists",
     "random_bytes",
     "random_int",
@@ -2509,7 +2508,6 @@ const DISPATCHED_FUNCTIONS: &[&str] = &[
     "token_get_all",
     "token_name",
     "trim",
-    "var_dump",
     "version_compare",
     "zend_version",
 ];

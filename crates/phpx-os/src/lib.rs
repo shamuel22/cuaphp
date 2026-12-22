@@ -23,6 +23,7 @@ thread_local! {
     // thread teardown, both required inside a global allocator.
     static LIVE: Cell<isize> = const { Cell::new(0) };
     static PEAK: Cell<isize> = const { Cell::new(0) };
+    static CEILING: Cell<isize> = const { Cell::new(isize::MAX) };
 }
 
 /// The system allocator plus per-thread counters of live and peak bytes.
@@ -43,11 +44,33 @@ fn account(delta: isize) {
     });
 }
 
-// SAFETY: every method forwards to `System` with the caller's arguments unchanged, so the
-// `GlobalAlloc` contract holds because it holds for `System`. `account` neither allocates nor
-// unwinds.
+/// Whether growing by `extra` bytes stays under the calling thread's ceiling.
+fn admits(extra: usize) -> bool {
+    let grown = LIVE
+        .try_with(Cell::get)
+        .unwrap_or(0)
+        .saturating_add(isize::try_from(extra).unwrap_or(isize::MAX));
+    grown <= CEILING.try_with(Cell::get).unwrap_or(isize::MAX)
+}
+
+/// Refuse allocations that would take this thread above `bytes` in [`thread_live_bytes`] terms.
+///
+/// This is the backstop behind the VM's own memory checks: a refused allocation is a null
+/// pointer to `try_reserve` and terminates the process everywhere else, instead of letting one
+/// runaway script take the machine down.
+pub fn set_thread_memory_ceiling(bytes: Option<isize>) {
+    CEILING.with(|c| c.set(bytes.unwrap_or(isize::MAX)));
+}
+
+// SAFETY: every method either returns null, which the `GlobalAlloc` contract allows for a
+// failed allocation, or forwards to
+// `System` with the caller's arguments unchanged, so the contract holds because it holds for
+// `System`. `account` and `admits` neither allocate nor unwind.
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if !admits(layout.size()) {
+            return std::ptr::null_mut();
+        }
         // SAFETY: the caller upholds the contract of `alloc`.
         let ptr = unsafe { System.alloc(layout) };
         if !ptr.is_null() {
@@ -57,6 +80,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        if !admits(layout.size()) {
+            return std::ptr::null_mut();
+        }
         // SAFETY: the caller upholds the contract of `alloc_zeroed`.
         let ptr = unsafe { System.alloc_zeroed(layout) };
         if !ptr.is_null() {
@@ -72,6 +98,10 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if new_size > layout.size() && !admits(new_size - layout.size()) {
+            // The old block stays valid and owned by the caller, as `realloc` requires.
+            return std::ptr::null_mut();
+        }
         // SAFETY: `ptr` came from `System` with this `layout`; the caller guarantees `new_size`.
         let new = unsafe { System.realloc(ptr, layout, new_size) };
         if !new.is_null() {

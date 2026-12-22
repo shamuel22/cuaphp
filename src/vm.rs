@@ -933,7 +933,7 @@ impl Vm {
         }
         // Register named non-method functions from this compilation unit.
         for (idx, chunk) in program.functions.iter().enumerate().skip(1) {
-            if chunk.name != b"{closure}" && !chunk.name.windows(2).any(|w| w == b"::") {
+            if !chunk.name.starts_with(b"{closure") && !chunk.name.windows(2).any(|w| w == b"::") {
                 let lower: Vec<u8> = chunk.name.iter().map(u8::to_ascii_lowercase).collect();
                 self.fn_table.insert(
                     lower,
@@ -1182,6 +1182,32 @@ impl Vm {
             file,
             Some(line),
         )
+    }
+
+    /// Uncatchable error at the current instruction.
+    pub(crate) fn fatal_here(&self, frames: &[CallFrame], message: String) -> Diagnostic {
+        let (unit, line) = self.current_site(frames);
+        let path = self.units.get(unit.0).and_then(|u| u.source_path.clone());
+        Diagnostic::runtime_error(message, path, line)
+    }
+
+    /// Report a comparison of values nested too deeply to be finite.
+    fn finish_compare(&mut self, frames: &[CallFrame]) -> Result<(), Diagnostic> {
+        if self.heap.take_compare_overflow() {
+            let msg = "Nesting level too deep - recursive dependency?".to_string();
+            return Err(self.fatal_here(frames, msg));
+        }
+        Ok(())
+    }
+
+    /// `get_resource_type()` of a live or closed resource.
+    pub(crate) fn resource_kind(&self, id: i64) -> &'static str {
+        // STDIN, STDOUT and STDERR are not in the stream table.
+        if self.streams.contains_key(&id) || (0..=3).contains(&id) {
+            "stream"
+        } else {
+            "Unknown"
+        }
     }
 
     /// Unit and line of the instruction currently executing in the innermost PHP frame.
@@ -1951,6 +1977,7 @@ impl Vm {
                             Some(Ordering::Greater) => 1,
                             _ => 0,
                         };
+                    self.finish_compare(frames)?;
                     self.write_temp(frames, dst, Value::Int(ord));
                 }
                 Instruction::Concat { dst, lhs, rhs } => {
@@ -2093,6 +2120,7 @@ impl Vm {
                     let res = Value::Bool(
                         f.regs[lhs.0 as usize].php_eq(&f.regs[rhs.0 as usize], &self.heap),
                     );
+                    self.finish_compare(frames)?;
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::Neq { dst, lhs, rhs } => {
@@ -2100,6 +2128,7 @@ impl Vm {
                     let res = Value::Bool(
                         !f.regs[lhs.0 as usize].php_eq(&f.regs[rhs.0 as usize], &self.heap),
                     );
+                    self.finish_compare(frames)?;
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::Identical { dst, lhs, rhs } => {
@@ -2107,6 +2136,7 @@ impl Vm {
                     let res = Value::Bool(
                         f.regs[lhs.0 as usize].php_identical(&f.regs[rhs.0 as usize], &self.heap),
                     );
+                    self.finish_compare(frames)?;
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::NotIdentical { dst, lhs, rhs } => {
@@ -2114,6 +2144,7 @@ impl Vm {
                     let res = Value::Bool(
                         !f.regs[lhs.0 as usize].php_identical(&f.regs[rhs.0 as usize], &self.heap),
                     );
+                    self.finish_compare(frames)?;
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::Lt { dst, lhs, rhs } => {
@@ -2122,6 +2153,7 @@ impl Vm {
                         f.regs[lhs.0 as usize].php_cmp(&f.regs[rhs.0 as usize], &self.heap)
                             == Some(Ordering::Less),
                     );
+                    self.finish_compare(frames)?;
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::Lte { dst, lhs, rhs } => {
@@ -2130,6 +2162,7 @@ impl Vm {
                         f.regs[lhs.0 as usize].php_cmp(&f.regs[rhs.0 as usize], &self.heap),
                         Some(Ordering::Less | Ordering::Equal)
                     ));
+                    self.finish_compare(frames)?;
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::Gt { dst, lhs, rhs } => {
@@ -2138,6 +2171,7 @@ impl Vm {
                         f.regs[lhs.0 as usize].php_cmp(&f.regs[rhs.0 as usize], &self.heap)
                             == Some(Ordering::Greater),
                     );
+                    self.finish_compare(frames)?;
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::Gte { dst, lhs, rhs } => {
@@ -2146,6 +2180,7 @@ impl Vm {
                         f.regs[lhs.0 as usize].php_cmp(&f.regs[rhs.0 as usize], &self.heap),
                         Some(Ordering::Greater | Ordering::Equal)
                     ));
+                    self.finish_compare(frames)?;
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::IncVar { dst, slot, pre } => {
@@ -4299,8 +4334,17 @@ impl Vm {
         }
 
         // Flatten the interface graph and inherit interface constants.
+        // Each interface is visited once, so cyclic declarations terminate.
         let mut idx = 0;
         while idx < interfaces.len() {
+            let current = normalize_class_name(&interfaces[idx]);
+            if interfaces[..idx]
+                .iter()
+                .any(|i| normalize_class_name(i) == current)
+            {
+                interfaces.remove(idx);
+                continue;
+            }
             if let Some(idef) = self
                 .classes
                 .get(&normalize_class_name(&interfaces[idx]))
@@ -4314,15 +4358,7 @@ impl Vm {
                     }
                 }
             }
-            let current = normalize_class_name(&interfaces[idx]);
-            if interfaces[..idx]
-                .iter()
-                .any(|i| normalize_class_name(i) == current)
-            {
-                interfaces.remove(idx);
-            } else {
-                idx += 1;
-            }
+            idx += 1;
         }
 
         // 2. Mix in traits: the using class becomes the owner of every trait member.
@@ -6915,40 +6951,6 @@ impl Vm {
             return Ok(outcome);
         }
         let val = match lower.as_slice() {
-            b"var_dump" => {
-                for arg in &spec.args {
-                    let val = &frames.last().unwrap().regs[arg.reg.0 as usize];
-                    let bytes = val.var_dump_bytes(&self.heap);
-                    self.write_output(&bytes, host).map_err(|err| {
-                        Diagnostic::runtime_error(
-                            format!("stdout write error: {err}"),
-                            self.units[unit_id.0].source_path.clone(),
-                            line,
-                        )
-                    })?;
-                }
-                Ok(Value::Null)
-            }
-            b"print_r" => {
-                if let Some(first) = spec.args.first() {
-                    let val = &frames.last().unwrap().regs[first.reg.0 as usize];
-                    let bytes = val.print_r_bytes(&self.heap);
-                    let return_str = spec.args.get(1).is_some_and(|a| {
-                        frames.last().unwrap().regs[a.reg.0 as usize].to_bool(&self.heap)
-                    });
-                    if return_str {
-                        return Ok(BuiltinOutcome::Value(Value::Bytes(bytes)));
-                    }
-                    self.write_output(&bytes, host).map_err(|err| {
-                        Diagnostic::runtime_error(
-                            format!("stdout write error: {err}"),
-                            self.units[unit_id.0].source_path.clone(),
-                            line,
-                        )
-                    })?;
-                }
-                Ok(Value::Bool(true))
-            }
             b"spl_autoload_register" => {
                 if let Some(first) = spec.args.first() {
                     let cb = self.read_deref(frames, first.reg);

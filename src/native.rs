@@ -119,12 +119,16 @@ fn parse_decl((sig, func): &NativeDecl) -> Native {
 fn table() -> &'static HashMap<&'static [u8], Native> {
     static TABLE: OnceLock<HashMap<&'static [u8], Native>> = OnceLock::new();
     TABLE.get_or_init(|| {
-        [crate::ext_fs::FUNCTIONS, crate::ext_runtime::FUNCTIONS]
-            .into_iter()
-            .flatten()
-            .map(parse_decl)
-            .map(|n| (n.name.as_bytes(), n))
-            .collect()
+        [
+            crate::dump::FUNCTIONS,
+            crate::ext_fs::FUNCTIONS,
+            crate::ext_runtime::FUNCTIONS,
+        ]
+        .into_iter()
+        .flatten()
+        .map(parse_decl)
+        .map(|n| (n.name.as_bytes(), n))
+        .collect()
     })
 }
 
@@ -382,6 +386,13 @@ impl Call<'_, '_> {
             Some(slot) => vm.assign_var_slot(self.frames, slot, val),
             None => vm.heap.release_value(&val),
         }
+    }
+
+    /// Script output (through the output buffers).
+    pub(crate) fn write(&mut self, vm: &mut Vm, bytes: &[u8]) -> Result<(), Fail> {
+        vm.write_output(bytes, self.host).map_err(|err| {
+            Fail::Abort(vm.fatal_here(self.frames, format!("stdout write error: {err}")))
+        })
     }
 
     pub(crate) fn warn(&mut self, vm: &mut Vm, msg: impl AsRef<str>) {

@@ -5,6 +5,7 @@ pub mod bytecode;
 pub mod capability;
 pub mod cli;
 pub mod compiler;
+mod dump;
 pub mod ext_date;
 mod ext_fs;
 pub mod ext_hash;

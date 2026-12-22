@@ -1,9 +1,7 @@
 use std::cmp::Ordering;
 
 use crate::bytecode::TypeHint;
-use crate::heap::{
-    ArrayId, ArrayKey, ClosureId, ExceptionId, GeneratorId, Heap, ObjectId, RefId, WeakRefId,
-};
+use crate::heap::{ArrayId, ClosureId, ExceptionId, GeneratorId, Heap, ObjectId, RefId, WeakRefId};
 
 /// Core PHP runtime value representation.
 #[derive(Debug, Clone, PartialEq)]
@@ -134,187 +132,6 @@ impl Value {
             Self::WeakRef(_) => b"WeakReference".to_vec(),
             Self::Resource(n) => format!("Resource id #{n}").into_bytes(),
             Self::Ref(_) => unreachable!(),
-        }
-    }
-
-    pub fn print_r_bytes(&self, heap: &Heap) -> Vec<u8> {
-        let mut out = Vec::new();
-        self.write_print_r(heap, &mut out, 0);
-        out
-    }
-
-    pub fn write_print_r(&self, heap: &Heap, out: &mut Vec<u8>, indent: usize) {
-        match heap.deref_value(self) {
-            Self::Array(id) => {
-                let arr = heap.array(*id);
-                out.extend_from_slice(b"Array\n");
-                for _ in 0..indent {
-                    out.push(b' ');
-                }
-                out.extend_from_slice(b"(\n");
-                for (k, v) in arr.raw_entries().iter().flatten() {
-                    for _ in 0..(indent + 4) {
-                        out.push(b' ');
-                    }
-                    out.push(b'[');
-                    match k {
-                        ArrayKey::Int(n) => out.extend_from_slice(n.to_string().as_bytes()),
-                        ArrayKey::Bytes(b) => out.extend_from_slice(b),
-                    }
-                    out.extend_from_slice(b"] => ");
-                    v.write_print_r(heap, out, indent + 8);
-                    out.push(b'\n');
-                }
-                for _ in 0..indent {
-                    out.push(b' ');
-                }
-                out.extend_from_slice(b")\n");
-            }
-            Self::Object(id) => {
-                let obj = heap.object(*id);
-                out.extend_from_slice(&obj.class_name);
-                out.extend_from_slice(b" Object\n");
-                for _ in 0..indent {
-                    out.push(b' ');
-                }
-                out.extend_from_slice(b"(\n");
-                for pname in &obj.prop_order {
-                    if let Some(v) = obj.props.get(pname) {
-                        for _ in 0..(indent + 4) {
-                            out.push(b' ');
-                        }
-                        out.push(b'[');
-                        out.extend_from_slice(pname);
-                        out.extend_from_slice(b"] => ");
-                        v.write_print_r(heap, out, indent + 8);
-                        out.push(b'\n');
-                    }
-                }
-                for _ in 0..indent {
-                    out.push(b' ');
-                }
-                out.extend_from_slice(b")\n");
-            }
-            other => {
-                out.extend_from_slice(&other.to_echo_bytes(heap));
-            }
-        }
-    }
-
-    pub fn var_dump_bytes(&self, heap: &Heap) -> Vec<u8> {
-        let mut out = Vec::new();
-        self.write_var_dump(heap, &mut out, 0, false);
-        out
-    }
-
-    pub fn write_var_dump(&self, heap: &Heap, out: &mut Vec<u8>, indent: usize, is_ref: bool) {
-        for _ in 0..indent {
-            out.push(b' ');
-        }
-        if is_ref {
-            out.push(b'&');
-        }
-        match self {
-            Self::Ref(id) => {
-                heap.ref_val(*id).write_var_dump(heap, out, 0, false);
-            }
-            Self::Undefined | Self::Null => out.extend_from_slice(b"NULL\n"),
-            Self::Bool(true) => out.extend_from_slice(b"bool(true)\n"),
-            Self::Bool(false) => out.extend_from_slice(b"bool(false)\n"),
-            Self::Int(n) => out.extend_from_slice(format!("int({n})\n").as_bytes()),
-            Self::Resource(n) => {
-                out.extend_from_slice(format!("resource({n}) of type (stream)\n").as_bytes());
-            }
-            Self::Float(f) => {
-                out.extend_from_slice(format!("float({})\n", format_php_float_repr(*f)).as_bytes());
-            }
-            Self::Bytes(b) => {
-                out.extend_from_slice(format!("string({}) \"", b.len()).as_bytes());
-                out.extend_from_slice(b);
-                out.extend_from_slice(b"\"\n");
-            }
-            Self::Array(id) => {
-                let arr = heap.array(*id);
-                out.extend_from_slice(format!("array({}) {{\n", arr.len()).as_bytes());
-                for (k, v) in arr.raw_entries().iter().flatten() {
-                    for _ in 0..(indent + 2) {
-                        out.push(b' ');
-                    }
-                    match k {
-                        ArrayKey::Int(n) => {
-                            out.extend_from_slice(format!("[{n}]=>\n").as_bytes());
-                        }
-                        ArrayKey::Bytes(b) => {
-                            out.extend_from_slice(b"[\"");
-                            out.extend_from_slice(b);
-                            out.extend_from_slice(b"\"]=>\n");
-                        }
-                    }
-                    match v {
-                        Self::Ref(rid) => {
-                            heap.ref_val(*rid)
-                                .write_var_dump(heap, out, indent + 2, false);
-                        }
-                        other => other.write_var_dump(heap, out, indent + 2, false),
-                    }
-                }
-                for _ in 0..indent {
-                    out.push(b' ');
-                }
-                out.extend_from_slice(b"}\n");
-            }
-            Self::Object(id) => {
-                let obj = heap.object(*id);
-                let live_props: Vec<(&Vec<u8>, &Value)> = obj
-                    .prop_order
-                    .iter()
-                    .filter_map(|k| obj.props.get(k).map(|v| (k, v)))
-                    .collect();
-                out.extend_from_slice(
-                    format!(
-                        "object({})#{} ({}) {{\n",
-                        String::from_utf8_lossy(&obj.class_name),
-                        id.index + 1,
-                        live_props.len()
-                    )
-                    .as_bytes(),
-                );
-                for (pname, pval) in live_props {
-                    for _ in 0..(indent + 2) {
-                        out.push(b' ');
-                    }
-                    out.extend_from_slice(b"[\"");
-                    out.extend_from_slice(pname);
-                    out.extend_from_slice(b"\"]=>\n");
-                    pval.write_var_dump(heap, out, indent + 2, false);
-                }
-                for _ in 0..indent {
-                    out.push(b' ');
-                }
-                out.extend_from_slice(b"}\n");
-            }
-            Self::Closure(_) => out.extend_from_slice(b"object(Closure)#1 (0) {\n}\n"),
-            Self::Generator(id) => {
-                out.extend_from_slice(
-                    format!("object(Generator)#{} (0) {{\n}}\n", id.index + 1).as_bytes(),
-                );
-            }
-            Self::WeakRef(id) => {
-                out.extend_from_slice(
-                    format!("object(WeakReference)#{} (0) {{\n}}\n", id.index + 1).as_bytes(),
-                );
-            }
-            Self::Exception(id) => {
-                let exc = heap.exception(*id);
-                out.extend_from_slice(
-                    format!(
-                        "object({})#{} (0) {{\n}}\n",
-                        String::from_utf8_lossy(&exc.class_name),
-                        id.index + 1
-                    )
-                    .as_bytes(),
-                );
-            }
         }
     }
 
@@ -471,10 +288,15 @@ impl Value {
                 if arr_a.len() != arr_b.len() {
                     return false;
                 }
-                let it_a = arr_a.raw_entries().iter().flatten();
-                let it_b = arr_b.raw_entries().iter().flatten();
-                it_a.zip(it_b)
-                    .all(|((ka, va), (kb, vb))| ka == kb && va.php_identical(vb, heap))
+                let mut pairs = arr_a
+                    .raw_entries()
+                    .iter()
+                    .flatten()
+                    .zip(arr_b.raw_entries().iter().flatten());
+                heap.compare_nested(|| {
+                    pairs.all(|((ka, va), (kb, vb))| ka == kb && va.php_identical(vb, heap))
+                })
+                .unwrap_or(false)
             }
             (Self::Object(a), Self::Object(b)) => a == b,
             (Self::Closure(a), Self::Closure(b)) => a == b,
@@ -532,11 +354,14 @@ impl Value {
                 if arr_a.len() != arr_b.len() {
                     return false;
                 }
-                arr_a
-                    .raw_entries()
-                    .iter()
-                    .flatten()
-                    .all(|(ka, va)| arr_b.get(ka).is_some_and(|vb| va.php_eq(vb, heap)))
+                heap.compare_nested(|| {
+                    arr_a
+                        .raw_entries()
+                        .iter()
+                        .flatten()
+                        .all(|(ka, va)| arr_b.get(ka).is_some_and(|vb| va.php_eq(vb, heap)))
+                })
+                .unwrap_or(false)
             }
             (Self::Object(a), Self::Object(b)) => {
                 if a == b {
@@ -546,10 +371,13 @@ impl Value {
                 let ob = heap.object(*b);
                 oa.class_name.eq_ignore_ascii_case(&ob.class_name)
                     && oa.props.len() == ob.props.len()
-                    && oa
-                        .props
-                        .iter()
-                        .all(|(k, va)| ob.props.get(k).is_some_and(|vb| va.php_eq(vb, heap)))
+                    && heap
+                        .compare_nested(|| {
+                            oa.props.iter().all(|(k, va)| {
+                                ob.props.get(k).is_some_and(|vb| va.php_eq(vb, heap))
+                            })
+                        })
+                        .unwrap_or(false)
             }
             (Self::Closure(a), Self::Closure(b)) => a == b,
             (Self::Generator(a), Self::Generator(b)) => a == b,
@@ -600,6 +428,52 @@ impl Value {
                     Some(a.as_slice().cmp(b.as_slice()))
                 }
             }
+            (Self::Array(a), Self::Array(b)) => {
+                let (arr_a, arr_b) = (heap.array(*a), heap.array(*b));
+                match arr_a.len().cmp(&arr_b.len()) {
+                    Ordering::Equal => {}
+                    other => return Some(other),
+                }
+                heap.compare_nested(|| {
+                    for (k, va) in arr_a.raw_entries().iter().flatten() {
+                        // Arrays with different keys are uncomparable.
+                        let ord = va.php_cmp(arr_b.get(k)?, heap)?;
+                        if ord != Ordering::Equal {
+                            return Some(ord);
+                        }
+                    }
+                    Some(Ordering::Equal)
+                })?
+            }
+            (Self::Array(_), _) => Some(Ordering::Greater),
+            (_, Self::Array(_)) => Some(Ordering::Less),
+            (Self::Object(a), Self::Object(b)) => {
+                if a == b {
+                    return Some(Ordering::Equal);
+                }
+                let (oa, ob) = (heap.object(*a), heap.object(*b));
+                if !oa.class_name.eq_ignore_ascii_case(&ob.class_name) {
+                    return None;
+                }
+                match oa.props.len().cmp(&ob.props.len()) {
+                    Ordering::Equal => {}
+                    other => return Some(other),
+                }
+                heap.compare_nested(|| {
+                    for name in &oa.prop_order {
+                        let Some(va) = oa.props.get(name) else {
+                            continue;
+                        };
+                        let ord = va.php_cmp(ob.props.get(name)?, heap)?;
+                        if ord != Ordering::Equal {
+                            return Some(ord);
+                        }
+                    }
+                    Some(Ordering::Equal)
+                })?
+            }
+            (Self::Null, Self::Object(_)) => Some(Ordering::Less),
+            (Self::Object(_), Self::Null) => Some(Ordering::Greater),
             _ => None,
         }
     }

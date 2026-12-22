@@ -24,6 +24,7 @@ pub fn compile(source: &SourceFile, ast: &ast::Program) -> Result<Program, Diagn
         strict_types: ast.strict_types,
         current_namespace: None,
         use_aliases: HashMap::new(),
+        fn_scope: Vec::new(),
     };
 
     state
@@ -68,8 +69,12 @@ fn empty_chunk(name: Vec<u8>, return_type: Option<TypeHint>, strict_types: bool)
         capture_bindings: Vec::new(),
         exception_regions: Vec::new(),
         static_count: 0,
+        line: 0,
     }
 }
+
+/// Name given to anonymous functions until [`ProgramCompiler::closure_name`] locates them.
+const CLOSURE: &[u8] = b"{closure}";
 
 struct ProgramCompiler<'a> {
     source: &'a SourceFile,
@@ -79,6 +84,8 @@ struct ProgramCompiler<'a> {
     strict_types: bool,
     current_namespace: Option<Vec<u8>>,
     use_aliases: HashMap<Vec<u8>, Vec<u8>>,
+    /// Names of the functions being compiled, outermost first.
+    fn_scope: Vec<Vec<u8>>,
 }
 
 impl<'a> ProgramCompiler<'a> {
@@ -86,6 +93,22 @@ impl<'a> ProgramCompiler<'a> {
         let id = ConstId(self.constants.len() as u32);
         self.constants.push(constant);
         id
+    }
+
+    /// `{closure:<enclosing function or file>:<line>}`.
+    fn closure_name(&self, line: u32) -> Vec<u8> {
+        let mut out = b"{closure:".to_vec();
+        match self.fn_scope.last() {
+            Some(f) => {
+                out.extend_from_slice(f);
+                if !f.starts_with(b"{closure:") {
+                    out.extend_from_slice(b"()");
+                }
+            }
+            None => out.extend_from_slice(self.source.path().as_os_str().as_encoded_bytes()),
+        }
+        out.extend_from_slice(format!(":{line}}}").as_bytes());
+        out
     }
 
     fn qualify_decl_name(&self, name: &[u8]) -> Vec<u8> {
@@ -225,6 +248,13 @@ impl<'a> ProgramCompiler<'a> {
         end_span: Span,
     ) -> Result<FuncId, Diagnostic> {
         let func_id = FuncId(self.functions.len() as u32);
+        let decl_line = self.source.line_col(end_span.start).line;
+        let name = if name == CLOSURE {
+            self.closure_name(decl_line)
+        } else {
+            name
+        };
+        self.fn_scope.push(name.clone());
         let resolved_ret = return_type.as_ref().map(|h| self.resolve_type_hint(h));
         self.functions.push(empty_chunk(
             name.clone(),
@@ -285,6 +315,8 @@ impl<'a> ProgramCompiler<'a> {
         let mut chunk = fn_c.finish_chunk();
         chunk.params = param_specs;
         chunk.captures = capture_specs;
+        chunk.line = decl_line;
+        self.fn_scope.pop();
         self.functions[func_id.0 as usize] = chunk;
         Ok(func_id)
     }
@@ -528,6 +560,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
             capture_bindings: self.capture_bindings,
             exception_regions: self.exception_regions,
             static_count: self.static_count,
+            line: 0,
         }
     }
 
@@ -2118,7 +2151,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     span: body_expr.span,
                 };
                 let func_id = self.prog.compile_function(
-                    b"{closure}".to_vec(),
+                    CLOSURE.to_vec(),
                     params,
                     &uses,
                     return_type.clone(),
@@ -2429,7 +2462,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 self.capture_bindings.push(bindings);
 
                 let func_id = self.prog.compile_function(
-                    b"{closure}".to_vec(),
+                    CLOSURE.to_vec(),
                     params,
                     uses,
                     return_type.clone(),

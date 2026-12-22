@@ -16,6 +16,10 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// Extra memory for shutdown functions after the memory limit.
 const SHUTDOWN_MEMORY: usize = 2 * 1024 * 1024;
 
+/// The allocator refuses to go beyond twice the memory limit plus this. Buffers double when they
+/// grow, so a script must be able to overshoot its limit briefly to get the regular fatal error.
+const HARD_MEMORY_SLACK: usize = 64 * 1024 * 1024;
+
 pub const DEFAULT_MEMORY_LIMIT: usize = 128 * 1024 * 1024;
 
 /// Independent execution resource budget for a single VM run.
@@ -90,10 +94,14 @@ impl Meter {
     }
 
     pub(crate) fn set_memory_limit(&mut self, limit: Option<usize>) {
-        self.mem_ceiling = limit.map(|l| {
+        let above_base = |bytes: usize| {
             self.mem_base
-                .saturating_add(isize::try_from(l).unwrap_or(isize::MAX))
-        });
+                .saturating_add(isize::try_from(bytes).unwrap_or(isize::MAX))
+        };
+        self.mem_ceiling = limit.map(above_base);
+        phpx_os::set_thread_memory_ceiling(
+            limit.map(|l| above_base(l.saturating_mul(2).saturating_add(HARD_MEMORY_SLACK))),
+        );
     }
 
     /// `set_time_limit()` restarts the CPU timer from zero.
