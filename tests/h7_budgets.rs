@@ -121,19 +121,21 @@ fn database_waits_end_at_the_wall_deadline() {
     assert_eq!(r.stdout, "");
     assert!(r.time < Duration::from_secs(4), "{:?}", r.time);
 
-    // Another connection holds the lock.
-    let db = temp_file("lock.db");
-    let r = run(
-        limit,
-        &format!(
-            "$a = new PDO('sqlite:{0}'); $a->exec('CREATE TABLE t (x)'); $a->exec('BEGIN EXCLUSIVE');
-             $b = new PDO('sqlite:{0}'); $b->exec('INSERT INTO t VALUES (1)'); echo 'after';",
-            db.display()
-        ),
-    );
-    let _ = fs::remove_file(&db);
-    assert!(r.stderr.contains("Maximum wall-clock time"), "{}", r.stderr);
-    assert!(r.stdout.is_empty() && r.time < Duration::from_secs(4));
+    // Another connection holds the lock. Repeated, as the wait must never end before the deadline.
+    for _ in 0..10 {
+        let db = temp_file("lock.db");
+        let r = run(
+            &["--max-wall-time=0.1"],
+            &format!(
+                "$a = new PDO('sqlite:{0}'); $a->exec('CREATE TABLE t (x)'); $a->exec('BEGIN EXCLUSIVE');
+                 $b = new PDO('sqlite:{0}'); $b->exec('INSERT INTO t VALUES (1)'); echo 'after';",
+                db.display()
+            ),
+        );
+        let _ = fs::remove_file(&db);
+        assert!(r.stderr.contains("Maximum wall-clock time"), "{}", r.stderr);
+        assert!(r.stdout.is_empty() && r.time < Duration::from_secs(4));
+    }
 
     // A server that accepts and never answers.
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();

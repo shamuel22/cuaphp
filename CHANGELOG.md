@@ -37,6 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - **Host memory exhaustion:** `var_dump()`, `print_r()`, and `var_export()` of objects or arrays that contain themselves recursed without end and grew their output far beyond `memory_limit`. They now print `*RECURSION*`, stop at the memory limit, and match PHP's visibility labels. As a second line of defence, the allocator refuses to grow past twice the memory limit plus 64 MiB. Cyclic interface declarations and comparisons of cyclic values also end with an error instead of looping (`tests/rc_memory_safety.rs`).
+- A SQLite lock wait could end up to a millisecond before the elapsed-time deadline and throw a catchable `database is locked` exception instead of the time-limit error.
 - Object handles (`#1`) are reused as in PHP, and closures are named `{closure:function():line}`.
 - Very long operator chains no longer overflow the native stack.
 - Conflicting or signed `Content-Length` headers are rejected. The `Proxy` request header is not exposed as `HTTP_PROXY`.

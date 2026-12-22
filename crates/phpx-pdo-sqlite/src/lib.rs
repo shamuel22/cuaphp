@@ -191,7 +191,9 @@ impl SqliteConnection {
         }
         *self.deadline = deadline;
         let busy = deadline.map_or(BUSY_TIMEOUT_MS, |d| {
-            let left = d.saturating_duration_since(Instant::now()).as_millis();
+            // Rounded up: a wait that ends before the deadline would look like an ordinary lock
+            // error, which PHP code can catch.
+            let left = d.saturating_duration_since(Instant::now()).as_millis() + 1;
             c_int::try_from(left).map_or(BUSY_TIMEOUT_MS, |ms| ms.min(BUSY_TIMEOUT_MS))
         });
         let arg: *mut Option<Instant> = &mut *self.deadline;
