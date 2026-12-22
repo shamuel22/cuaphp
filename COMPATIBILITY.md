@@ -2,15 +2,32 @@
 
 PHPX targets observable behavioral parity with pinned official PHP releases. We do **not** publish vague percentage claims (such as "90% PHP compatible"). Instead, every profile freezes its test corpus before running and reports exact counts with visible exclusions and pending items.
 
-## Target Reference Profile (Initial)
+## Supported Profile
 
 | Dimension | Pinned Target |
 |---|---|
 | **PHP Version** | PHP `8.5.14` (CLI SAPI, 64-bit integers, NTS) |
 | **Platform** | Linux `x86_64` |
 | **Execution Path** | Independent Rust runtime (zero Zend / `libphp` in execution path) |
-| **Status** | Experimental / H8 complete (`20 of 20` Stage 4 PASS, `10 of 10` official `run-tests.php` PASS, `10 of 10` H6 HTTP/PDO Invoice parity PASS + real PostgreSQL 18) |
-| **PHPX Release Version** | `0.1.0-alpha.0` (versioned independently from PHP) |
+| **PHPX version** | `0.1.0-rc.1` (versioned independently from PHP) |
+| **Included** | Command-line scripts. The *Classic Supervised HTTP* service: `phpx serve`, one request at a time per worker process, in the `classic` or `restricted` profile |
+| **Extensions** | Core, ctype, date, filter, hash, json, mbstring, pcre, PDO, pdo_pgsql, pdo_sqlite, Reflection, session, SPL, standard, zlib. Several are partial: see the counts and gaps below |
+| **Status** | Release candidate. Every case of the suites in this repository passes. Not done: the 24-hour soak, and a test of the exact binary on a second machine |
+
+**Not included:** other operating systems and architectures, the development server `phpx -S` in production, other databases, ZTS, frameworks, and Composer. They may work, but nobody has verified them.
+
+### Evidence for this version
+
+| Check | Result | Repeat it with |
+|---|---|---|
+| Rust tests, debug and release | 159 of 159 | `cargo test --workspace --locked` |
+| Recorded-output language tests, included above | 22 fixtures, each identical to PHP 8.5.14 | `cargo test --test language_fixtures` |
+| Differential cases | 20 of 20 | `tools/compat/compare.py` |
+| HTTP and PDO parity, through `phpx -S` and `phpx serve` | 10 of 10 each | `tools/compat/verify_h6_parity.py` |
+| The same suites with each optimization and all together | 7 combinations, all pass | `tools/compat/matrix.py` |
+| Official PHPT corpus | 6,713 of 14,069 pass | `tools/compat/phpt_corpus.py` |
+| Runs without PHP | No `libphp`, no `PATH` | CI, step *Verify PHP-less binary execution* |
+| Soak | Passed: 59,852 requests in 5 minutes, not 24 hours | [Report](reports/h9-soak-5min.json), [how to run it](docs/SOAK.md) |
 
 ## Consolidated Test Outcome Taxonomy
 
@@ -45,26 +62,38 @@ Results on Linux x86_64, run with the official `run-tests.php`, each engine proc
 
 | Area | PASSED | FAILED | SKIPPED | BORKED | XFAILED | NOT RUN |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend` | 2483 | 2816 | 140 | 0 | 1 | 0 |
+| `Zend` | 2539 | 2758 | 142 | 0 | 1 | 0 |
 | `ext/bcmath` | 0 | 1 | 169 | 0 | 0 | 0 |
-| `ext/ctype` | 30 | 18 | 1 | 0 | 0 | 0 |
-| `ext/date` | 39 | 650 | 16 | 5 | 0 | 0 |
-| `ext/filter` | 24 | 102 | 1 | 0 | 3 | 0 |
-| `ext/hash` | 5 | 73 | 8 | 0 | 0 | 0 |
-| `ext/json` | 41 | 53 | 3 | 0 | 0 | 0 |
-| `ext/mbstring` | 34 | 284 | 135 | 0 | 0 | 0 |
+| `ext/ctype` | 37 | 11 | 1 | 0 | 0 | 0 |
+| `ext/date` | 510 | 179 | 16 | 5 | 0 | 0 |
+| `ext/filter` | 80 | 46 | 1 | 0 | 3 | 0 |
+| `ext/hash` | 15 | 63 | 8 | 0 | 0 | 0 |
+| `ext/json` | 84 | 10 | 3 | 0 | 0 | 0 |
+| `ext/mbstring` | 118 | 200 | 135 | 0 | 0 | 0 |
 | `ext/pcre` | 144 | 13 | 12 | 6 | 0 | 0 |
 | `ext/pdo` | 1 | 6 | 128 | 0 | 0 | 0 |
 | `ext/pdo_sqlite` | 9 | 79 | 7 | 1 | 0 | 1 |
-| `ext/reflection` | 17 | 516 | 11 | 0 | 0 | 0 |
-| `ext/session` | 10 | 265 | 0 | 1 | 1 | 0 |
-| `ext/spl` | 520 | 274 | 8 | 0 | 1 | 0 |
-| `ext/standard` | 2046 | 1250 | 617 | 38 | 0 | 0 |
-| `ext/tokenizer` | 2 | 52 | 0 | 0 | 0 | 0 |
-| `tests` | 463 | 377 | 56 | 1 | 1 | 0 |
-| **Total** | **5868** | **6829** | **1312** | **52** | **7** | **1** |
+| `ext/reflection` | 21 | 508 | 15 | 0 | 0 | 0 |
+| `ext/session` | 93 | 182 | 0 | 1 | 1 | 0 |
+| `ext/spl` | 520 | 273 | 9 | 0 | 1 | 0 |
+| `ext/standard` | 2076 | 1220 | 617 | 38 | 0 | 0 |
+| `ext/tokenizer` | 0 | 0 | 54 | 0 | 0 | 0 |
+| `tests` | 466 | 374 | 56 | 1 | 1 | 0 |
+| **Total** | **6713** | **5923** | **1373** | **52** | **7** | **1** |
 
-`FAILED` includes tests for functions, classes, and syntax PHPX does not have yet; they are not hidden as skips. `BORKED` tests need files from other extensions' test directories or are malformed for the harness. One test is not run because it is a redirect the harness does not report.
+### Exclusions
+
+Nothing was left out of the areas above because it fails. These are the reasons why a test has no verdict:
+
+| Outcome | Why |
+|---|---|
+| `SKIPPED` | The test asks for something this environment or PHPX lacks: extensions that `phpx -m` does not list (all of `bcmath` and `tokenizer`), other platforms, root, network access, or a database server |
+| `BORKED` | The test needs files from the test directories of other extensions, or is malformed for the harness |
+| `NOT RUN` | One test is a redirect the harness does not report |
+
+Not part of the corpus: tests of extensions PHPX does not have (cURL, DOM, GD, intl, MySQL, OpenSSL, Phar, and others), of OPcache and its JIT, and of the FPM, CGI, and phpdbg interfaces. They would all be skipped.
+
+`FAILED` includes tests for functions, classes, and syntax PHPX does not have yet; they are not hidden as skips.
 
 `tools/compat/phpt-passing.txt` lists the passing tests. This command repeats the run and fails if any of them regressed:
 
@@ -72,9 +101,15 @@ Results on Linux x86_64, run with the official `run-tests.php`, each engine proc
 python3 tools/compat/phpt_corpus.py --php .local/php-8.5.14/bin/php --engine target/release/phpx --src <php-src>
 ```
 
+Eight tests that passed before this version do not pass now, for these reasons:
+
+- `ext/mbstring`: `bug25140`, `bug60306`, `bug81693`, `oom_mb_str_split_length`, and `oom_mb_substr_length` use encodings that PHPX used to ignore and now refuses.
+- `ext/tokenizer`: `003` and `no_inline_html_split`. The extension was an imitation and has been removed.
+- `ext/filter/tests/filter_throw_on_failure_leak` compares `memory_get_usage()` exactly. Memory does not grow, but differs by one byte.
+
 ### Known language gaps
 
-- Property hooks, `goto`, fibers, and lazy objects are not implemented and end with an error.
+- Property hooks, fibers, and lazy objects are not implemented and end with an error.
 - Functions declared with `&` return a copy: `$x = &f()` does not alias.
 - A static property cannot be made a reference (`A::$x = &$y`).
 - `"${var}"` works but does not report PHP 8.2's deprecation.
@@ -83,8 +118,13 @@ python3 tools/compat/phpt_corpus.py --php .local/php-8.5.14/bin/php --engine tar
 - Memory-limit messages state a different allocation size.
 - With `--bootstrap`, `get_included_files()` lists the bootstrap file first; PHP lists the main script before the `auto_prepend_file`.
 - Strings are copied when they are assigned, not shared. Many copies of a long string use more memory than in PHP.
-- PHPX has 530 of the 989 functions of the reference build. `function_exists()` tells which.
-- `Reflection`, `date`, and `standard` are partial, as the counts show.
+- PHPX has 591 of the 989 functions of the reference build. `function_exists()` tells which.
+- `Reflection` covers constructor injection and attributes, and little else. `new ReflectionMethod(...)`, `ReflectionFunction`, and `ReflectionEnum` do not exist. This is the most common reason why a library fails.
+- `date`: `DateTimeZone::listAbbreviations()`, `strftime()`, and the sunrise functions do not exist. Only common abbreviations of time zones are known. Zones come from the operating system. Comparing two `DateInterval` objects gives `false` without PHP's warning.
+- `mbstring` refuses encodings other than UTF-8, UTF-16, UTF-32, ISO-8859-1, ISO-8859-15, Windows-1252, and ASCII.
+- `hash()` has MD5, SHA-1, SHA-2, and CRC32, and no incremental functions. `zlib` has no functions on files.
+- `session`: files only. The cookie is named `PHPXSESSID` and is `HttpOnly`, and only IDs created by the server are accepted (`session.use_strict_mode`).
+- Messages about headers that were already sent do not say where output began.
 - SPL's classes are written in PHP and slower than PHP's. A plain array is the faster choice for large data.
 
 ## Non-Goals for Initial Profiles

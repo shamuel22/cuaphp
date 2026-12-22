@@ -52,6 +52,9 @@ jobs:
           env -i PATH=/nonexistent ./target/release/phpx tools/compat/cases/1_03_precedence.php | od -An -tx1 | grep -q '31 34 0a'
           ! ldd ./target/release/phpx | grep -qi 'libphp'
 
+      - name: Short soak of the supervised service
+        run: python3 tools/soak/soak.py --engine target/release/phpx --minutes 2 --json "$RUNNER_TEMP/soak.json"
+
       - name: Keep the binary for the parity job
         uses: actions/upload-artifact@v4
         with:

@@ -1,5 +1,7 @@
 # H6 Report: Classic HTTP Runtime, PDO (SQLite & PostgreSQL) & Transactional Invoice Parity
 
+> **Historical report.** It describes the state at the end of this milestone. Many of the gaps it lists have since been closed. The current state is in [COMPATIBILITY.md](../COMPATIBILITY.md) and [MIGRATION.md](MIGRATION.md).
+
 > **Honest Scope Statement:** Milestone H6 delivers PHPX's Classic per-request HTTP server, real transactional PDO drivers (SQLite & PostgreSQL), and full verification of the Brief §8 transactional Invoice Reference Application (`examples/invoice-app/public/index.php`) against both pinned PHP `8.5.14` and real PostgreSQL 18. Unmodified Laravel 13, Symfony, and WordPress do **not** yet boot on PHPX because the remaining extensions and engine hooks documented in [`docs/H5_COMPOSER_LARAVEL_GAPS.md`](H5_COMPOSER_LARAVEL_GAPS.md) (`ext-pcre`, `ext-mbstring`, `ext-openssl`, `ext-hash`, `ext-curl`, `ext-dom`/`xml`, `ext-fileinfo`, `ext-filter`, `ext-ctype`, `ext-tokenizer`, `DateTimeImmutable`, and native `ArrayAccess`/`IteratorAggregate` dispatch) remain pending.
 
 ## 1. Delivered Architecture

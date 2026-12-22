@@ -1,8 +1,13 @@
 # Security Policy
 
-## Project Maturity Notice
+## Supported Versions
 
-PHPX is currently in an **early experimental development stage** and must **not** be used in production until a supported profile is formally validated and released.
+| Version | Security fixes |
+|---|---|
+| `0.1.0-rc.1` and later release candidates | The latest one only |
+| Earlier versions | No |
+
+PHPX `0.1.0-rc.1` is a **release candidate**, not a stable release. It has not run for 24 hours under load, has been measured on one machine only, and nobody outside the project has audited it. Do not entrust it with production data without your own tests. Its supported profile is stated in [README.md](README.md), and how fixes are made in [docs/SERVICE.md](docs/SERVICE.md#maintenance-policy).
 
 ## Reporting a Vulnerability
 
@@ -27,17 +32,17 @@ We will acknowledge receipt as promptly as possible, coordinate a verified fix w
 
 ## Native Code Audit
 
-`unsafe` code exists only in five small crates, each of which exposes a safe interface. The engine (`src/`) forbids it. Every `unsafe` block states why it is sound, and Clippy rejects one that does not (`undocumented_unsafe_blocks`).
+`unsafe` code exists only in five small crates, each of which exposes a safe interface. The engine (`src/`) forbids it (`#![forbid(unsafe_code)]`). Every `unsafe` block states why it is sound, and Clippy rejects one that does not (`undocumented_unsafe_blocks`).
 
-| Crate | Library | What crosses the boundary |
-|---|---|---|
-| `phpx-openssl` | OpenSSL | One TLS client connection per value. It owns its socket and closes it after OpenSSL has let go of it. TLS 1.2 or later. |
-| `phpx-pdo-sqlite` | SQLite | One connection per value. Statements never leave a call. Text and blobs are copied in both directions. |
-| `phpx-pcre2` | PCRE2 | One compiled pattern per value. Match data never leaves a call. |
-| `phpx-zlib` | zlib | Nothing: each call takes and returns bytes. |
-| `phpx-os` | glibc | Numbers, and the memory allocator. No pointers or descriptors. |
+| Crate | `unsafe` blocks | Library | What crosses the boundary |
+|---|---:|---|---|
+| `phpx-openssl` | 30 | OpenSSL 3 | One TLS client connection per value. It owns its socket and closes it after OpenSSL has let go of it. TLS 1.2 or later. |
+| `phpx-pdo-sqlite` | 44 | SQLite 3 | One connection per value. Statements never leave a call. Text and blobs are copied in both directions. |
+| `phpx-pcre2` | 11 | PCRE2 | One compiled pattern per value. Match data never leaves a call. |
+| `phpx-zlib` | 9 | zlib | Nothing: each call takes and returns bytes. |
+| `phpx-os` | 12 | glibc | Numbers, one path that is copied, and the memory allocator. Clocks, limits, and signals. |
 
-Last audited before release `0.1.0-rc.1`. Findings, all fixed:
+The project itself audited these crates before release `0.1.0-rc.1`. That is not an independent audit. For every block we checked the lifetime and ownership of each pointer, integer conversions of lengths, error paths, use from several threads, and callbacks. Findings, all fixed:
 
 - `phpx-openssl`: the socket's timeout was ignored inside TLS, so a silent PostgreSQL server could hold a worker until the supervisor killed it. Errors left by an earlier call could be reported for the next one.
 - `phpx-zlib`: inputs over 4 GiB were cut off without an error.
@@ -47,6 +52,17 @@ Last audited before release `0.1.0-rc.1`. Findings, all fixed:
 Known limits:
 
 - A regular expression is limited by `pcre.backtrack_limit` (1,000,000), `pcre.recursion_limit` (100,000), and 64 MiB of match heap, not by the script's time budget. Raising the limits raises the time one call can take.
+- If the operating system refuses memory below `memory_limit`, the process ends at once. In the service, that is a lost worker and a `502`. Keep `--worker-memory` well above `memory_limit`.
 - Memory that these libraries allocate does not count towards `memory_limit`. In the service, the address-space limit of each worker covers it.
 
-There are no third-party Rust dependencies. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists the libraries and their licences. Security fixes for them come from the operating system. Restart the service after installing one.
+### Dependencies and licences
+
+| | |
+|---|---|
+| Crates from crates.io | None. `Cargo.lock` lists the six packages of this repository |
+| Linked at run time | `libssl`, `libcrypto`, `libsqlite3`, `libpcre2-8`, `libz`, `libgcc_s`, `libm`, `libc`, and whatever OpenSSL loads |
+| Read at run time | The time zone database in `/usr/share/zoneinfo`, only files found by listing it |
+| PHP or Zend code | None, in the source, the binary, or at run time. CI runs the binary without a `PATH` and checks that it does not link `libphp` |
+| Build and test tools | Rust 1.97.1, Python 3 (standard library only), and PHP 8.5.14 as a reference. None is part of the release |
+
+All of them can be combined with the MIT licence. There are no third-party Rust dependencies. [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) lists the libraries and their licences. Security fixes for them come from the operating system. Restart the service after installing one.

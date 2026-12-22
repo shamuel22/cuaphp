@@ -2,11 +2,11 @@
 
 ## Resume Context
 
-- **Active milestone:** H8 and the standard-library batch complete. Next: H9 (release candidate).
+- **Active milestone:** H9, release candidate `0.1.0-rc.1`. The candidate is complete. A stable `0.1.0` still needs a 24-hour soak and a second machine.
 - **Session date:** 2026-12-22
-- **Last verified commit:** `main`, standard-library batch (135 workspace tests, differential and HTTP parity with each optimization on and off, 5,331 of 14,069 PHPT tests passing)
+- **Last verified commit:** tag `v0.1.0-rc.1` (159 workspace tests, differential and HTTP parity with each optimization on and off, 6,713 of 14,069 PHPT tests)
 - **What works (with evidence):**
-  - **20 honest built-in PHP modules (`phpx -m`):** `Core`, `ctype`, `date`, `dom`, `fileinfo`, `filter`, `hash`, `json`, `mbstring`, `pcre` (`libpcre2-8`), `PDO`, `pdo_pgsql` (safe-Rust wire v3.0), `pdo_sqlite` (`libsqlite3`), `Reflection`, `session`, `SPL`, `standard`, `tokenizer`, `xml`, `zlib` (`libz`).
+  - **16 built-in PHP modules (`phpx -m`):** `Core`, `ctype`, `date`, `filter`, `hash`, `json`, `mbstring`, `pcre` (`libpcre2-8`), `PDO`, `pdo_pgsql` (safe-Rust wire v3.0), `pdo_sqlite` (`libsqlite3`), `Reflection`, `session`, `SPL`, `standard`, `zlib` (`libz`).
   - **Engine hooks & modern syntax:** `static function`/`static fn`, casts `(int)`/`(float)`/`(string)`/`(bool)`/`(array)`/`(object)`, bitwise ops (`&`, `|`, `^`, `~`, `<<`, `>>`), `**`, `<=>`, `?:`, `??=`, heredoc/nowdoc, hex/bin/oct/sci numbers, shebang `#!`, `<?=`, `const`, `ob_start`/`ob_get_clean`, `ArrayAccess`, `Countable`, `__toString()`, `JsonSerializable`, `__invoke()`, `IteratorAggregate`.
   - **Independent Claude Opus Adversarial Audit (`00a83c7`):** P0 security & soundness fixes applied and regression-tested in `tests/h6_extensions_and_audit_fixes.rs`:
     - HTTP path traversal, dotfile (`.env`), non-PHP execution, `Content-Length` DoS (`413`), header CRLF response splitting, predictable/fixated session IDs, session `.tmp` race, duplicate `Content-Length`, and `HEAD` body suppression.
@@ -21,9 +21,10 @@
   - **Verification:** `101/101` Rust workspace tests PASS (debug and release), `20/20` Stage 4 differential PASS, `10/10` official `php-src/run-tests.php` PASS, `10/10` HTTP/PDO Invoice parity vs PHP `8.5.14` PASS, real PostgreSQL 18 TLS + SCRAM-SHA-256 PASS, and all `5/5` Brief §8 Invoice scenarios PASS on SQLite & real PostgreSQL 18.
   - **H7 service:** supervisor and workers, budgets, restricted profile, drain, reload, rollback (`docs/SERVICE.md`, ADR-002; `tests/h7_service.rs`, `tests/h7_budgets.rs`).
   - **H8 optimizations:** code cache, preload, and bootstrap snapshot, off by default (`docs/OPTIMIZATIONS.md`; `tests/h8_optimizations.rs`, `tools/compat/matrix.py`). Benchmarks in `reports/h8-benchmarks.md`: PHPX starts faster than PHP but runs code much slower.
-- **Known gaps:** execution speed; most of Reflection and date; multipart uploads, and the language gaps listed in `COMPATIBILITY.md`.
-- **Next atomic objectives:**
-  1. H9: declared profile, soak, audits, migration guide, release candidate.
+- **Known gaps:** execution speed; Reflection; fibers and property hooks; tokenizer, DOM, cURL, and Phar; multipart uploads; and the gaps listed in `COMPATIBILITY.md`.
+- **Next objectives:**
+  1. Run the 24-hour soak (`docs/SOAK.md`) with the released binary, and the test suite on a second machine.
+  2. Rewrite Reflection, then `Fiber` and the tokenizer. They keep most libraries that were tried from working (`docs/MIGRATION.md`).
 - **Exact reproduction command (from repo root):**
   ```bash
   cargo fmt --all -- --check && \
@@ -39,4 +40,4 @@
 - **Reference PHP CLI:** `PHP 8.5.14 (cli)` · SHA-256 `20b0ccb22d91001b18ce1616d10160ca186d2f435ad09746cfeac0555c25ba86`
 - **php-src commit:** `190cfe4561e2cb241c255bb77e81eb51312faf2b` (tag `php-8.5.14`)
 - **PostgreSQL verified locally:** PostgreSQL `18` (`/usr/lib/postgresql/18/bin/`)
-- **Rust toolchain & candidate build:** `rustc 1.97.1` / `cargo 1.97.1` · `phpx 0.1.0-alpha.0` (`--release --locked`, core `#![forbid(unsafe_code)]`)
+- **Rust toolchain & candidate build:** `rustc 1.97.1` / `cargo 1.97.1` · `phpx 0.1.0-rc.1` (`--release --locked`, core `#![forbid(unsafe_code)]`)

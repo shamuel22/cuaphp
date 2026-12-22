@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0-rc.1] - 2026-12-22
+
+The first release candidate, for PHP 8.5 command-line scripts and the supervised HTTP service on Linux x86-64. What it supports and what it does not is in [COMPATIBILITY.md](COMPATIBILITY.md) and [docs/MIGRATION.md](docs/MIGRATION.md). It is not a stable release: the 24-hour soak has not been run.
+
 ### Added
 - Initial repository structure with English-default `README.md`, Spanish `README.es.md`, and PHPX pangolin mascot (`assets/logo.png`).
 - MIT `LICENSE`, `STATUS.md`, `COMPATIBILITY.md`, `CONTRIBUTING.md`, `SECURITY.md`, and GitHub Issue templates.
@@ -33,22 +37,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - All built-in functions check their arguments against PHP's signatures, with the same `TypeError`, `ArgumentCountError`, and deprecation messages. All constants of the implemented extensions are predefined.
 - A frozen corpus of 14,069 official PHPT tests with a pass baseline (`tools/compat/phpt_corpus.py`, counts in `COMPATIBILITY.md`), and recorded-output language tests (`tests/language_fixtures.rs`).
 - H8 optimizations, all off by default (`docs/OPTIMIZATIONS.md`): a content-addressed, verified bytecode cache (`--code-cache`), preloading of functions and classes (`--preload`), and a bootstrap file whose resulting state each request starts from (`--bootstrap`, `--snapshot`). Files whose result could differ between requests turn the option off and say why. The differential, HTTP, isolation, and PHPT suites pass with each option and with all together (`tools/compat/matrix.py`).
-- About 290 more standard-library functions: arrays and sorting, strings, formatting, HTML entities, URLs, CSV, math and random numbers, `serialize()`, `pack()`, `sscanf()`, `password_*()` (bcrypt), output buffer callbacks, class and variable inspection, file status, `glob()`, and directory handles. The official PHPT tests that pass rise from 3,225 to 5,331 of 14,069.
+- About 290 more standard-library functions: arrays and sorting, strings, formatting, HTML entities, URLs, CSV, math and random numbers, `serialize()`, `pack()`, `sscanf()`, `password_*()` (bcrypt), output buffer callbacks, class and variable inspection, file status, `glob()`, and directory handles. The official PHPT tests that pass rise from 3,225 to 5,331 of 14,069, and to 6,713 with the other changes of this version.
 - `preg_*` functions with all of PHP's flags, array patterns and subjects, `preg_filter()`, `preg_replace_callback_array()`, warnings, error codes, and `pcre.backtrack_limit`. Compiled patterns are kept between calls.
 - `$GLOBALS`, including writes and references through it.
 - Controlled benchmarks against PHP with OPcache and PHP-FPM, including the unfavourable results (`tools/bench/`, `reports/h8-benchmarks.md`).
 - SPL: `ArrayObject`, `ArrayIterator`, lists, heaps, `SplPriorityQueue`, `SplFixedArray`, `SplObjectStorage`, `WeakMap`, the iterator classes, and the file and directory classes, compared with PHP 8.5.14 by three fixtures.
 - `mbstring` for UTF-8, UTF-16, UTF-32, ISO-8859-1, ISO-8859-15, Windows-1252, and ASCII, with PHP's Unicode case and width tables. Other encodings are refused with a `ValueError`. `filter_var()` with every filter and flag, `filter_var_array()`, `hash_pbkdf2()`, all `ctype_*` functions, and `gz*()`/`zlib_*()` with levels and length limits.
 - Adversarial tests in 512 MiB of address space (`tests/rc_memory_safety.rs`): decompression bombs, cyclic and exponentially shared data in JSON, comparisons and array functions, deep source nesting, and recursive magic methods.
+- Dates: the complete grammar of `strtotime()`, every format character, `createFromFormat()`, time zones with their transitions from the operating system's database, `DateInterval`, `DatePeriod`, and the `date_*` and `timezone_*` functions, compared with PHP 8.5.14 by a fixture of 1,447 lines.
+- Sessions: `session_regenerate_id()`, `session_write_close()`, `session_status()`, cookie parameters, `session_name()`, cache headers, `session_encode()`, garbage collection, and the `session.*` directives. Session data keeps objects. `header_remove()` and `setrawcookie()`.
+- `goto`, `stream_get_meta_data()`, `stream_get_line()`, `stream_isatty()`, `fstat()` on memory streams, `php_uname()`, and `ReflectionClass::newInstanceWithoutConstructor()`.
+- The deprecation of implicitly nullable parameters.
 - A→B→A isolation tests on one reused worker process (`tests/h7_service.rs`), budget and queue-worker tests (`tests/h7_budgets.rs`), and a CI job comparing PHPX with PHP 8.5.14 built from source.
 
 ### Changed
+- `dom`, `fileinfo`, `tokenizer`, and `xml` are no longer reported as loaded, and `DOMDocument`, `token_get_all()`, and `mime_content_type()` are gone. They were rough imitations that gave wrong results without an error.
+- Session files have a new format and names. Sessions of earlier versions are not read.
 - Objects without `ArrayAccess` can no longer be used as arrays, and a parent's private property reads as undefined from outside, as in PHP.
 - `phpx serve` hides error messages from clients and logs them. Use `--display-errors` or `phpx -S` during development.
 - Unknown command-line options are errors.
 - Scripts have no instruction limit by default. Previously they stopped after 10,000,000 instructions.
 
 ### Fixed
+- An object stored in `$_SESSION` came back as a string. Session files were never deleted, and a request waiting for another one of the same session ignored its time limit.
+- `strict_types=1` also applied to calls that built-in functions make to callbacks (`array_map('strlen', [12])`).
+- `strtotime()` with several megabytes of invalid text could exhaust memory or take minutes.
+- Text in stack traces is escaped, and `php://memory` opened for reading cannot be written.
+- `ini_set('date.timezone', ...)` accepted time zones that do not exist. Former names such as `US/Eastern` work even if the distribution does not install them.
 - `gzdecode()`, `gzuncompress()`, and `gzinflate()` ignored their length limit and could expand a small input far beyond `memory_limit`. Decompression now stops at either limit.
 - `json_encode()` and `json_decode()` no longer recurse natively, report every error code, and stop at the memory limit. `json_encode()` showed private properties when `jsonSerialize()` returned `$this`, and `json_decode()` accepted one nesting level too many.
 - Nested `getIterator()` calls, `http_build_query()` and `mb_convert_encoding()` on cyclic or deeply nested arrays, `unpack()`, `array_fill()`, `array_fill_keys()`, and `array_pad()` could exhaust the native stack or memory.

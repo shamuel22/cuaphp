@@ -19,6 +19,8 @@ PHPX links these libraries dynamically and does not distribute them. They come f
 
 OpenSSL may load others, such as `libzstd` (BSD-3-Clause), depending on the distribution.
 
+The time zone database (`tzdata`, public domain) is read from `/usr/share/zoneinfo` when a script needs it. It is not part of PHPX.
+
 The Rust standard library is linked statically (MIT or Apache-2.0).
 
 ## Algorithms

@@ -1,5 +1,7 @@
 # H5 Ecosystem Gap Report: Composer 2.9.5 & Laravel 13 `artisan`
 
+> **Historical report.** It describes the state at the end of this milestone. Many of the gaps it lists have since been closed. The current state is in [COMPATIBILITY.md](../COMPATIBILITY.md) and [MIGRATION.md](MIGRATION.md).
+
 > **Policy:** PHPX never fakes `extension_loaded()` or stubs missing language/extension surfaces. `phpx -m` strictly reports only implemented built-in modules (`Core`, `json`, `Reflection`, `SPL`, `standard`).
 
 ## 1. Delivered in Milestone H5

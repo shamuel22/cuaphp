@@ -26,8 +26,30 @@
   <a href="#contribuir">Contribuir</a>
 </p>
 
+**PHPX `0.1.0-rc.1` es una versión candidata para un único perfil: scripts de línea de comandos de PHP 8.5 y el servicio HTTP supervisado (`phpx serve`), en Linux x86-64.** Dentro de él, las aplicaciones de PHP sin framework, con sesiones y PDO (SQLite, PostgreSQL), funcionan sin tener PHP instalado. Laravel, Symfony, WordPress y Composer todavía no funcionan, y PHP ejecuta el código más rápido. Todo lo demás que aparece en esta página y no está en ese perfil es un objetivo.
+
 > [!IMPORTANT]
-> **Proyecto en etapa inicial.** Este documento describe la arquitectura y las capacidades que queremos desarrollar. Todavía no existe una versión estable ni hay benchmarks propios que demuestren las mejoras. El motor no debe usarse en producción hasta que haya un perfil de soporte validado.
+> **Una versión candidata no es una versión estable.** Supera sus propias pruebas y 6.713 de las 14.069 pruebas de la suite oficial de PHP que fijamos como corpus. Todavía no ha superado la prueba de carga de 24 horas y se ha probado en pocas máquinas. Lee [Compatibilidad](COMPATIBILITY.md) y la [guía de migración](docs/MIGRATION.md) (en inglés) antes de depender de ella.
+
+## Pruébalo
+
+Necesitas Linux x86-64, Rust 1.97.1 y los paquetes de desarrollo de SQLite, PCRE2, zlib y OpenSSL (`libsqlite3-dev libpcre2-dev zlib1g-dev libssl-dev` en Debian y Ubuntu).
+
+```bash
+git clone https://github.com/shamuel22/phpx && cd phpx
+cargo build --release --locked
+
+./target/release/phpx -r 'echo "Hola desde PHP ", PHP_VERSION, "\n";'
+./target/release/phpx serve --root=examples/phpinfo --port=8000
+```
+
+| Documento (en inglés) | |
+|---|---|
+| [Guía de migración](docs/MIGRATION.md) | Qué funciona, qué no y cómo mover el tráfico sin riesgo |
+| [Compatibilidad](COMPATIBILITY.md) | Resultados de las pruebas, exclusiones y carencias conocidas |
+| [Uso del servicio](docs/SERVICE.md) | Límites, despliegue, vuelta atrás y política de mantenimiento |
+| [Seguridad](SECURITY.md) | Auditoría del código nativo, dependencias y cómo avisar de un problema |
+| [Optimizaciones](docs/OPTIMIZATIONS.md) y [benchmarks](reports/h8-benchmarks.md) | Incluye los casos en los que PHP es más rápido |
 
 ## Nuestra visión
 
@@ -238,17 +260,18 @@ Rust permite construir con garantías de memoria más fuertes en su código segu
 
 ## Hoja de ruta
 
-Las casillas representan objetivos pendientes, organizados por dependencias. No existe una fecha de publicación comprometida.
+Organizada por dependencias. No existe una fecha de publicación comprometida. Una casilla marcada significa que el hito está completo para el perfil declarado.
 
 - [x] **Fundamentos.** Referencia oficial, pruebas diferenciales y arquitectura mínima.
 - [x] **Core.** Lexer, parser, bytecode, VM, CLI y tipos esenciales.
 - [x] **Lenguaje.** Arrays, referencias, funciones, clases, excepciones y objetos modernos.
 - [ ] **Ecosistema.** Biblioteca estándar, extensiones, autoload y dependencias Composer.
 - [ ] **Aplicaciones reales.** Laravel y otros proyectos de referencia sin parches privados.
-- [ ] **Servidor.** HTTP, aislamiento de peticiones, workers, límites y supervisión.
-- [ ] **Optimización.** Caché, precarga, concurrencia, perfiles y JIT experimental.
+- [x] **Servidor.** HTTP/1.1, aislamiento de peticiones, workers, límites y supervisión.
+- [x] **Optimización del arranque.** Caché de código, precarga y snapshots del estado inicial.
+- [ ] **Velocidad de ejecución.** Intérprete más rápido, perfiles y JIT experimental.
 - [ ] **Portabilidad.** Biblioteca embebible, binarios autónomos y WebAssembly.
-- [ ] **Estabilidad.** Validación por perfil, auditoría, documentación y releases reproducibles.
+- [ ] **Estabilidad.** La versión candidata, la auditoría y la documentación están hechas. Faltan la prueba de carga de 24 horas y una segunda máquina.
 
 Cada entrega conservará las pruebas de las funcionalidades anteriores.
 

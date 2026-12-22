@@ -26,8 +26,30 @@
   <a href="#contributing">Contributing</a>
 </p>
 
+**PHPX `0.1.0-rc.1` is a release candidate for one profile: PHP 8.5 command-line scripts and the supervised HTTP service (`phpx serve`), on Linux x86-64.** Within it, plain PHP applications with sessions and PDO (SQLite, PostgreSQL) run without any PHP installed. Laravel, Symfony, WordPress, and Composer do not run yet, and PHP is faster at running code. Everything else on this page that is not in that profile is a goal.
+
 > [!IMPORTANT]
-> **Early-stage project.** This document describes the architecture and capabilities we want to develop. There is no stable release or independent project benchmark demonstrating these improvements yet. The runtime must not be used in production until a supported profile has been validated.
+> **A candidate is not a stable release.** It passes its own tests and 6,713 of the 14,069 tests of PHP's official suite that we froze as a corpus. It has not yet passed the 24-hour load test, and has been tested on few machines. Read [Compatibility](COMPATIBILITY.md) and the [migration guide](docs/MIGRATION.md) before you rely on it.
+
+## Try it
+
+You need Linux x86-64, Rust 1.97.1, and the development packages of SQLite, PCRE2, zlib, and OpenSSL (`libsqlite3-dev libpcre2-dev zlib1g-dev libssl-dev` on Debian and Ubuntu).
+
+```bash
+git clone https://github.com/shamuel22/phpx && cd phpx
+cargo build --release --locked
+
+./target/release/phpx -r 'echo "Hello from PHP ", PHP_VERSION, "\n";'
+./target/release/phpx serve --root=examples/phpinfo --port=8000
+```
+
+| Document | |
+|---|---|
+| [Migration guide](docs/MIGRATION.md) | What works, what does not, and how to move traffic safely |
+| [Compatibility](COMPATIBILITY.md) | Test counts, exclusions, and known gaps |
+| [Running the service](docs/SERVICE.md) | Budgets, deployment, rollback, maintenance policy |
+| [Security](SECURITY.md) | Native code audit, dependencies, how to report a problem |
+| [Optimizations](docs/OPTIMIZATIONS.md) and [benchmarks](reports/h8-benchmarks.md) | Including where PHP is faster |
 
 ## Our vision
 
@@ -218,7 +240,7 @@ Validation will include errors, side effects, exit codes, data integrity, transa
   </tr>
 </table>
 
-Development will begin on Linux x86-64 with an exact PHP 8.x reference version pinned for testing. Additional targets will be introduced when they can be verified.
+Development targets Linux x86-64, with PHP 8.5.14 pinned as the reference for testing. Additional targets will be introduced when they can be verified.
 
 The candidate's execution path will be independent of Zend. Official PHP will remain an essential external reference and validation tool.
 
@@ -238,17 +260,18 @@ Safe Rust provides stronger memory-safety guarantees for code within its safe su
 
 ## Roadmap
 
-The following are pending milestones, ordered by dependencies. There is no promised release date.
+Ordered by dependencies. There is no promised release date. A box is checked when the milestone is complete for the declared profile.
 
 - [x] **Foundations.** Official reference, differential testing and minimal architecture.
 - [x] **Core.** Lexer, parser, bytecode, VM, CLI and basic types.
 - [x] **Language.** Arrays, references, functions, classes, exceptions and modern objects.
 - [ ] **Ecosystem.** Standard library, extensions, autoload and Composer dependencies.
 - [ ] **Real applications.** Laravel and other reference projects without private patches.
-- [ ] **Server.** HTTP, request isolation, workers, quotas and supervision.
-- [ ] **Optimization.** Caching, preloading, concurrency, profiling and experimental JIT.
+- [x] **Server.** HTTP/1.1, request isolation, workers, quotas and supervision.
+- [x] **Startup optimization.** Code cache, preloading and bootstrap snapshots.
+- [ ] **Execution speed.** Faster interpreter, profiling and experimental JIT.
 - [ ] **Portability.** Embedding, standalone binaries and WebAssembly.
-- [ ] **Stability.** Profile validation, audits, documentation and reproducible releases.
+- [ ] **Stability.** Release candidate, audit and documentation are done. The 24-hour load test and a second machine are pending.
 
 Every milestone will preserve the tests for earlier features.
 
