@@ -61,7 +61,7 @@ Known limits:
 |---|---|
 | Crates from crates.io | None. `Cargo.lock` lists the six packages of this repository |
 | Linked at run time | `libssl`, `libcrypto`, `libsqlite3`, `libpcre2-8`, `libz`, `libgcc_s`, `libm`, `libc`, and whatever OpenSSL loads |
-| Read at run time | The time zone database in `/usr/share/zoneinfo`, only files found by listing it |
+| Embedded data | The IANA Time Zone Database (`tzdata 2026f`, main format, public domain) compressed as `src/date/tzdb.zlib` (reproducible via `tools/tzdb/build_tzdb.py`); PHPX does not depend on host `/usr/share/zoneinfo` |
 | PHP or Zend code | None, in the source, the binary, or at run time. CI runs the binary without a `PATH` and checks that it does not link `libphp` |
 | Build and test tools | Rust 1.97.1, Python 3 (standard library only), and PHP 8.5.14 as a reference. None is part of the release |
 

@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- Embed the public-domain IANA `2026f` main-format time zone database (`src/date/tzdb.zlib`, built by `tools/tzdb/build_tzdb.py`) so `date` / `DateTimeZone` match PHP 8.5 consistently across Linux distributions (closing the Ubuntu 24.04 rearguard `tzdata` `Africa/Casablanca` DST discrepancy caught during clean second-machine verification) and run even without host `/usr/share/zoneinfo`.
+
 ## [0.1.0-rc.1] - 2026-12-22
 
 The first release candidate, for PHP 8.5 command-line scripts and the supervised HTTP service on Linux x86-64. What it supports and what it does not is in [COMPATIBILITY.md](COMPATIBILITY.md) and [docs/MIGRATION.md](docs/MIGRATION.md). It is not a stable release: the 24-hour soak has not been run.

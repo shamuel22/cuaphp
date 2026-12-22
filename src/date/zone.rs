@@ -1,12 +1,129 @@
-//! Time zones: fixed offsets, abbreviations, and the system's zone database (TZif files, RFC 8536).
+//! Time zones: fixed offsets, abbreviations, and the embedded IANA main-format zone database
+//! (TZif files, RFC 8536).
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
+
+use phpx_zlib::{ZlibFormat, decompress};
 
 use super::civil::{days_from_civil, days_in_month, weekday, year_of};
 
-const ZONEINFO: &str = "/usr/share/zoneinfo";
+const EMBEDDED_TZDB: &[u8] = include_bytes!("tzdb.zlib");
+const MAX_TZDB_BYTES: usize = 2 * 1024 * 1024;
+
+struct EmbeddedTzdb {
+    blobs: Vec<Vec<u8>>,
+    zones: HashMap<String, usize>,
+    links: HashMap<String, String>,
+    names: BTreeMap<String, String>,
+    places: Vec<(String, String, String, String)>,
+}
+
+impl EmbeddedTzdb {
+    fn decode(raw: &[u8]) -> Option<Self> {
+        if raw.get(..5)? != b"PXTZ1" {
+            return None;
+        }
+        let mut at = 5usize;
+        let read_u16 = |at: &mut usize| -> Option<usize> {
+            let b = raw.get(*at..at.checked_add(2)?)?;
+            *at += 2;
+            Some(usize::from(u16::from_be_bytes([b[0], b[1]])))
+        };
+        let read_u32 = |at: &mut usize| -> Option<usize> {
+            let b = raw.get(*at..at.checked_add(4)?)?;
+            *at += 4;
+            Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize)
+        };
+        let read_bytes = |at: &mut usize, len: usize| -> Option<&[u8]> {
+            let end = at.checked_add(len)?;
+            let slice = raw.get(*at..end)?;
+            *at = end;
+            Some(slice)
+        };
+
+        let blob_count = read_u32(&mut at)?;
+        let mut blobs = Vec::with_capacity(blob_count);
+        for _ in 0..blob_count {
+            let len = read_u32(&mut at)?;
+            blobs.push(read_bytes(&mut at, len)?.to_vec());
+        }
+
+        let zone_count = read_u32(&mut at)?;
+        let mut zones = HashMap::with_capacity(zone_count);
+        let mut names = BTreeMap::new();
+        for _ in 0..zone_count {
+            let nlen = read_u16(&mut at)?;
+            let name = std::str::from_utf8(read_bytes(&mut at, nlen)?)
+                .ok()?
+                .to_string();
+            let blob_idx = read_u32(&mut at)?;
+            if blob_idx >= blobs.len() {
+                return None;
+            }
+            names.insert(name.to_ascii_lowercase(), name.clone());
+            zones.insert(name, blob_idx);
+        }
+
+        let link_count = read_u32(&mut at)?;
+        let mut links = HashMap::with_capacity(link_count);
+        for _ in 0..link_count {
+            let nlen = read_u16(&mut at)?;
+            let name = std::str::from_utf8(read_bytes(&mut at, nlen)?)
+                .ok()?
+                .to_string();
+            let tlen = read_u16(&mut at)?;
+            let target = std::str::from_utf8(read_bytes(&mut at, tlen)?)
+                .ok()?
+                .to_string();
+            names
+                .entry(name.to_ascii_lowercase())
+                .or_insert_with(|| name.clone());
+            links.insert(name, target);
+        }
+        names.insert("utc".to_string(), "UTC".to_string());
+
+        let ztab_len = read_u32(&mut at)?;
+        let ztab = std::str::from_utf8(read_bytes(&mut at, ztab_len)?).ok()?;
+        let mut places: Vec<_> = ztab
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| {
+                let mut f = l.split('\t').map(str::to_string);
+                let (country, place, name) = (f.next()?, f.next()?, f.next()?);
+                Some((name, country, place, f.next().unwrap_or_default()))
+            })
+            .collect();
+        places.sort();
+
+        Some(Self {
+            blobs,
+            zones,
+            links,
+            names,
+            places,
+        })
+    }
+
+    fn bytes_for(&self, name: &str) -> Option<&[u8]> {
+        let idx = self
+            .zones
+            .get(name)
+            .or_else(|| self.zones.get(self.links.get(name)?.as_str()))?;
+        self.blobs.get(*idx).map(Vec::as_slice)
+    }
+}
+
+fn tzdb() -> &'static EmbeddedTzdb {
+    static DB: OnceLock<EmbeddedTzdb> = OnceLock::new();
+    DB.get_or_init(|| {
+        let raw = decompress(EMBEDDED_TZDB, ZlibFormat::Zlib, &mut |n| {
+            n <= MAX_TZDB_BYTES
+        })
+        .expect("embedded tzdb.zlib must decompress");
+        EmbeddedTzdb::decode(&raw).expect("embedded tzdb.zlib must decode")
+    })
+}
 
 /// Offset from UTC in seconds, daylight-saving flag, and abbreviation in effect.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -313,77 +430,12 @@ impl ZoneData {
 
 /// Lowercase name -> name as spelled in the database.
 fn names() -> &'static BTreeMap<String, String> {
-    fn walk(dir: &Path, prefix: &str, out: &mut BTreeMap<String, String>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let Ok(file) = entry.file_name().into_string() else {
-                continue;
-            };
-            let name = format!("{prefix}{file}");
-            let path = entry.path();
-            if path.is_dir() {
-                if prefix.is_empty() && matches!(file.as_str(), "posix" | "right") {
-                    continue;
-                }
-                if prefix.matches('/').count() < 3 {
-                    walk(&path, &format!("{name}/"), out);
-                }
-            } else if file.as_bytes()[0].is_ascii_uppercase()
-                && !file.contains('.')
-                && !matches!(file.as_str(), "Factory")
-            {
-                out.insert(name.to_ascii_lowercase(), name);
-            }
-        }
-    }
-    static NAMES: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-    NAMES.get_or_init(|| {
-        let mut out = BTreeMap::new();
-        walk(Path::new(ZONEINFO), "", &mut out);
-        for name in links().keys() {
-            let entry = out.entry(name.to_ascii_lowercase());
-            entry.or_insert_with(|| name.clone());
-        }
-        out.insert("utc".to_string(), "UTC".to_string());
-        out
-    })
-}
-
-/// Former names of zones and what they stand for. Distributions may list them in `tzdata.zi`
-/// without installing a file for each.
-fn links() -> &'static BTreeMap<String, String> {
-    static LINKS: OnceLock<BTreeMap<String, String>> = OnceLock::new();
-    LINKS.get_or_init(|| {
-        let text = std::fs::read_to_string(format!("{ZONEINFO}/tzdata.zi")).unwrap_or_default();
-        let link = |line: &str| {
-            let mut parts = line.strip_prefix("L ")?.split(' ');
-            let (target, name) = (parts.next()?, parts.next()?);
-            let plain = |c: u8| c.is_ascii_alphanumeric() || b"/_+-".contains(&c);
-            let safe = |s: &str| !s.starts_with('/') && s.bytes().all(plain);
-            (safe(target) && safe(name)).then(|| (name.to_string(), target.to_string()))
-        };
-        text.lines().filter_map(link).collect()
-    })
+    &tzdb().names
 }
 
 /// `zone.tab`: country code, coordinates, name, comments.
 pub(crate) fn places() -> &'static [(String, String, String, String)] {
-    static PLACES: OnceLock<Vec<(String, String, String, String)>> = OnceLock::new();
-    PLACES.get_or_init(|| {
-        let text = std::fs::read_to_string(format!("{ZONEINFO}/zone.tab")).unwrap_or_default();
-        let lines = text.lines().filter(|l| !l.starts_with('#'));
-        let mut out: Vec<_> = lines
-            .filter_map(|l| {
-                let mut f = l.split('\t').map(str::to_string);
-                let (country, place, name) = (f.next()?, f.next()?, f.next()?);
-                Some((name, country, place, f.next().unwrap_or_default()))
-            })
-            .collect();
-        out.sort();
-        out
-    })
+    &tzdb().places
 }
 
 pub(crate) fn all_names() -> impl Iterator<Item = &'static str> {
@@ -407,7 +459,6 @@ fn named(name: &str) -> Option<Arc<ZoneData>> {
             })
         })));
     }
-    // Only names found by listing the directory become paths.
     let name = names().get(&name.to_ascii_lowercase())?;
     let mut loaded = LOADED
         .get_or_init(Mutex::default)
@@ -416,9 +467,8 @@ fn named(name: &str) -> Option<Arc<ZoneData>> {
     if let Some(zone) = loaded.get(name.as_str()) {
         return Some(Arc::clone(zone));
     }
-    let read = |name: &str| std::fs::read(format!("{ZONEINFO}/{name}")).ok();
-    let file = read(name).or_else(|| read(links().get(name)?))?;
-    let zone = Arc::new(ZoneData::parse(name, &file)?);
+    let file = tzdb().bytes_for(name)?;
+    let zone = Arc::new(ZoneData::parse(name, file)?);
     loaded.insert(name, Arc::clone(&zone));
     Some(zone)
 }
@@ -639,4 +689,37 @@ pub(crate) fn show_offset(offset: i64, separator: &str) -> String {
         out.push_str(&format!("{separator}{:02}", n % 60));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_tzdb_uses_iana_main_format_and_resolves_links() {
+        // 2024-02-29 00:00:00 UTC: matches PHP 8.5 timelib (IANA main format, non-rearguard).
+        let casa = Zone::identifier("Africa/Casablanca").expect("Africa/Casablanca");
+        assert_eq!(
+            casa.at(1_709_164_800),
+            Period {
+                offset: 3600,
+                dst: false,
+                abbr: "+01".to_string(),
+            }
+        );
+
+        let dublin = Zone::identifier("Europe/Dublin").expect("Europe/Dublin");
+        assert_eq!(
+            dublin.at(1_709_164_800),
+            Period {
+                offset: 0,
+                dst: true,
+                abbr: "GMT".to_string(),
+            }
+        );
+
+        let legacy = Zone::identifier("US/Eastern").expect("US/Eastern legacy link");
+        assert_eq!(legacy.at(1_709_164_800).offset, -18_000);
+        assert!(!places().is_empty());
+    }
 }

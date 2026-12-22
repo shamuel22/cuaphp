@@ -50,7 +50,7 @@ These differ from a default PHP installation:
 - **No warm state.** Each request compiles its files and starts empty, as in PHP without OPcache. [Optimizations](OPTIMIZATIONS.md) are opt-in.
 - **Speed.** PHPX starts faster than PHP but runs code more slowly: 6 to 28 times in our CPU-bound scripts, and PHP-FPM with OPcache serves 2 to 7 times as many pages. Time spent waiting for a database does not change. Measure your own pages. The measurements are in [reports/h8-benchmarks.md](../reports/h8-benchmarks.md).
 - **Strings are copied** when assigned. Many copies of a long string need more memory than in PHP.
-- **Time zones** come from the operating system's database (`tzdata`). Without it, only UTC and fixed offsets work.
+- **Time zones** use PHPX's embedded IANA main-format database (`tzdata 2026f`), matching PHP 8.5's bundled timelib without depending on host `/usr/share/zoneinfo`; updates ship with PHPX releases rather than `pecl/timezonedb`.
 - **Object numbers** (`#3` in `var_dump()`) and `memory_get_usage()` differ.
 - **Limits**: memory, CPU time, elapsed time, call depth, and open streams are limited separately. See [SERVICE.md](SERVICE.md#resource-budgets).
 
