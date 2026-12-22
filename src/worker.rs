@@ -9,9 +9,11 @@ use std::sync::mpsc;
 
 use crate::budget::LimitKind;
 use crate::cli::{PHP_NATIVE_DEPTH, PHP_STACK, on_php_stack};
+use crate::codecache::CodeCache;
 use crate::host::Host;
-use crate::http::{Completion, Request, execute_request};
+use crate::http::{Completion, Request, execute_request, request_vm};
 use crate::ipc::{self, End, WorkerConfig};
+use crate::vm::startup::Startup;
 
 /// Hidden first argument that starts a worker. Its socket is standard input.
 pub(crate) const WORKER_ARG: &str = "__phpx-worker";
@@ -90,19 +92,39 @@ fn run_requests(
     requests: &mpsc::Receiver<(u64, Request)>,
     aborted: &AtomicU64,
 ) -> io::Result<()> {
-    ipc::write_frame(&mut socket, ipc::TAG_READY, b"")?;
-    let baseline = phpx_os::thread_live_bytes();
+    let code_cache = CodeCache::open(&config.code_cache, &config.env.ini, &config.env.caps)?;
+    let prepare = || {
+        let new_vm = || request_vm(&config.env);
+        Startup::prepare(&config.startup, code_cache.clone(), &new_vm)
+    };
+    // Compiled files are kept on purpose, up to a limit of their own.
+    let memory = || {
+        let cached = code_cache.as_ref().map_or(0, |c| c.bytes());
+        phpx_os::thread_live_bytes() - isize::try_from(cached).unwrap_or(isize::MAX)
+    };
+    let mut startup = prepare();
+    let mut baseline = memory();
+    let notes = startup.notes.join("\n");
+    ipc::write_frame(&mut socket, ipc::TAG_READY, notes.as_bytes())?;
     while let Ok((seq, request)) = requests.recv() {
         let mut host = WorkerHost {
             socket: &mut socket,
             seq,
             aborted,
         };
-        let completion = execute_request(request, &config.env, &mut host);
-        let retained = phpx_os::thread_live_bytes() - baseline;
+        if !startup.is_current() {
+            // State prepared from files that have changed since is never used again.
+            startup = prepare();
+            baseline = memory();
+            host.log(b"startup files changed, prepared again");
+            for note in &startup.notes {
+                host.log(note.as_bytes());
+            }
+        }
+        let completion = execute_request(request, &config.env, &startup, &mut host);
         let end = End {
             completion,
-            retire: retire_reason(&completion, retained),
+            retire: retire_reason(&completion, memory() - baseline),
         };
         ipc::write_frame(&mut socket, ipc::TAG_END, &ipc::encode_end(&end))?;
         if end.retire.is_some() {

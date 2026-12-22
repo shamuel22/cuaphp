@@ -19,6 +19,11 @@ path = "src/lib.rs"
 name = "phpx"
 path = "src/main.rs"
 
+# Load generator of the benchmarks (tools/bench).
+[[example]]
+name = "loadgen"
+path = "tools/bench/loadgen.rs"
+
 [dependencies]
 phpx-pdo-sqlite = { path = "crates/phpx-pdo-sqlite" }
 phpx-pcre2 = { path = "crates/phpx-pcre2" }
@@ -32,3 +37,7 @@ warnings = "deny"
 
 [lints.clippy]
 all = { level = "deny", priority = -1 }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

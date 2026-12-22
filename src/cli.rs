@@ -5,12 +5,13 @@ use std::time::Duration;
 
 use crate::budget::ExecutionBudget;
 use crate::capability::Capabilities;
-use crate::compile;
+use crate::codecache::{CodeCache, CodeCacheMode};
 use crate::host::{DiagnosticKind, Host, StdHost};
 use crate::ini::IniSettings;
 use crate::service::{ServiceConfig, run_service};
 use crate::source::SourceFile;
 use crate::vm::Vm;
+use crate::vm::startup::Startup;
 
 /// Stack of the thread that compiles and runs PHP. Only touched pages cost memory.
 pub(crate) const PHP_STACK: usize = 256 * 1024 * 1024;
@@ -37,6 +38,13 @@ Options:
   --allow-write=<path,...>   Readable and writable files or directories
   --allow-net=<host[:port],...>
   --allow-env=<NAME,...>
+  --bootstrap=<file>         Run this file before the script, in its global scope
+
+Optimizations, all off by default (docs/OPTIMIZATIONS.md):
+  --code-cache=<directory>|memory|off
+                             Keep compiled files
+  --preload=<file>           Keep the functions and classes this file declares
+  --snapshot                 Run the --bootstrap file once and copy the state it leaves
 
 Service options:
   --workers=<n>              Worker processes (default: available CPUs, at most 8)
@@ -230,6 +238,19 @@ impl Cli {
             self.allow_net.extend(words(v));
         } else if let Some(v) = long_value(args, i, "--allow-env") {
             self.allow_env.extend(words(v));
+        } else if let Some(v) = long_value(args, i, "--code-cache") {
+            self.service.code_cache = match v {
+                "off" => CodeCacheMode::Off,
+                "memory" => CodeCacheMode::Memory,
+                "" => return Err(UsageError("--code-cache needs a directory".to_string())),
+                dir => CodeCacheMode::Disk(PathBuf::from(dir)),
+            };
+        } else if let Some(v) = long_value(args, i, "--preload") {
+            self.service.startup.preload = Some(PathBuf::from(v));
+        } else if let Some(v) = long_value(args, i, "--bootstrap") {
+            self.service.startup.bootstrap = Some(PathBuf::from(v));
+        } else if args[*i] == "--snapshot" {
+            self.service.startup.snapshot = true;
         } else {
             return Ok(false);
         }
@@ -444,15 +465,48 @@ impl Cli {
             return 2;
         };
 
-        let mut vm = Vm::new(ExecutionBudget {
-            wall_time: self.wall_time,
-            ..ExecutionBudget::default()
-        });
-        vm.set_ini(self.ini);
-        vm.set_capabilities(Arc::new(caps));
-        vm.set_max_native_depth(self.native_depth);
+        let mut config = self.service.startup;
+        for file in [&mut config.preload, &mut config.bootstrap] {
+            let Some(path) = file else { continue };
+            match fs::canonicalize(&*path) {
+                Ok(real) => {
+                    caps.allow_read(real.parent().unwrap_or(Path::new("/")));
+                    *path = real;
+                }
+                Err(e) => {
+                    let msg = format!("phpx: {}: {e}\n", path.display());
+                    let _ = host.write_stderr(msg.as_bytes());
+                    return 1;
+                }
+            }
+        }
+        let code_cache = match CodeCache::open(&self.service.code_cache, &self.ini, &caps) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = host.write_stderr(format!("phpx: {e}\n").as_bytes());
+                return 1;
+            }
+        };
+        let caps = Arc::new(caps);
+        let new_vm = || {
+            let mut vm = Vm::new(ExecutionBudget {
+                wall_time: self.wall_time,
+                ..ExecutionBudget::default()
+            });
+            vm.set_ini(self.ini.clone());
+            vm.set_capabilities(Arc::clone(&caps));
+            vm.set_max_native_depth(self.native_depth);
+            vm.define_std_streams();
+            vm
+        };
+        let mut vm = new_vm();
+        vm.set_code_cache(code_cache.clone());
         vm.report_fatals();
-        let program = match compile(&source) {
+        let compiled = match &code_cache {
+            Some(cache) if source.path().is_absolute() => cache.program(&source, None),
+            _ => crate::compile_verified(&source),
+        };
+        let program = match compiled {
             Ok(p) => p,
             Err(diag) => {
                 vm.display_diagnostic(host, &diag);
@@ -471,8 +525,11 @@ impl Cli {
         let mut argv = vec![argv0];
         argv.extend(self.script_args);
         vm.set_cli_args(argv);
-        vm.define_std_streams();
-        match vm.execute(&program, host) {
+        let startup = Startup::prepare(&config, code_cache, &new_vm);
+        for note in &startup.notes {
+            let _ = host.write_stderr(format!("phpx: {note}\n").as_bytes());
+        }
+        match startup.run(&mut vm, program, host) {
             Ok(outcome) => outcome.exit_code,
             Err(diag) if diag.kind == DiagnosticKind::InternalError => 70,
             Err(_) => 255,

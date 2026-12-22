@@ -1067,7 +1067,7 @@ impl Vm {
 
     fn lookup_prop(&self, frames: &[CallFrame], oid: ObjectId, name: &[u8]) -> PropLookup {
         let class = &self.heap.object(oid).class_name;
-        let Some(cdef) = self.classes.get(&normalize_class_name(class)) else {
+        let Some(cdef) = self.class_def(class) else {
             return PropLookup::Undeclared;
         };
         let scope = frames.last().and_then(|f| f.declaring_class.as_deref());
@@ -1483,8 +1483,7 @@ impl Vm {
     fn check_enum_case(&mut self, frames: &[CallFrame], oid: ObjectId, name: &[u8]) -> Res<()> {
         let class = self.heap.object(oid).class_name.clone();
         let is_enum = self
-            .classes
-            .get(&normalize_class_name(&class))
+            .class_def(&class)
             .is_some_and(|c| c.kind == ClassKind::Enum);
         if !is_enum {
             return Ok(());

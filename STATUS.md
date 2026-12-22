@@ -2,9 +2,9 @@
 
 ## Resume Context
 
-- **Active milestone:** H7 complete, language batch and frozen PHPT corpus done. Next: H8 (bytecode cache, preload), then H9 (release candidate).
+- **Active milestone:** H8 complete. Next: standard-library batch, then H9 (release candidate).
 - **Session date:** 2026-12-22
-- **Last verified commit:** `main`, language batch (111/111 workspace tests, differential and HTTP parity, 3,184 of 14,069 PHPT tests passing)
+- **Last verified commit:** `main`, H8 (123 workspace tests, differential and HTTP parity with each optimization on and off, 3,225 of 14,069 PHPT tests passing)
 - **What works (with evidence):**
   - **20 honest built-in PHP modules (`phpx -m`):** `Core`, `ctype`, `date`, `dom`, `fileinfo`, `filter`, `hash`, `json`, `mbstring`, `pcre` (`libpcre2-8`), `PDO`, `pdo_pgsql` (safe-Rust wire v3.0), `pdo_sqlite` (`libsqlite3`), `Reflection`, `session`, `SPL`, `standard`, `tokenizer`, `xml`, `zlib` (`libz`).
   - **Engine hooks & modern syntax:** `static function`/`static fn`, casts `(int)`/`(float)`/`(string)`/`(bool)`/`(array)`/`(object)`, bitwise ops (`&`, `|`, `^`, `~`, `<<`, `>>`), `**`, `<=>`, `?:`, `??=`, heredoc/nowdoc, hex/bin/oct/sci numbers, shebang `#!`, `<?=`, `const`, `ob_start`/`ob_get_clean`, `ArrayAccess`, `Countable`, `__toString()`, `JsonSerializable`, `__invoke()`, `IteratorAggregate`.
@@ -20,11 +20,11 @@
   - **Remaining engine & PDO contracts closed (`tests/h7_remaining_contracts.rs`):** user classes extending `Exception`/`RuntimeException` (custom constructors + `parent::__construct`, `instanceof`, `previous` chaining, callbacks, `Generator::throw()`), shared variable scope in `include`/`require` (including `$this`) + `global $x`, array destructuring (`[$a, $b] = ...`, `list(...)`, keyed, skipped, nested), argument unpacking (`...$args` across functions, methods, constructors, built-ins, named keys, generators), property array append & nested writes (`$this->items[] = $x`, `$obj->map['k'][] = $v`), user `Iterator`/`IteratorAggregate` in `foreach`, `PDOStatement::bindParam()` by reference, and real PostgreSQL SCRAM-SHA-256 + TLS (`sslmode=require`/`verify-ca`/`verify-full` via audited `crates/phpx-openssl`).
   - **Verification:** `101/101` Rust workspace tests PASS (debug and release), `20/20` Stage 4 differential PASS, `10/10` official `php-src/run-tests.php` PASS, `10/10` HTTP/PDO Invoice parity vs PHP `8.5.14` PASS, real PostgreSQL 18 TLS + SCRAM-SHA-256 PASS, and all `5/5` Brief §8 Invoice scenarios PASS on SQLite & real PostgreSQL 18.
   - **H7 service:** supervisor and workers, budgets, restricted profile, drain, reload, rollback (`docs/SERVICE.md`, ADR-002; `tests/h7_service.rs`, `tests/h7_budgets.rs`).
-- **Known gaps:** most array, string, and math functions (`sort`, `round`, `ucfirst`, `serialize`, ...), most of SPL, multipart uploads, and the language gaps listed in `COMPATIBILITY.md`.
+  - **H8 optimizations:** code cache, preload, and bootstrap snapshot, off by default (`docs/OPTIMIZATIONS.md`; `tests/h8_optimizations.rs`, `tools/compat/matrix.py`). Benchmarks in `reports/h8-benchmarks.md`: PHPX starts faster than PHP but runs code much slower.
+- **Known gaps:** execution speed; most array, string, and math functions (`sort`, `round`, `ucfirst`, `serialize`, ...), most of SPL, multipart uploads, and the language gaps listed in `COMPATIBILITY.md`.
 - **Next atomic objectives:**
-  1. H8: content-addressed bytecode cache and preload, each tested on and off.
-  2. Standard-library breadth, measured with the corpus.
-  3. H9: declared profile, soak, audits, migration guide, release candidate.
+  1. Standard-library breadth, measured with the corpus.
+  2. H9: declared profile, soak, audits, migration guide, release candidate.
 - **Exact reproduction command (from repo root):**
   ```bash
   cargo fmt --all -- --check && \

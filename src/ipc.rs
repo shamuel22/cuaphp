@@ -11,8 +11,10 @@ use std::time::Duration;
 
 use crate::budget::LimitKind;
 use crate::capability::Capabilities;
+use crate::codecache::CodeCacheMode;
 use crate::http::{Completion, Request, RequestEnv};
 use crate::ini::IniSettings;
+use crate::vm::startup::StartupConfig;
 
 /// Payload beyond which output is split over several frames.
 pub(crate) const MAX_CHUNK: usize = 64 * 1024;
@@ -152,6 +154,8 @@ pub(crate) struct WorkerConfig {
     pub(crate) max_body: usize,
     /// Process address space ceiling.
     pub(crate) memory: usize,
+    pub(crate) code_cache: CodeCacheMode,
+    pub(crate) startup: StartupConfig,
 }
 
 pub(crate) fn encode_config(cfg: &WorkerConfig) -> Vec<u8> {
@@ -180,6 +184,15 @@ pub(crate) fn encode_config(cfg: &WorkerConfig) -> Vec<u8> {
     }
     let wall = env.wall_time.map_or(0, |d| d.as_micros() as u64);
     e.u64(wall).u64(cfg.max_body as u64).u64(cfg.memory as u64);
+    let none = Path::new("");
+    match &cfg.code_cache {
+        CodeCacheMode::Off => e.u64(0),
+        CodeCacheMode::Memory => e.u64(1),
+        CodeCacheMode::Disk(dir) => e.u64(2).path(dir),
+    };
+    e.path(cfg.startup.preload.as_deref().unwrap_or(none));
+    e.path(cfg.startup.bootstrap.as_deref().unwrap_or(none));
+    e.u64(u64::from(cfg.startup.snapshot));
     e.0
 }
 
@@ -219,6 +232,17 @@ pub(crate) fn decode_config(payload: &[u8]) -> io::Result<WorkerConfig> {
         },
         max_body: d.u64()? as usize,
         memory: d.u64()? as usize,
+        code_cache: match d.u64()? {
+            0 => CodeCacheMode::Off,
+            1 => CodeCacheMode::Memory,
+            2 => CodeCacheMode::Disk(d.path()?),
+            _ => return Err(invalid("code cache")),
+        },
+        startup: StartupConfig {
+            preload: Some(d.path()?).filter(|p| !p.as_os_str().is_empty()),
+            bootstrap: Some(d.path()?).filter(|p| !p.as_os_str().is_empty()),
+            snapshot: d.u64()? != 0,
+        },
     })
 }
 

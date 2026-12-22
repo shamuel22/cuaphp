@@ -95,3 +95,6 @@ jobs:
         run: |
           python3 tools/compat/verify_h6_parity.py --php ~/oracle/php/bin/php --engine bin/phpx --json "$RUNNER_TEMP/s.json"
           python3 tools/compat/verify_h6_parity.py --php ~/oracle/php/bin/php --engine bin/phpx --serve --json "$RUNNER_TEMP/serve.json"
+
+      - name: Optimizations, each alone and all together
+        run: python3 tools/compat/matrix.py --php ~/oracle/php/bin/php --engine bin/phpx

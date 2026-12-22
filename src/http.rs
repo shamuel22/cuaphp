@@ -23,15 +23,14 @@ use std::time::{Duration, Instant};
 
 use crate::budget::{ExecutionBudget, LimitKind};
 use crate::capability::Capabilities;
-use crate::compile;
 use crate::ext_hash::{os_random_bytes, to_hex};
 use crate::heap::{ArrayKey, Heap, PhpArray};
 use crate::host::{DiagnosticKind, Host};
 use crate::ini::IniSettings;
 use crate::json::{json_decode, json_encode};
-use crate::source::SourceFile;
 use crate::value::Value;
 use crate::vm::Vm;
+use crate::vm::startup::Startup;
 
 static SESSION_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -644,17 +643,8 @@ fn plain_response(host: &mut dyn Host, status: u16, text: &str) -> Completion {
     Completion::default()
 }
 
-/// Execute one request in a fresh VM and send the response through `host`.
-pub(crate) fn execute_request(req: Request, env: &RequestEnv, host: &mut dyn Host) -> Completion {
-    let Some(script_path) = resolve_safe_script(env, &req.path) else {
-        return plain_response(host, 404, "Not Found");
-    };
-    let Ok(source_bytes) = fs::read(&script_path) else {
-        return plain_response(host, 404, "Not Found");
-    };
-    let canonical = fs::canonicalize(&script_path).unwrap_or(script_path);
-
-    // Strict per-request clean VM context (zero shared state across requests!).
+/// New VM with the configuration of the service.
+pub(crate) fn request_vm(env: &RequestEnv) -> Vm {
     let mut vm = Vm::new(ExecutionBudget {
         wall_time: env.wall_time,
         ..ExecutionBudget::default()
@@ -665,14 +655,34 @@ pub(crate) fn execute_request(req: Request, env: &RequestEnv, host: &mut dyn Hos
     if let Some(depth) = env.native_depth {
         vm.set_max_native_depth(depth);
     }
+    vm
+}
+
+/// Execute one request in a fresh VM and send the response through `host`.
+pub(crate) fn execute_request(
+    req: Request,
+    env: &RequestEnv,
+    startup: &Startup,
+    host: &mut dyn Host,
+) -> Completion {
+    let Some(script_path) = resolve_safe_script(env, &req.path) else {
+        return plain_response(host, 404, "Not Found");
+    };
+    let canonical = fs::canonicalize(&script_path).unwrap_or(script_path);
+
+    // Strict per-request clean VM context (zero shared state across requests!).
+    let mut vm = request_vm(env);
+    vm.set_code_cache(startup.code_cache.clone());
     vm.report_fatals();
     vm.http_mut().session_dir = env.session_dir.clone();
 
-    let source = SourceFile::new(canonical.clone(), source_bytes);
-    let result = match compile(&source) {
+    let Ok(compiled) = vm.load_code(&canonical) else {
+        return plain_response(host, 404, "Not Found");
+    };
+    let result = match compiled {
         Ok(program) => {
             populate_superglobals(&mut vm, req, env, &canonical);
-            vm.execute(&program, host)
+            startup.run(&mut vm, program, host)
         }
         Err(diag) => {
             vm.display_diagnostic(host, &diag);
@@ -830,7 +840,7 @@ fn handle_connection(mut stream: TcpStream, config: &HttpServerConfig) {
     };
     let is_head = req.method == "HEAD";
     let mut host = CollectHost::default();
-    execute_request(req, &env, &mut host);
+    execute_request(req, &env, &Startup::default(), &mut host);
     let _ = write_http_response(&mut stream, host.status, &host.headers, &host.body, is_head);
 }
 

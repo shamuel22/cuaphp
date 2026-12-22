@@ -1,8 +1,8 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::bytecode::Visibility;
 use crate::heap::{ArrayKey, ClassDef, Heap, ObjectInstance, PhpArray, normalize_class_name};
+use crate::tables::NameMap;
 use crate::value::{Value, format_php_float_json};
 
 pub const JSON_HEX_TAG: i64 = 1;
@@ -22,7 +22,7 @@ pub fn json_encode_with_classes(
     val: &Value,
     flags: i64,
     heap: &Heap,
-    classes: Option<&HashMap<String, Arc<ClassDef>>>,
+    classes: Option<&NameMap<String, Arc<ClassDef>>>,
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     encode_value(val, flags, heap, classes, &mut out, 0, 0)?;
@@ -33,7 +33,7 @@ fn encode_value(
     val: &Value,
     flags: i64,
     heap: &Heap,
-    classes: Option<&HashMap<String, Arc<ClassDef>>>,
+    classes: Option<&NameMap<String, Arc<ClassDef>>>,
     out: &mut Vec<u8>,
     depth: usize,
     indent: usize,
@@ -373,7 +373,7 @@ impl<'a> JsonParser<'a> {
             Ok(Value::Array(heap.alloc_array(arr)))
         } else {
             let mut prop_order = Vec::new();
-            let mut props = HashMap::new();
+            let mut props = crate::tables::PropMap::new();
             if self.peek() == Some(b'}') {
                 self.pos += 1;
                 return Ok(Value::Object(heap.alloc_object(ObjectInstance {
@@ -386,7 +386,7 @@ impl<'a> JsonParser<'a> {
             loop {
                 self.skip_ws();
                 if self.peek() != Some(b'"') {
-                    for (_, v) in props {
+                    for v in props.into_values() {
                         heap.release_value(&v);
                     }
                     return Err("Syntax error".to_string());
@@ -394,7 +394,7 @@ impl<'a> JsonParser<'a> {
                 let k = self.parse_string()?;
                 self.skip_ws();
                 if self.peek() != Some(b':') {
-                    for (_, v) in props {
+                    for v in props.into_values() {
                         heap.release_value(&v);
                     }
                     return Err("Syntax error".to_string());
@@ -415,7 +415,7 @@ impl<'a> JsonParser<'a> {
                         break;
                     }
                     _ => {
-                        for (_, v) in props {
+                        for v in props.into_values() {
                             heap.release_value(&v);
                         }
                         return Err("Syntax error".to_string());

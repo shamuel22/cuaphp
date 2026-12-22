@@ -18,12 +18,14 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::capability::Capabilities;
+use crate::codecache::{CodeCache, CodeCacheMode};
 use crate::http::{
     ConnectionSlot, Framing, HttpServerConfig, REQUEST_READ_DEADLINE, RequestEnv,
     RequestReadResult, prepare_session_dir, read_http_request, response_head, write_error,
 };
 use crate::ini::IniSettings;
 use crate::ipc::{self, End, WorkerConfig};
+use crate::vm::startup::StartupConfig;
 
 /// Time a worker has beyond the request's own limit to run shutdown functions and report. After
 /// that it is presumed blocked in a native call and killed.
@@ -56,6 +58,8 @@ pub struct ServiceConfig {
     pub access_log: bool,
     pub ini: IniSettings,
     pub caps: Capabilities,
+    pub code_cache: CodeCacheMode,
+    pub startup: StartupConfig,
 }
 
 impl Default for ServiceConfig {
@@ -74,6 +78,8 @@ impl Default for ServiceConfig {
             access_log: true,
             ini: IniSettings::default(),
             caps: Capabilities::classic(),
+            code_cache: CodeCacheMode::Off,
+            startup: StartupConfig::default(),
         }
     }
 }
@@ -120,6 +126,7 @@ struct PoolState {
     next_ticket: u64,
     generation: u64,
     env: RequestEnv,
+    startup: StartupConfig,
     crashes: VecDeque<Instant>,
     stopping: bool,
 }
@@ -162,7 +169,13 @@ impl Service {
 
     // --- Worker lifecycle ---
 
-    fn spawn_worker(&self, id: u64, generation: u64, env: RequestEnv) -> io::Result<Worker> {
+    fn spawn_worker(
+        &self,
+        id: u64,
+        generation: u64,
+        env: RequestEnv,
+        startup: StartupConfig,
+    ) -> io::Result<Worker> {
         let (ours, theirs) = UnixStream::pair()?;
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.arg(crate::worker::WORKER_ARG)
@@ -188,20 +201,28 @@ impl Service {
                 env,
                 max_body: self.config.http.max_body,
                 memory: self.config.worker_memory,
+                code_cache: self.config.code_cache.clone(),
+                startup,
             });
             ipc::write_frame(&mut socket, ipc::TAG_CONFIG, &cfg)?;
-            match ipc::read_frame(&mut socket, 1024)? {
-                Some((ipc::TAG_READY, _)) => Ok(()),
+            match ipc::read_frame(&mut socket, 16 * ipc::MAX_CHUNK)? {
+                Some((ipc::TAG_READY, notes)) => Ok(notes),
                 _ => Err(io::Error::other("worker did not become ready")),
             }
         })();
-        if let Err(e) = setup {
-            let _ = child.kill();
-            let status = child.wait()?;
-            return Err(io::Error::other(format!("{e} ({})", describe_exit(status))));
-        }
+        let notes = match setup {
+            Ok(notes) => notes,
+            Err(e) => {
+                let _ = child.kill();
+                let status = child.wait()?;
+                return Err(io::Error::other(format!("{e} ({})", describe_exit(status))));
+            }
+        };
         self.stats.started.fetch_add(1, Ordering::Relaxed);
         log(&format!("worker={id} pid={} started", child.id()));
+        for note in String::from_utf8_lossy(&notes).lines() {
+            log(&format!("worker={id} {}", loggable(note)));
+        }
         Ok(Worker {
             id,
             generation,
@@ -476,11 +497,12 @@ impl Service {
                 if delay.is_zero() {
                     throttled = false;
                     st.total += 1;
-                    let (generation, env) = (st.generation, st.env.clone());
+                    let generation = st.generation;
+                    let (env, startup) = (st.env.clone(), st.startup.clone());
                     drop(st);
                     let id = next_id;
                     next_id += 1;
-                    match self.spawn_worker(id, generation, env) {
+                    match self.spawn_worker(id, generation, env, startup) {
                         Ok(w) => self.release(w, None),
                         Err(e) => {
                             log(&format!("worker={id} failed to start: {e}"));
@@ -528,11 +550,11 @@ impl Service {
     /// Switch to the current target of the document root if its entry script compiles. Running
     /// requests finish on the generation they started with.
     fn reload(&self) {
-        let env = match resolve_generation(&self.config).and_then(|env| {
-            check_generation(&env)?;
-            Ok(env)
+        let (env, startup) = match resolve_generation(&self.config).and_then(|next| {
+            check_generation(&next.0)?;
+            Ok(next)
         }) {
-            Ok(env) => env,
+            Ok(next) => next,
             Err(e) => {
                 log(&format!(
                     "reload rejected, keeping the current generation: {e}"
@@ -548,6 +570,7 @@ impl Service {
             env.doc_root.display()
         ));
         st.env = env;
+        st.startup = startup;
         let old = std::mem::take(&mut st.idle);
         drop(st);
         for w in old {
@@ -719,14 +742,24 @@ impl Relay<'_> {
 
 /// Pin the application generation: symbolic links are resolved once, so requests of this
 /// generation keep reading the same release after a link moves.
-fn resolve_generation(config: &ServiceConfig) -> io::Result<RequestEnv> {
+fn resolve_generation(config: &ServiceConfig) -> io::Result<(RequestEnv, StartupConfig)> {
     let real = |p: &Path| {
         fs::canonicalize(p).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", p.display())))
     };
     let doc_root = real(&config.http.doc_root)?;
     let router = config.http.router.as_deref().map(real).transpose()?;
+    let startup = StartupConfig {
+        preload: config.startup.preload.as_deref().map(real).transpose()?,
+        bootstrap: config.startup.bootstrap.as_deref().map(real).transpose()?,
+        snapshot: config.startup.snapshot,
+    };
     let mut caps = config.caps.clone();
     caps.allow_read(&doc_root);
+    for file in [&startup.preload, &startup.bootstrap].into_iter().flatten() {
+        if let Some(dir) = file.parent() {
+            caps.allow_read(dir);
+        }
+    }
     if let Some(dir) = router.as_deref().and_then(Path::parent) {
         caps.allow_read(dir);
     }
@@ -734,7 +767,7 @@ fn resolve_generation(config: &ServiceConfig) -> io::Result<RequestEnv> {
     if config.display_errors {
         ini.configure("display_errors", "1");
     }
-    Ok(RequestEnv {
+    let env = RequestEnv {
         host: config.http.host.clone(),
         port: config.http.port,
         doc_root,
@@ -744,7 +777,8 @@ fn resolve_generation(config: &ServiceConfig) -> io::Result<RequestEnv> {
         caps: Arc::new(caps),
         wall_time: Some(config.request_timeout),
         native_depth: None,
-    })
+    };
+    Ok((env, startup))
 }
 
 /// Compile the generation's entry script in a separate process.
@@ -778,7 +812,11 @@ pub fn run_service(mut config: ServiceConfig) -> Result<(), String> {
     prepare_session_dir(&config.http.session_dir).map_err(|e| e.to_string())?;
     let session_dir = fs::canonicalize(&config.http.session_dir).map_err(|e| e.to_string())?;
     config.http.session_dir = session_dir;
-    let env = resolve_generation(&config).map_err(|e| e.to_string())?;
+    let (env, startup) = resolve_generation(&config).map_err(|e| e.to_string())?;
+    let cache = CodeCache::open(&config.code_cache, &env.ini, &env.caps);
+    if let Some(cache) = cache.map_err(|e| e.to_string())? {
+        cache.trim();
+    }
     phpx_os::install_service_signals().map_err(|e| e.to_string())?;
     log(&format!(
         "PHPX {} listening on http://{addr} root={} workers={} profile={}",
@@ -796,6 +834,7 @@ pub fn run_service(mut config: ServiceConfig) -> Result<(), String> {
         config,
         state: Mutex::new(PoolState {
             env,
+            startup,
             ..PoolState::default()
         }),
         changed: Condvar::new(),

@@ -123,12 +123,12 @@ impl Vm {
 
     /// Function a call site refers to: user-defined, or the name of a built-in one.
     fn named_target(&self, name: &FnName) -> Result<FuncRef, Vec<u8>> {
-        if let Some(&f) = self.fn_table.get(&name.lower) {
+        if let Some(f) = self.user_function(&name.lower) {
             return Ok(f);
         }
         match &name.fallback {
-            Some(global) => match self.fn_table.get(global) {
-                Some(&f) => Ok(f),
+            Some(global) => match self.user_function(global) {
+                Some(f) => Ok(f),
                 None => Err(global.clone()),
             },
             None => Err(name.lower.clone()),
@@ -370,7 +370,7 @@ impl Vm {
             }
         };
         let class = self.heap.object(oid).class_name.clone();
-        let cdef = self.classes.get(&normalize_class_name(&class)).cloned();
+        let cdef = self.class_def(&class).cloned();
         let is_enum = cdef.as_ref().is_some_and(|c| c.kind == ClassKind::Enum);
         if is_enum || self.heap.native_handle(oid).is_some() {
             self.heap.release_object(oid);

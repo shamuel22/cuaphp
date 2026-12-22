@@ -32,6 +32,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `Throwable` classes are ordinary PHP classes with real properties, `getTrace()`, `getTraceAsString()`, and chained output in uncaught errors. `debug_backtrace()`, `debug_print_backtrace()`, and `func_get_args()` are available. Built-in interfaces and exceptions are written in PHP (`src/prelude/`) and compiled on first use.
 - All built-in functions check their arguments against PHP's signatures, with the same `TypeError`, `ArgumentCountError`, and deprecation messages. All constants of the implemented extensions are predefined.
 - A frozen corpus of 14,069 official PHPT tests with a pass baseline (`tools/compat/phpt_corpus.py`, counts in `COMPATIBILITY.md`), and recorded-output language tests (`tests/language_fixtures.rs`).
+- H8 optimizations, all off by default (`docs/OPTIMIZATIONS.md`): a content-addressed, verified bytecode cache (`--code-cache`), preloading of functions and classes (`--preload`), and a bootstrap file whose resulting state each request starts from (`--bootstrap`, `--snapshot`). Files whose result could differ between requests turn the option off and say why. The differential, HTTP, isolation, and PHPT suites pass with each option and with all together (`tools/compat/matrix.py`).
+- Controlled benchmarks against PHP with OPcache and PHP-FPM, including the unfavourable results (`tools/bench/`, `reports/h8-benchmarks.md`).
 - A→B→A isolation tests on one reused worker process (`tests/h7_service.rs`), budget and queue-worker tests (`tests/h7_budgets.rs`), and a CI job comparing PHPX with PHP 8.5.14 built from source.
 
 ### Changed

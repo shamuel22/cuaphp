@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::bytecode::{CallSpec, ClassKind, TypeHint, UnitId, Visibility};
@@ -19,6 +18,8 @@ pub(crate) enum BuiltinOutcome {
 
 /// Largest single string a built-in may produce from script-controlled sizes.
 const MAX_BUILTIN_STRING: usize = 64 * 1024 * 1024;
+/// Longest string built when there is no memory limit.
+const MAX_UNLIMITED_STRING: usize = 1 << 31;
 
 impl Vm {
     pub(crate) fn try_construct_builtin_object(
@@ -31,6 +32,7 @@ impl Vm {
         line: Option<u32>,
     ) -> Result<Option<BuiltinOutcome>, Diagnostic> {
         let key = normalize_class_name(class_name);
+        self.check_trial_object(&key)?;
         if let Some(res) = self.construct_date_object(&key, spec, frames, unit_id, line) {
             return Ok(Some(res));
         }
@@ -47,7 +49,7 @@ impl Vm {
                 let oid = self.heap.alloc_object(ObjectInstance {
                     class_name: b"stdClass".to_vec(),
                     prop_order: Vec::new(),
-                    props: HashMap::new(),
+                    props: crate::tables::PropMap::new(),
                     destroyed: false,
                 });
                 Ok(Some(BuiltinOutcome::Value(Value::Object(oid))))
@@ -64,7 +66,7 @@ impl Vm {
                 } else {
                     Value::Array(self.heap.alloc_array(PhpArray::new()))
                 };
-                let mut props = HashMap::new();
+                let mut props = crate::tables::PropMap::new();
                 props.insert(b"__items".to_vec(), arr_val);
                 let oid = self.heap.alloc_object(ObjectInstance {
                     class_name: b"ArrayObject".to_vec(),
@@ -81,7 +83,7 @@ impl Vm {
                     b"SplQueue".to_vec()
                 };
                 let arr_val = Value::Array(self.heap.alloc_array(PhpArray::new()));
-                let mut props = HashMap::new();
+                let mut props = crate::tables::PropMap::new();
                 props.insert(b"__items".to_vec(), arr_val);
                 let oid = self.heap.alloc_object(ObjectInstance {
                     class_name: canonical,
@@ -134,7 +136,7 @@ impl Vm {
                     .classes
                     .get(&normalize_class_name(&target_name))
                     .map_or(target_name, |c| c.name.clone());
-                let mut props = HashMap::new();
+                let mut props = crate::tables::PropMap::new();
                 props.insert(b"__class".to_vec(), Value::Bytes(canonical));
                 let oid = self.heap.alloc_object(ObjectInstance {
                     class_name: b"ReflectionClass".to_vec(),
@@ -460,7 +462,7 @@ impl Vm {
     // --- Reflection API ---
 
     fn make_reflection_method_obj(&mut self, class_name: Vec<u8>, method_name: Vec<u8>) -> Value {
-        let mut props = HashMap::new();
+        let mut props = crate::tables::PropMap::new();
         props.insert(b"__class".to_vec(), Value::Bytes(class_name));
         props.insert(b"__method".to_vec(), Value::Bytes(method_name));
         let oid = self.heap.alloc_object(ObjectInstance {
@@ -473,7 +475,7 @@ impl Vm {
     }
 
     fn make_reflection_prop_obj(&mut self, class_name: Vec<u8>, prop_name: Vec<u8>) -> Value {
-        let mut props = HashMap::new();
+        let mut props = crate::tables::PropMap::new();
         props.insert(b"__class".to_vec(), Value::Bytes(class_name));
         props.insert(b"__prop".to_vec(), Value::Bytes(prop_name));
         let oid = self.heap.alloc_object(ObjectInstance {
@@ -491,7 +493,7 @@ impl Vm {
         method_name: Vec<u8>,
         index: i64,
     ) -> Value {
-        let mut props = HashMap::new();
+        let mut props = crate::tables::PropMap::new();
         props.insert(b"__class".to_vec(), Value::Bytes(class_name));
         props.insert(b"__method".to_vec(), Value::Bytes(method_name));
         props.insert(b"__index".to_vec(), Value::Int(index));
@@ -553,7 +555,7 @@ impl Vm {
                 (joined, false, has_null)
             }
         };
-        let mut props = HashMap::new();
+        let mut props = crate::tables::PropMap::new();
         props.insert(b"__name".to_vec(), Value::Bytes(name));
         props.insert(b"__builtin".to_vec(), Value::Bool(is_builtin));
         props.insert(b"__nullable".to_vec(), Value::Bool(nullable));
@@ -603,7 +605,7 @@ impl Vm {
                 }
             }
             let arg_id = self.heap.alloc_array(arg_arr);
-            let mut props = HashMap::new();
+            let mut props = crate::tables::PropMap::new();
             props.insert(b"__name".to_vec(), Value::Bytes(a.name.clone()));
             props.insert(b"__args".to_vec(), Value::Array(arg_id));
             let oid = self.heap.alloc_object(ObjectInstance {
@@ -1431,15 +1433,12 @@ impl Vm {
             b"str_repeat" => {
                 let s = self.arg_bytes(spec, frames, 0);
                 let times = self.arg_int(spec, frames, 1, 0).max(0) as usize;
-                if s.len().saturating_mul(times) > MAX_BUILTIN_STRING {
-                    return Ok(Some(BuiltinOutcome::Throw(self.alloc_exc(
-                        b"ValueError",
-                        "str_repeat(): Result exceeds maximum 64 MiB safety limit".to_string(),
-                        unit_id,
-                        line,
-                    ))));
+                let len = s.len().saturating_mul(times);
+                self.reserve_memory(frames, len)?;
+                if len > MAX_UNLIMITED_STRING {
+                    // Without a memory limit.
+                    return Err(self.limit_error(frames, crate::budget::LimitKind::Memory, len));
                 }
-                self.reserve_memory(frames, s.len() * times)?;
                 Ok(Some(BuiltinOutcome::Value(Value::Bytes(s.repeat(times)))))
             }
             b"sprintf" => {
@@ -1893,7 +1892,7 @@ impl Vm {
             b"function_exists" => {
                 let fname = self.arg_bytes(spec, frames, 0);
                 let lower: Vec<u8> = fname.iter().map(u8::to_ascii_lowercase).collect();
-                let found = self.fn_table.contains_key(&lower) || is_builtin_function(&lower);
+                let found = self.user_function(&lower).is_some() || is_builtin_function(&lower);
                 Ok(Some(BuiltinOutcome::Value(Value::Bool(found))))
             }
             b"is_object" => Ok(Some(BuiltinOutcome::Value(Value::Bool(
@@ -2515,7 +2514,6 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "str_contains(string $haystack, string $needle)",
     "str_ends_with(string $haystack, string $needle)",
     "str_repeat(string $string, int $times)",
-    "str_replace(array|string $search, array|string $replace, array|string $subject, mixed &$count = ?)",
     "str_starts_with(string $haystack, string $needle)",
     "strlen(string $string)",
     "strncmp(string $string1, string $string2, int $length)",

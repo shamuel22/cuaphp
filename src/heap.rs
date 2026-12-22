@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::bytecode::{ClassKind, ConstId, FuncRef, TypeHint, UnitId, Visibility};
+use crate::tables::{NameMap, PropMap};
 use crate::value::Value;
 
 /// Generational handle to a copy-on-write PHP ordered array on the VM heap.
@@ -107,11 +108,24 @@ pub fn parse_canonical_array_int_key(bytes: &[u8]) -> Option<i64> {
     s.parse::<i64>().ok()
 }
 
+/// Where the keys of a [`PhpArray`] are.
+#[derive(Debug, Clone)]
+enum KeyIndex {
+    /// Entry `i` has the key `i`, or has been removed.
+    List,
+    /// Few enough entries to compare one by one.
+    Scan,
+    Hash(HashMap<ArrayKey, usize>),
+}
+
+/// Arrays with more entries than this get a hash index, unless they are lists.
+const SCAN_LIMIT: usize = 8;
+
 /// Ordered PHP hash map preserving insertion order, tombstones, and `next_int_key`.
 #[derive(Debug, Clone)]
 pub struct PhpArray {
     entries: Vec<Option<(ArrayKey, Value)>>,
-    index: HashMap<ArrayKey, usize>,
+    index: KeyIndex,
     next_int_key: i64,
     len: usize,
 }
@@ -126,7 +140,7 @@ impl PhpArray {
     pub fn new() -> Self {
         Self {
             entries: Vec::new(),
-            index: HashMap::new(),
+            index: KeyIndex::List,
             next_int_key: i64::MIN,
             len: 0,
         }
@@ -152,13 +166,31 @@ impl PhpArray {
         self.entries.get_mut(pos).and_then(Option::as_mut)
     }
 
+    /// Position of the live entry for `key`.
+    #[inline]
+    fn position(&self, key: &ArrayKey) -> Option<usize> {
+        match &self.index {
+            KeyIndex::List => match key {
+                ArrayKey::Int(k) => usize::try_from(*k)
+                    .ok()
+                    .filter(|&pos| matches!(self.entries.get(pos), Some(Some(_)))),
+                ArrayKey::Bytes(_) => None,
+            },
+            KeyIndex::Scan => self
+                .entries
+                .iter()
+                .position(|e| e.as_ref().is_some_and(|(k, _)| k == key)),
+            KeyIndex::Hash(index) => index.get(key).copied(),
+        }
+    }
+
     pub fn get(&self, key: &ArrayKey) -> Option<&Value> {
-        let &pos = self.index.get(key)?;
+        let pos = self.position(key)?;
         self.entries[pos].as_ref().map(|(_, v)| v)
     }
 
     pub fn get_mut(&mut self, key: &ArrayKey) -> Option<&mut Value> {
-        let &pos = self.index.get(key)?;
+        let pos = self.position(key)?;
         self.entries[pos].as_mut().map(|(_, v)| v)
     }
 
@@ -168,21 +200,33 @@ impl PhpArray {
         {
             self.next_int_key = k.saturating_add(1);
         }
-        if let Some(&pos) = self.index.get(&key) {
+        if let Some(pos) = self.position(&key) {
             let slot = self.entries[pos].as_mut().expect("live indexed slot");
-            Some(std::mem::replace(&mut slot.1, val))
-        } else {
-            let pos = self.entries.len();
-            self.entries.push(Some((key.clone(), val)));
-            self.index.insert(key, pos);
-            self.len += 1;
-            None
+            return Some(std::mem::replace(&mut slot.1, val));
         }
+        let pos = self.entries.len();
+        let continues_list = matches!(key, ArrayKey::Int(k) if usize::try_from(k) == Ok(pos));
+        if matches!(self.index, KeyIndex::List) && !continues_list {
+            self.index = KeyIndex::Scan;
+        }
+        if matches!(self.index, KeyIndex::Scan) && pos >= SCAN_LIMIT {
+            let live = self.entries.iter().enumerate();
+            self.index = KeyIndex::Hash(
+                live.filter_map(|(i, e)| e.as_ref().map(|(k, _)| (k.clone(), i)))
+                    .collect(),
+            );
+        }
+        if let KeyIndex::Hash(index) = &mut self.index {
+            index.insert(key.clone(), pos);
+        }
+        self.entries.push(Some((key, val)));
+        self.len += 1;
+        None
     }
 
     /// Whether `push` has a key left to use.
     pub fn can_push(&self) -> bool {
-        self.next_int_key != i64::MAX || !self.index.contains_key(&ArrayKey::Int(i64::MAX))
+        self.next_int_key != i64::MAX || self.position(&ArrayKey::Int(i64::MAX)).is_none()
     }
 
     pub fn push(&mut self, val: Value) -> ArrayKey {
@@ -195,7 +239,10 @@ impl PhpArray {
     }
 
     pub fn remove(&mut self, key: &ArrayKey) -> Option<Value> {
-        let pos = self.index.remove(key)?;
+        let pos = self.position(key)?;
+        if let KeyIndex::Hash(index) = &mut self.index {
+            index.remove(key);
+        }
         let (_, old) = self.entries[pos].take().expect("live indexed slot");
         self.len -= 1;
         Some(old)
@@ -290,10 +337,10 @@ pub struct ClassDef {
     pub properties: Vec<Arc<RuntimePropDef>>,
     /// Static property name -> shared cell. Subclasses that do not redeclare a static property
     /// alias the *same* cell as their parent; every `ClassDef` owns one count on each cell.
-    pub static_props: HashMap<Vec<u8>, RefId>,
-    pub constants: HashMap<Vec<u8>, ClassConstant>,
+    pub static_props: NameMap<Vec<u8>, RefId>,
+    pub constants: NameMap<Vec<u8>, ClassConstant>,
     /// Lowercase method name -> resolved method entry.
-    pub methods: HashMap<Vec<u8>, Arc<RuntimeMethodDef>>,
+    pub methods: NameMap<Vec<u8>, Arc<RuntimeMethodDef>>,
     pub attributes: Vec<RuntimeAttribute>,
     pub enum_backing: Option<TypeHint>,
     /// Ordered enum cases: `(case_name, optional_backing_value, singleton_object_id)`.
@@ -306,7 +353,7 @@ pub struct ObjectInstance {
     pub class_name: Vec<u8>,
     /// Ordered property list preserving declaration/insertion order for `var_dump`.
     pub prop_order: Vec<Vec<u8>>,
-    pub props: HashMap<Vec<u8>, Value>,
+    pub props: PropMap,
     pub destroyed: bool,
 }
 
@@ -476,7 +523,7 @@ pub struct WeakRefObject {
     pub target: Option<ObjectId>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct Slot<T> {
     generation: u64,
     refcount: usize,
@@ -551,7 +598,57 @@ fn place<T>(
     }
 }
 
+/// Slots of values that cannot be copied, of which none may be in use. Keeping the empty slots
+/// keeps the indexes of the free list valid.
+fn vacant<T>(slots: &[Slot<T>]) -> Option<Vec<Slot<T>>> {
+    slots
+        .iter()
+        .map(|s| {
+            s.value.is_none().then_some(Slot {
+                generation: s.generation,
+                refcount: s.refcount,
+                handle: s.handle,
+                value: None,
+            })
+        })
+        .collect()
+}
+
 impl Heap {
+    /// Independent copy with the same handles. `None` if something on the heap is tied to this
+    /// one: a suspended generator, a database handle, or work that is still pending.
+    pub(crate) fn duplicate(&self) -> Option<Self> {
+        let idle = self.native_handles.is_empty()
+            && self.released_natives.is_empty()
+            && self.pending_finalizers.is_empty();
+        if !idle {
+            return None;
+        }
+        Some(Self {
+            arrays: self.arrays.clone(),
+            free_arrays: self.free_arrays.clone(),
+            refs: self.refs.clone(),
+            free_refs: self.free_refs.clone(),
+            closures: self.closures.clone(),
+            free_closures: self.free_closures.clone(),
+            objects: self.objects.clone(),
+            free_objects: self.free_objects.clone(),
+            generators: vacant(&self.generators)?,
+            free_generators: self.free_generators.clone(),
+            weak_refs: self.weak_refs.clone(),
+            free_weak_refs: self.free_weak_refs.clone(),
+            pending_finalizers: Vec::new(),
+            native_handles: HashMap::new(),
+            released_natives: Vec::new(),
+            next_gen: self.next_gen,
+            large_copy: self.large_copy,
+            last_handle: self.last_handle,
+            free_handles: self.free_handles.clone(),
+            compare_depth: Cell::new(0),
+            compare_overflow: Cell::new(false),
+        })
+    }
+
     pub fn new() -> Self {
         Self {
             next_gen: 1,
@@ -869,6 +966,22 @@ impl Heap {
 
     pub fn release_object(&mut self, id: ObjectId) {
         self.release_value(&Value::Object(id));
+    }
+
+    /// Live objects, oldest first as far as reused handles tell.
+    pub(crate) fn objects_by_age(&self) -> Vec<ObjectId> {
+        let mut ids: Vec<(u32, ObjectId)> = self
+            .objects
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.value.is_some())
+            .map(|(index, s)| {
+                let generation = s.generation;
+                (s.handle, ObjectId { index, generation })
+            })
+            .collect();
+        ids.sort_unstable_by_key(|(handle, _)| *handle);
+        ids.into_iter().map(|(_, id)| id).collect()
     }
 
     /// Mark an object so its `__destruct()` never runs (its constructor did not complete).

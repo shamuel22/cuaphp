@@ -659,6 +659,7 @@ impl<'a> ProgramCompiler<'a> {
 
         let class_idx = self.classes.len() as u32;
         self.classes.push(ClassBlueprint {
+            line: self.source.line_col(decl.span.start).line,
             name: fqn,
             kind: decl.kind,
             is_readonly: decl.is_readonly,
@@ -772,6 +773,9 @@ impl<'p, 's> FnCompiler<'p, 's> {
     }
 
     fn finish_chunk(self) -> FunctionChunk {
+        // In order of appearance, as registers are handed out.
+        let mut var_slots: Vec<(Vec<u8>, Reg)> = self.vars.into_iter().collect();
+        var_slots.sort_unstable_by_key(|(_, reg)| reg.0);
         FunctionChunk {
             name: self.name,
             params: Vec::new(),
@@ -780,7 +784,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
             strict_types: self.prog.strict_types,
             is_generator: self.is_generator,
             this_slot: self.this_slot,
-            var_slots: self.vars.into_iter().collect(),
+            var_slots,
             instructions: self.instructions,
             line_map: self.line_map,
             register_count: self.next_reg,

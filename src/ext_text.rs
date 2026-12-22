@@ -2,7 +2,6 @@
 //! `ext-zlib` (via `phpx-zlib`), `ext-fileinfo`, `ext-xml`/`DOMDocument`, output buffering
 //! (`ob_*`), and core Composer/Laravel runtime helpers.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use phpx_zlib::{ZlibFormat, compress as zlib_compress, decompress as zlib_decompress};
@@ -419,11 +418,15 @@ impl Vm {
                 let orig = arg_b(self, 0);
                 let alias = arg_b(self, 1);
                 let orig_key = normalize_class_name(&orig);
+                self.ensure_class_loaded(frames, &orig, host)?;
                 if let Some(cdef) = self.classes.get(&orig_key).cloned() {
                     let alias_key = normalize_class_name(&alias);
                     self.classes.insert(alias_key, cdef);
                     Ok(Some(BuiltinOutcome::Value(Value::Bool(true))))
                 } else {
+                    let msg = format!("Class \"{}\" not found", String::from_utf8_lossy(&orig));
+                    let (unit, line) = self.current_site(frames);
+                    self.emit_warning(host, msg, unit, line);
                     Ok(Some(BuiltinOutcome::Value(Value::Bool(false))))
                 }
             }
@@ -572,7 +575,7 @@ impl Vm {
 
     pub(crate) fn construct_dom_object(&mut self, class_key: &str) -> Option<BuiltinOutcome> {
         if class_key == "domdocument" {
-            let mut props = HashMap::new();
+            let mut props = crate::tables::PropMap::new();
             props.insert(b"__xml".to_vec(), Value::Bytes(Vec::new()));
             let oid = self.heap.alloc_object(ObjectInstance {
                 class_name: b"DOMDocument".to_vec(),
@@ -642,7 +645,7 @@ impl Vm {
                 };
                 let mut arr = PhpArray::new();
                 for text in extract_xml_tag_texts(&xml, &tag) {
-                    let mut props = HashMap::new();
+                    let mut props = crate::tables::PropMap::new();
                     props.insert(b"tagName".to_vec(), Value::Bytes(tag.as_bytes().to_vec()));
                     props.insert(b"textContent".to_vec(), Value::Bytes(text.into_bytes()));
                     let el_oid = self.heap.alloc_object(ObjectInstance {

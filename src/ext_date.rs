@@ -1,7 +1,6 @@
 //! Pure safe-Rust `ext-date` (`DateTimeImmutable`, `DateTime`, `DateTimeZone`, `DateInterval`,
 //! `date()`, `gmdate()`, `strtotime()`, `mktime()`, `microtime()`, `hrtime()`).
 
-use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::bytecode::{CallSpec, UnitId};
@@ -231,7 +230,7 @@ impl Vm {
                     if s.is_empty() { "UTC".to_string() } else { s }
                 };
                 let off = parse_tz_offset_secs(&tz_name);
-                let mut props = HashMap::new();
+                let mut props = crate::tables::PropMap::new();
                 props.insert(b"__tz_name".to_vec(), Value::Bytes(tz_name.into_bytes()));
                 props.insert(b"__tz_offset".to_vec(), Value::Int(off));
                 let oid = self.heap.alloc_object(ObjectInstance {
@@ -245,7 +244,7 @@ impl Vm {
             "dateinterval" => {
                 let iso = arg_str(0);
                 let secs = parse_iso_duration_secs(&iso).unwrap_or(0);
-                let mut props = HashMap::new();
+                let mut props = crate::tables::PropMap::new();
                 props.insert(b"__secs".to_vec(), Value::Int(secs));
                 props.insert(b"__spec".to_vec(), Value::Bytes(iso.into_bytes()));
                 let oid = self.heap.alloc_object(ObjectInstance {
@@ -461,7 +460,7 @@ impl Vm {
         tz_name: String,
         tz_off: i64,
     ) -> ObjectId {
-        let mut props = HashMap::new();
+        let mut props = crate::tables::PropMap::new();
         props.insert(b"__ts".to_vec(), Value::Int(ts));
         props.insert(b"__tz_name".to_vec(), Value::Bytes(tz_name.into_bytes()));
         props.insert(b"__tz_offset".to_vec(), Value::Int(tz_off));

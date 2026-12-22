@@ -7,13 +7,13 @@
 // The by-reference and callback helpers serve the array functions, which are being moved here.
 #![allow(dead_code)]
 
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use crate::bytecode::{CallSpec, Reg, TypeHint, UnitId};
 use crate::heap::{ObjectId, PhpArray};
 use crate::host::{Diagnostic, Host};
 use crate::stdlib::BuiltinOutcome;
+use crate::tables::NameMap;
 use crate::value::{Value, given_type_name, type_hint_display};
 use crate::vm::{CallFrame, E_DEPRECATED, E_WARNING, PhpError, Vm, unit_bytes};
 
@@ -187,13 +187,14 @@ fn parse_decl(sig: &'static str, func: Option<NativeFn>) -> Native {
     Native { name, params, func }
 }
 
-fn table() -> &'static HashMap<&'static [u8], Native> {
-    static TABLE: OnceLock<HashMap<&'static [u8], Native>> = OnceLock::new();
+fn table() -> &'static NameMap<&'static [u8], Native> {
+    static TABLE: OnceLock<NameMap<&'static [u8], Native>> = OnceLock::new();
     TABLE.get_or_init(|| {
         [
             crate::dump::FUNCTIONS,
             crate::ext_fs::FUNCTIONS,
             crate::ext_runtime::FUNCTIONS,
+            crate::ext_string::FUNCTIONS,
             crate::vm::throwables::FUNCTIONS,
         ]
         .into_iter()

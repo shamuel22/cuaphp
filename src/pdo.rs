@@ -334,6 +334,10 @@ pub(crate) struct PdoRegistry {
 }
 
 impl PdoRegistry {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.connections.is_empty() && self.statements.is_empty()
+    }
+
     pub fn collect_roots(&self, out: &mut Vec<Value>) {
         for st in self.statements.values() {
             for bp in st.positional_binds.values().chain(st.named_binds.values()) {
@@ -488,7 +492,7 @@ impl Vm {
         let oid = self.heap.alloc_object(ObjectInstance {
             class_name: b"PDO".to_vec(),
             prop_order: Vec::new(),
-            props: HashMap::new(),
+            props: crate::tables::PropMap::new(),
             destroyed: false,
         });
         self.heap
@@ -1043,7 +1047,7 @@ impl Vm {
             PDO_FETCH_COLUMN => row.get(column).map_or(Value::Bool(false), DbValue::to_php),
             PDO_FETCH_OBJ => {
                 let mut prop_order: Vec<Vec<u8>> = Vec::with_capacity(row.len());
-                let mut props = HashMap::with_capacity(row.len());
+                let mut props = crate::tables::PropMap::with_capacity(row.len());
                 for (name, val) in cols.iter().zip(row) {
                     let name = name.as_bytes().to_vec();
                     if props.insert(name.clone(), val.to_php()).is_none() {
@@ -1102,7 +1106,7 @@ impl Vm {
             .connections
             .get(&conn_id)
             .map_or(PDO_FETCH_BOTH, |c| c.default_fetch);
-        let mut props = HashMap::new();
+        let mut props = crate::tables::PropMap::new();
         props.insert(
             b"queryString".to_vec(),
             Value::Bytes(sql.clone().into_bytes()),

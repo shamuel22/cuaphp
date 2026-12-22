@@ -170,6 +170,26 @@ impl Vm {
         self.store_property(oid, key, trace);
     }
 
+    /// Remember what was running when a fatal error happened.
+    pub(crate) fn note_fatal(&mut self, frames: &[CallFrame]) {
+        if self.fatal_trace.is_some() || self.pending_throw.is_some() || self.exiting.is_some() {
+            return;
+        }
+        if self.ini.get("fatal_error_backtraces") != Some("1") {
+            return;
+        }
+        let options = TraceOptions {
+            args: true,
+            object: false,
+            limit: 0,
+        };
+        let mut trace = PhpArray::new();
+        self.trace_into(&mut trace, frames, options, 0);
+        let trace = Value::Array(self.heap.alloc_array(trace));
+        self.fatal_trace = Some(self.trace_string(&trace));
+        self.heap.release_value(&trace);
+    }
+
     /// Remember a call that failed before it had a frame, for the trace of `oid`.
     pub(super) fn note_rejected_call(
         &mut self,
@@ -245,7 +265,13 @@ impl Vm {
                 let site = self.frame_site(frame);
                 add(self, entry, site);
             }
-            if depth == 1 {
+            if depth == 1 || (depth % 64 == 0 && self.meter.would_exceed_memory(0)) {
+                // The memory limit is reported by the next instruction.
+                break;
+            }
+            // The entry script of a request with a bootstrap file runs on top of a frame that
+            // only holds the global variables.
+            if depth == 2 && frame.shares_scope && self.is_internal(frames[0].func_ref.unit) {
                 break;
             }
             if internal && self.is_internal(frames[depth - 2].func_ref.unit) {
@@ -549,8 +575,7 @@ impl Vm {
                 let class = crate::value::given_type_name(obj, &self.heap);
                 if let Value::Object(oid) = obj
                     && self
-                        .classes
-                        .get(&normalize_class_name(class.as_bytes()))
+                        .class_def(class.as_bytes())
                         .is_some_and(|c| c.kind == ClassKind::Enum)
                     && let Some(name) = self.heap.object(*oid).props.get(b"name".as_slice())
                 {

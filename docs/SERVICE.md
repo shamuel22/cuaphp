@@ -6,6 +6,8 @@ phpx serve --root=/srv/app/current/public --port=8000 --workers=4
 
 `phpx serve` starts a supervisor and its workers. `phpx -S host:port` is the development server: one process, no crash containment, and errors shown to the client.
 
+To reduce start-up work per request, see [Optimizations](OPTIMIZATIONS.md).
+
 The service speaks plain HTTP/1.1 and closes each connection after one response. Put it behind a reverse proxy that terminates TLS and buffers slow clients.
 
 ## Behaviour

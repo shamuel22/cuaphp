@@ -9,7 +9,7 @@ PHPX targets observable behavioral parity with pinned official PHP releases. We 
 | **PHP Version** | PHP `8.5.14` (CLI SAPI, 64-bit integers, NTS) |
 | **Platform** | Linux `x86_64` |
 | **Execution Path** | Independent Rust runtime (zero Zend / `libphp` in execution path) |
-| **Status** | Experimental / H7 complete (`20 of 20` Stage 4 PASS, `10 of 10` official `run-tests.php` PASS, `10 of 10` H6 HTTP/PDO Invoice parity PASS + real PostgreSQL 18) |
+| **Status** | Experimental / H8 complete (`20 of 20` Stage 4 PASS, `10 of 10` official `run-tests.php` PASS, `10 of 10` H6 HTTP/PDO Invoice parity PASS + real PostgreSQL 18) |
 | **PHPX Release Version** | `0.1.0-alpha.0` (versioned independently from PHP) |
 
 ## Consolidated Test Outcome Taxonomy
@@ -35,6 +35,7 @@ The initial 20 differential cases are rapid milestone smoke checks (Stages 1–4
 | H5 Suite | H5 · Modern PHP 8.5, Reflection, JSON, SPL, CLI | 20 Stage 4 + 10 `run-tests.php` + 4 H5 suites | **20 of 20** Stage 4 (`reports/h5-stage4-release.json`) + **10 of 10** official `run-tests.php` + Reflection/Attributes DI CLI app (`docs/H5_COMPOSER_LARAVEL_GAPS.md`) |
 | H6 Suite | H6 · Classic HTTP, PDO (SQLite & PostgreSQL), Invoice App | 10 HTTP/PDO diff checks + 5 Brief §8 scenarios | **10 of 10** HTTP/PDO parity vs PHP `8.5.14` (`reports/h6-invoice-parity.json`) + all **5 of 5** transactional Invoice scenarios on SQLite & real PostgreSQL 18 (`docs/H6_HTTP_PDO_AND_LARAVEL_STATUS.md`) |
 | H7 Suite | H7 · Supervised service, isolation, budgets | 11 service tests + 4 budget tests | A→B→A on one worker process after normal end, `exit`, exception, fatal error, recursion, timeout, and client abort; under concurrency, disconnects, and reloads. **10 of 10** HTTP/PDO parity also through `phpx serve` (`tests/h7_service.rs`, `tests/h7_budgets.rs`) |
+| H8 Suite | H8 · Code cache, preload, bootstrap snapshot | 7 combinations of options | Differential (**20 of 20**), HTTP/PDO parity (**10 of 10**), and A→B→A isolation pass with each option off, alone, and with all together. The PHPT corpus has no regressions; three tests that print `get_included_files()` also list the bootstrap file, as PHP does with `auto_prepend_file` (`tools/compat/matrix.py`, `tests/h8_optimizations.rs`) |
 
 ## Official PHPT Corpus
 
@@ -44,7 +45,7 @@ Results on Linux x86_64, run with the official `run-tests.php`, each engine proc
 
 | Area | PASSED | FAILED | SKIPPED | BORKED | XFAILED | NOT RUN |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend` | 2155 | 3144 | 140 | 0 | 1 | 0 |
+| `Zend` | 2178 | 3121 | 140 | 0 | 1 | 0 |
 | `ext/bcmath` | 0 | 1 | 169 | 0 | 0 | 0 |
 | `ext/ctype` | 30 | 18 | 1 | 0 | 0 | 0 |
 | `ext/date` | 31 | 658 | 16 | 5 | 0 | 0 |
@@ -58,10 +59,10 @@ Results on Linux x86_64, run with the official `run-tests.php`, each engine proc
 | `ext/reflection` | 17 | 516 | 11 | 0 | 0 | 0 |
 | `ext/session` | 10 | 265 | 0 | 1 | 1 | 0 |
 | `ext/spl` | 25 | 769 | 8 | 0 | 1 | 0 |
-| `ext/standard` | 344 | 2909 | 622 | 76 | 0 | 0 |
+| `ext/standard` | 359 | 2894 | 622 | 76 | 0 | 0 |
 | `ext/tokenizer` | 2 | 52 | 0 | 0 | 0 | 0 |
-| `tests` | 402 | 438 | 56 | 1 | 1 | 0 |
-| **Total** | **3184** | **9470** | **1317** | **90** | **7** | **1** |
+| `tests` | 405 | 435 | 56 | 1 | 1 | 0 |
+| **Total** | **3225** | **9429** | **1317** | **90** | **7** | **1** |
 
 `FAILED` includes tests for functions, classes, and syntax PHPX does not have yet; they are not hidden as skips. `BORKED` tests need files from other extensions' test directories or are malformed for the harness. One test is not run because it is a redirect the harness does not report.
 
@@ -76,6 +77,10 @@ python3 tools/compat/phpt_corpus.py --php .local/php-8.5.14/bin/php --engine tar
 - Property hooks, `goto`, fibers, and lazy objects are not implemented and end with an error.
 - Functions declared with `&` return a copy: `$x = &f()` does not alias.
 - `"${var}"` works but does not report PHP 8.2's deprecation.
+- Stack traces of functions declared without parameters do not show surplus arguments.
+- An enum's cases take their object numbers (`#3` in `var_dump()`) when the enum is declared, not when a case is first used.
+- Memory-limit messages state a different allocation size.
+- With `--bootstrap`, `get_included_files()` lists the bootstrap file first; PHP lists the main script before the `auto_prepend_file`.
 - `Reflection`, `SPL`, `date`, and `standard` are partial, as the counts show.
 
 ## Non-Goals for Initial Profiles

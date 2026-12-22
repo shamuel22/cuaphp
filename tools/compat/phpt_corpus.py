@@ -79,6 +79,8 @@ def main():
     parser.add_argument("--src", required=True, type=Path)
     parser.add_argument("--baseline", type=Path, default=Path(__file__).with_name("phpt-passing.txt"))
     parser.add_argument("--update-baseline", action="store_true")
+    parser.add_argument("--expect-loss", action="append", default=[], metavar="TEST",
+                        help="baseline test that cannot pass with this engine command (repeatable)")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--memory-kib", type=int, default=524288)
     parser.add_argument("--cpu-seconds", type=int, default=20)
@@ -126,9 +128,11 @@ def main():
         args.baseline.write_text("\n".join(sorted(passing)) + "\n")
         return 0
     lost = sorted(set(args.baseline.read_text().split()) - passing)
+    unexpected = [t for t in lost if t not in args.expect_loss]
     for t in lost:
-        print("REGRESSION", outcome.get(t, "NOT RUN"), t)
-    return 1 if lost else 0
+        label = "REGRESSION" if t in unexpected else "EXPECTED LOSS"
+        print(label, outcome.get(t, "NOT RUN"), t)
+    return 1 if unexpected else 0
 
 
 if __name__ == "__main__":

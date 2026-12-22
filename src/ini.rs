@@ -30,6 +30,7 @@ const DIRECTIVES: &[(&str, &str, Scope)] = &[
     ("error_log", "", Scope::Fixed),
     ("error_prepend_string", "", Scope::Fixed),
     ("error_reporting", "30719", Scope::All),
+    ("fatal_error_backtraces", "1", Scope::All),
     ("file_uploads", "0", Scope::Fixed),
     ("html_errors", "0", Scope::Fixed),
     ("ignore_user_abort", "0", Scope::All),

@@ -187,6 +187,7 @@ fn trigger_error(vm: &mut Vm, c: &mut Call) -> NativeResult {
     if level == E_USER_ERROR {
         let note = "Passing E_USER_ERROR to trigger_error() is deprecated since 8.4, throw an exception or call exit with a string message instead";
         c.raise(vm, E_DEPRECATED, note.to_string());
+        vm.note_fatal(c.frames);
     }
     c.raise(vm, level, msg);
     if level == E_USER_ERROR

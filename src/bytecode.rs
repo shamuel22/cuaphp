@@ -219,6 +219,8 @@ pub struct ClassBlueprint {
     pub attributes: Vec<AttributeSpec>,
     pub enum_backing: Option<TypeHint>,
     pub enum_cases: Vec<EnumCaseSpec>,
+    /// Line of the declaration.
+    pub line: u32,
 }
 
 /// Catch handler clause inside an `ExceptionRegion`.

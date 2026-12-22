@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -170,7 +171,8 @@ impl Response {
     }
 
     fn worker(&self) -> String {
-        self.header("X-PHPX-Worker").expect("worker header")
+        self.header("X-PHPX-Worker")
+            .unwrap_or_else(|| panic!("no worker header: {self:?}"))
     }
 
     fn worker_pid(&self) -> u32 {
@@ -214,6 +216,8 @@ $state = [
     'abort' => ignore_user_abort(),
     'cwd' => getcwd(),
     'gc' => gc_enabled(),
+    'boot' => $boot ?? null,
+    'booted' => class_exists('Boot') ? [Boot::$log, Boot::next(), Boot::LIMIT, boot_calls()] : null,
 ];
 $db = new PDO('sqlite::memory:');
 $state['tables'] = $db->query('SELECT count(*) FROM sqlite_master')->fetchColumn();
@@ -223,6 +227,17 @@ if (isset($_GET['dirty'])) {
     Registry::$items = ["secret of $tenant"];
     Registry::counter();
     calls();
+    if (class_exists('Boot')) {
+        Boot::$log[] = "secret of $tenant";
+        Boot::next();
+        boot_calls();
+    }
+    if (isset($boot)) {
+        $boot['list'][] = "secret of $tenant";
+        $boot['object']->secret = $tenant;
+        $boot['shared'] = $tenant;
+        ($boot['closure'])();
+    }
     $GLOBALS['leaked'] = "secret of $tenant";
     $GLOBALS['cycle'] = new stdClass;
     $GLOBALS['cycle']->self = $GLOBALS['cycle'];
@@ -264,20 +279,159 @@ if (isset($_GET['dirty'])) {
 echo $body;
 "#;
 
+/// Leaves state of every kind for the script that runs after it.
+const BOOTSTRAP: &str = r#"<?php
+class Boot {
+    const LIMIT = 2 * 21;
+    public static $log = ['booted'];
+    public static function next() { static $n = 100; return ++$n; }
+}
+function boot_calls() { static $n = 200; return ++$n; }
+Boot::$log[] = Boot::next() + boot_calls();
+$shared = 'original';
+$boot = ['list' => [1, [2, 3]], 'object' => new stdClass, 'shared' => &$shared];
+$boot['object']->self = $boot['object'];
+$boot['closure'] = function () use (&$shared) { static $n = 0; $shared .= ++$n; };
+($boot['closure'])();
+$boot['object'] = (object) ['x' => json_decode('{"a":[1]}', true)];
+unset($shared, $boot['closure']);
+$boot['closure'] = fn() => null;
+"#;
+
 fn tenant_service(options: &[&str]) -> (Service, PathBuf) {
-    let dir = temp_dir(&format!(
-        "tenant{}",
-        options.concat().replace(['/', '-'], "")
-    ));
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let dir = temp_dir(&format!("tenant{}", NEXT.fetch_add(1, Ordering::Relaxed)));
     fs::write(dir.join("index.php"), TENANT_APP).unwrap();
     let mut opts = vec!["--workers=1", "--request-timeout=1"];
     opts.extend(options);
+    let boot = dir.join(".boot.php").display().to_string();
+    fs::write(&boot, BOOTSTRAP).unwrap();
+    let cache = format!("{}.cache", dir.display());
+    let opts: Vec<String> = opts
+        .iter()
+        .map(|o| o.replace("BOOT", &boot).replace("CACHE", &cache))
+        .collect();
+    let opts: Vec<&str> = opts.iter().map(String::as_str).collect();
     (Service::start(&dir, &opts), dir)
 }
 
 #[test]
 fn a_b_a_on_one_reused_worker() {
-    let (s, _dir) = tenant_service(&[]);
+    a_b_a(&[]);
+}
+
+/// Each optimization on its own and all together leave the isolation and the responses as they
+/// are without them.
+#[test]
+fn a_b_a_with_optimizations() {
+    let modes: [&[&str]; 7] = [
+        &[],
+        &["--code-cache=memory"],
+        &["--code-cache=CACHE"],
+        &["--bootstrap=BOOT"],
+        &["--bootstrap=BOOT", "--snapshot"],
+        &["--preload=BOOT"],
+        &[
+            "--bootstrap=BOOT",
+            "--snapshot",
+            "--preload=BOOT",
+            "--code-cache=CACHE",
+        ],
+    ];
+    let seen = thread::scope(|scope| {
+        let runs = modes.map(|options| scope.spawn(move || a_b_a(options)));
+        runs.map(|r| r.join().unwrap())
+    });
+    let [plain, memory, disk, booted, snapshot, preloaded, all] = seen;
+    assert_eq!(memory, plain);
+    assert_eq!(disk, plain);
+    assert!(
+        booted.contains("\"booted\":[[\"booted\",302],102,42,202]"),
+        "{booted}"
+    );
+    assert_eq!(snapshot, booted);
+    assert_eq!(all, booted);
+    assert!(
+        preloaded.contains("\"boot\":null,\"booted\":[[\"booted\"],101,42,201]"),
+        "{preloaded}"
+    );
+}
+
+/// Cached code and prepared state never outlive the files they come from, not even for files
+/// that change within their first moments or keep their size and modification time.
+#[test]
+fn prepared_state_follows_the_files() {
+    let dir = temp_dir("follow");
+    let write = |name: &str, text: &str| {
+        let path = dir.join(name);
+        let time = fs::metadata(&path).and_then(|m| m.modified()).ok();
+        fs::write(&path, format!("<?php {text}")).unwrap();
+        if let Some(time) = time {
+            let file = fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(time).unwrap();
+        }
+    };
+    write(
+        "index.php",
+        "require 'part.php'; echo part(), boot(), lib();",
+    );
+    write("part.php", "function part() { return 'p1'; }");
+    write("lib.php", "function lib() { return 'l1'; }");
+    write(
+        "boot.php",
+        "require 'sub.php'; if (is_file('absent')) { echo 'surprise'; }",
+    );
+    write("sub.php", "function boot() { return 'b1'; }");
+    let boot = format!("--bootstrap={}", dir.join("boot.php").display());
+    let lib = format!("--preload={}", dir.join("lib.php").display());
+    let options = [
+        "--workers=1",
+        &boot,
+        "--snapshot",
+        &lib,
+        "--code-cache=memory",
+    ];
+    let s = Service::start(&dir, &options);
+    let mut expected = [1, 1, 1];
+    let check = |expected: [u32; 3]| {
+        let [p, b, l] = expected;
+        assert_eq!(s.get("/").body, format!("p{p}b{b}l{l}"), "{}", s.log());
+    };
+    for round in 2..6 {
+        check(expected);
+        check(expected);
+        expected[0] = round;
+        write(
+            "part.php",
+            &format!("function part() {{ return 'p{round}'; }}"),
+        );
+        check(expected);
+        expected[1] = round;
+        write(
+            "sub.php",
+            &format!("function boot() {{ return 'b{round}'; }}"),
+        );
+        check(expected);
+        expected[2] = round;
+        write(
+            "lib.php",
+            &format!("function lib() {{ return 'l{round}'; }}"),
+        );
+        check(expected);
+    }
+    let (code, log) = s.stop();
+    assert_eq!(code, 0, "{log}");
+    assert!(
+        log.contains("startup files changed, prepared again"),
+        "{log}"
+    );
+    assert!(!log.contains("disabled"), "{log}");
+}
+
+/// Serve tenant A before and after requests of tenant B that end in every possible way. Returns
+/// what A sees.
+fn a_b_a(options: &[&str]) -> String {
+    let (s, _dir) = tenant_service(options);
     let first = s.get("/?t=a");
     assert_eq!(first.status, 200, "{first:?}\n{}", s.log());
     assert!(first.body.contains("\"tables\":0"), "{}", first.body);
@@ -296,7 +450,8 @@ fn a_b_a_on_one_reused_worker() {
         if how == "abort" {
             let mut c = s.open("/?t=b&dirty=abort");
             let mut some = [0u8; 2000];
-            c.read_exact(&mut some).unwrap();
+            c.read_exact(&mut some)
+                .unwrap_or_else(|e| panic!("{options:?}: {e}\n{}", s.log()));
             drop(c);
             s.wait_log("client=gone");
         } else {
@@ -326,6 +481,8 @@ fn a_b_a_on_one_reused_worker() {
         .count();
     assert_eq!(served, 15, "{log}");
     assert_eq!(log.matches(" started").count(), 1, "{log}");
+    assert!(!log.contains("disabled"), "{log}");
+    first.body
 }
 
 #[test]
