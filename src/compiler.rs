@@ -3307,7 +3307,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
             let known = self.takes_ref(callee, index).filter(|_| name.is_none());
             match &a.value.kind {
                 _ if a.unpack || known == Some(false) => arg.reg = self.compile_expr(&a.value)?,
-                ExprKind::Variable(v) if v != b"this" => {
+                ExprKind::Variable(v) if v != b"this" && v != b"GLOBALS" => {
                     let slot = self.var_reg(v, span)?;
                     arg.ref_slot = Some(slot);
                     arg.reg = if known == Some(true) {

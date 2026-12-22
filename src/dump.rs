@@ -32,7 +32,30 @@ struct PropView {
     name: Vec<u8>,
     /// `None` for dynamic and synthetic properties, printed as public.
     owner: Option<(Visibility, Vec<u8>)>,
+    /// Entry of `__debugInfo()` with an integer key, printed without quotes.
+    index: bool,
     value: PropValue,
+}
+
+/// An entry returned by `__debugInfo()`. As in array casts of objects, `"\0Class\0name"` is a
+/// private property and `"\0*\0name"` a protected one.
+fn debug_info_view(key: &ArrayKey, value: Value) -> PropView {
+    let bytes = key_bytes(key);
+    let mangled = bytes.strip_prefix(b"\0").and_then(|rest| {
+        let end = rest.iter().position(|b| *b == 0)?;
+        Some((rest[..end].to_vec(), rest[end + 1..].to_vec()))
+    });
+    let (name, owner) = match mangled {
+        Some((class, name)) if class == b"*" => (name, Some((Visibility::Protected, class))),
+        Some((class, name)) => (name, Some((Visibility::Private, class))),
+        None => (bytes, None),
+    };
+    PropView {
+        name,
+        owner,
+        index: matches!(key, ArrayKey::Int(_)),
+        value: PropValue::Set(value),
+    }
 }
 
 enum PropValue {
@@ -118,6 +141,7 @@ impl Dumper<'_> {
         let plain = |name: &[u8], value: PropValue| PropView {
             name: name.to_vec(),
             owner: None,
+            index: false,
             value,
         };
         let set = |name: &[u8], v: Value| plain(name, PropValue::Set(v));
@@ -129,7 +153,7 @@ impl Dumper<'_> {
                         .raw_entries()
                         .iter()
                         .flatten()
-                        .map(|(k, v)| set(&key_bytes(k), v.clone()))
+                        .map(|(k, v)| debug_info_view(k, v.clone()))
                         .collect();
                 }
                 let obj = heap.object(*oid);
@@ -149,16 +173,9 @@ impl Dumper<'_> {
                         (Value::Undefined, None) => continue,
                         (v, _) => PropValue::Set(v.clone()),
                     };
-                    if def.is_none() && name == b"__items" {
-                        out.push(PropView {
-                            name: b"storage".to_vec(),
-                            owner: Some((Visibility::Private, obj.class_name.clone())),
-                            value,
-                        });
-                        continue;
-                    }
                     out.push(PropView {
                         name: def.map_or(name, |d| &d.name).clone(),
+                        index: false,
                         owner: def.map(|d| (d.visibility, d.owner_class.clone())),
                         value,
                     });
@@ -307,9 +324,10 @@ impl Dumper<'_> {
                 self.text(format!(")#{handle} ({live}) {{\n"))?;
                 for p in &props {
                     self.pad(indent + 2)?;
-                    self.put(b"[\"")?;
+                    self.put(if p.index { b"[" } else { b"[\"" })?;
                     self.put(&p.name)?;
                     match &p.owner {
+                        _ if p.index => self.put(b"]=>\n")?,
                         Some((Visibility::Private, owner)) => {
                             self.put(b"\":\"")?;
                             self.put(owner)?;

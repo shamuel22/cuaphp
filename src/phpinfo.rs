@@ -87,7 +87,7 @@ pub const LOADED_MODULES: &[(&str, &str, &str)] = &[
     (
         "SPL",
         "enabled",
-        "stdClass, ArrayObject, SplStack, SplQueue, autoloaders",
+        "Data structures, iterators, file objects, autoloaders",
     ),
     (
         "standard",

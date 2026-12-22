@@ -1,0 +1,72 @@
+string(10) "two.tar.gz"
+string(2) "gz"
+string(7) "two.tar"
+int(2)
+bool(true)
+bool(false)
+string(4) "file"
+DIR/sub/two.tar.gz DIR/sub DIR/sub
+SplFileInfo::getSize(): stat failed for DIR/none
+Array
+(
+    [0] => . dot dir
+    [1] => .. dot dir
+    [2] => data.csv
+    [3] => one.txt
+    [4] => sub dir
+)
+Array
+(
+    [0] => . SplFileInfo
+    [1] => .. SplFileInfo
+    [2] => data.csv SplFileInfo
+    [3] => one.txt SplFileInfo
+    [4] => sub SplFileInfo
+)
+Array
+(
+    [0] => DIR/data.csv data.csv 0
+    [1] => DIR/one.txt one.txt 0
+    [2] => DIR/sub/deep/three sub/deep/three 2
+    [3] => DIR/sub/two.tar.gz sub/two.tar.gz 1
+)
+Array
+(
+    [0] => DIR/data.csv data.csv 0
+    [1] => DIR/one.txt one.txt 0
+    [2] => DIR/sub sub 0
+    [3] => DIR/sub/deep sub/deep 1
+    [4] => DIR/sub/deep/three sub/deep/three 2
+    [5] => DIR/sub/two.tar.gz sub/two.tar.gz 1
+)
+Array
+(
+    [0] => DIR/data.csv data.csv 0
+    [1] => DIR/one.txt one.txt 0
+    [2] => DIR/sub sub 0
+    [3] => DIR/sub/deep sub/deep 1
+    [4] => DIR/sub/deep/three sub/deep/three 2
+    [5] => DIR/sub/two.tar.gz sub/two.tar.gz 1
+)
+1
+DIR/one.txt
+DirectoryIterator::__construct(DIR/none): Failed to open directory: No such file or directory
+0:"first\n" 1:"second\n" 2:"\n" 3:"fourth\n" 4:"" 
+0:"first" 1:"second" 2:"fourth" 
+int(1)
+string(7) "second
+"
+["a","b"]
+["x \"y\"","2"]
+int(11)
+int(11)
+int(0)
+string(6) "hello
+"
+string(3) "wor"
+bool(false)
+string(13) ""a b","c""d"
+"
+RuntimeException: SplFileObject::__construct(DIR/none): Failed to open stream: No such file or directory
+LogicException: Cannot use SplFileObject with directories
+bool(false)

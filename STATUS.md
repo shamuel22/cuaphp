@@ -21,7 +21,7 @@
   - **Verification:** `101/101` Rust workspace tests PASS (debug and release), `20/20` Stage 4 differential PASS, `10/10` official `php-src/run-tests.php` PASS, `10/10` HTTP/PDO Invoice parity vs PHP `8.5.14` PASS, real PostgreSQL 18 TLS + SCRAM-SHA-256 PASS, and all `5/5` Brief §8 Invoice scenarios PASS on SQLite & real PostgreSQL 18.
   - **H7 service:** supervisor and workers, budgets, restricted profile, drain, reload, rollback (`docs/SERVICE.md`, ADR-002; `tests/h7_service.rs`, `tests/h7_budgets.rs`).
   - **H8 optimizations:** code cache, preload, and bootstrap snapshot, off by default (`docs/OPTIMIZATIONS.md`; `tests/h8_optimizations.rs`, `tools/compat/matrix.py`). Benchmarks in `reports/h8-benchmarks.md`: PHPX starts faster than PHP but runs code much slower.
-- **Known gaps:** execution speed; most of SPL, Reflection, and date; multipart uploads, and the language gaps listed in `COMPATIBILITY.md`.
+- **Known gaps:** execution speed; most of Reflection and date; multipart uploads, and the language gaps listed in `COMPATIBILITY.md`.
 - **Next atomic objectives:**
   1. H9: declared profile, soak, audits, migration guide, release candidate.
 - **Exact reproduction command (from repo root):**

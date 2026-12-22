@@ -273,6 +273,16 @@ fn error_reporting(vm: &mut Vm, c: &mut Call) -> NativeResult {
 
 fn trigger_error(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let level = c.int(1, E_USER_NOTICE);
+    // Built-in classes written in PHP report as the engine does.
+    let internal = c
+        .frames
+        .last()
+        .is_some_and(|f| vm.is_internal(f.func_ref.unit));
+    if internal && (level == crate::vm::E_WARNING || level == E_DEPRECATED) {
+        let msg = c.text(0);
+        c.raise(vm, level, msg);
+        return Ok(Value::Bool(true));
+    }
     if !matches!(
         level,
         E_USER_ERROR | E_USER_WARNING | E_USER_NOTICE | E_USER_DEPRECATED

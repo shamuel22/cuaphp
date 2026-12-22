@@ -45,7 +45,7 @@ Results on Linux x86_64, run with the official `run-tests.php`, each engine proc
 
 | Area | PASSED | FAILED | SKIPPED | BORKED | XFAILED | NOT RUN |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend` | 2435 | 2864 | 140 | 0 | 1 | 0 |
+| `Zend` | 2483 | 2816 | 140 | 0 | 1 | 0 |
 | `ext/bcmath` | 0 | 1 | 169 | 0 | 0 | 0 |
 | `ext/ctype` | 30 | 18 | 1 | 0 | 0 | 0 |
 | `ext/date` | 39 | 650 | 16 | 5 | 0 | 0 |
@@ -53,16 +53,16 @@ Results on Linux x86_64, run with the official `run-tests.php`, each engine proc
 | `ext/hash` | 5 | 73 | 8 | 0 | 0 | 0 |
 | `ext/json` | 41 | 53 | 3 | 0 | 0 | 0 |
 | `ext/mbstring` | 34 | 284 | 135 | 0 | 0 | 0 |
-| `ext/pcre` | 143 | 14 | 12 | 6 | 0 | 0 |
+| `ext/pcre` | 144 | 13 | 12 | 6 | 0 | 0 |
 | `ext/pdo` | 1 | 6 | 128 | 0 | 0 | 0 |
 | `ext/pdo_sqlite` | 9 | 79 | 7 | 1 | 0 | 1 |
 | `ext/reflection` | 17 | 516 | 11 | 0 | 0 | 0 |
 | `ext/session` | 10 | 265 | 0 | 1 | 1 | 0 |
-| `ext/spl` | 53 | 741 | 8 | 0 | 1 | 0 |
-| `ext/standard` | 2025 | 1271 | 617 | 38 | 0 | 0 |
+| `ext/spl` | 520 | 274 | 8 | 0 | 1 | 0 |
+| `ext/standard` | 2046 | 1250 | 617 | 38 | 0 | 0 |
 | `ext/tokenizer` | 2 | 52 | 0 | 0 | 0 | 0 |
 | `tests` | 463 | 377 | 56 | 1 | 1 | 0 |
-| **Total** | **5331** | **7366** | **1312** | **52** | **7** | **1** |
+| **Total** | **5868** | **6829** | **1312** | **52** | **7** | **1** |
 
 `FAILED` includes tests for functions, classes, and syntax PHPX does not have yet; they are not hidden as skips. `BORKED` tests need files from other extensions' test directories or are malformed for the harness. One test is not run because it is a redirect the harness does not report.
 
@@ -84,7 +84,8 @@ python3 tools/compat/phpt_corpus.py --php .local/php-8.5.14/bin/php --engine tar
 - With `--bootstrap`, `get_included_files()` lists the bootstrap file first; PHP lists the main script before the `auto_prepend_file`.
 - Strings are copied when they are assigned, not shared. Many copies of a long string use more memory than in PHP.
 - PHPX has 530 of the 989 functions of the reference build. `function_exists()` tells which.
-- `Reflection`, `SPL`, `date`, and `standard` are partial, as the counts show.
+- `Reflection`, `date`, and `standard` are partial, as the counts show.
+- SPL's classes are written in PHP and slower than PHP's. A plain array is the faster choice for large data.
 
 ## Non-Goals for Initial Profiles
 

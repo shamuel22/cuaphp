@@ -37,6 +37,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `preg_*` functions with all of PHP's flags, array patterns and subjects, `preg_filter()`, `preg_replace_callback_array()`, warnings, error codes, and `pcre.backtrack_limit`. Compiled patterns are kept between calls.
 - `$GLOBALS`, including writes and references through it.
 - Controlled benchmarks against PHP with OPcache and PHP-FPM, including the unfavourable results (`tools/bench/`, `reports/h8-benchmarks.md`).
+- SPL: `ArrayObject`, `ArrayIterator`, lists, heaps, `SplPriorityQueue`, `SplFixedArray`, `SplObjectStorage`, `WeakMap`, the iterator classes, and the file and directory classes, compared with PHP 8.5.14 by three fixtures.
 - A→B→A isolation tests on one reused worker process (`tests/h7_service.rs`), budget and queue-worker tests (`tests/h7_budgets.rs`), and a CI job comparing PHPX with PHP 8.5.14 built from source.
 
 ### Changed
@@ -46,6 +47,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Scripts have no instruction limit by default. Previously they stopped after 10,000,000 instructions.
 
 ### Fixed
+- `max()` and `min()` with a single array returned the array. `intval()` ignored `$base`, `basename()` ignored `$suffix`, and `version_compare()` ignored suffixes such as `RC1` and all but some operators.
+- `key()` copied the whole array on each call.
+- Built-in functions called with `...` after a by-reference argument (`sort($a, ...$flags)`) changed a copy. `$GLOBALS` as an argument of a method or constructor was undefined.
 - **TLS to PostgreSQL ignored the elapsed-time limit.** A server that stopped answering held the request until the supervisor killed the worker.
 - `array_slice()` ignored `$preserve_keys`, `array_keys()` its filter, and `explode()` its limit. `extract()` could crash if it overwrote its own argument.
 - Inputs over 4 GiB to zlib functions were cut off without an error.

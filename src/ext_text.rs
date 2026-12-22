@@ -355,26 +355,6 @@ impl Vm {
                 }
                 Ok(Some(BuiltinOutcome::Value(Value::Null)))
             }
-            b"version_compare" => {
-                let v1 = arg_s(self, 0);
-                let v2 = arg_s(self, 1);
-                let cmp = compare_versions(&v1, &v2);
-                if spec.args.len() > 2 {
-                    let op = arg_s(self, 2);
-                    let ok = match op.as_str() {
-                        "<" | "lt" => cmp < 0,
-                        "<=" | "le" => cmp <= 0,
-                        ">" | "gt" => cmp > 0,
-                        ">=" | "ge" => cmp >= 0,
-                        "==" | "=" | "eq" => cmp == 0,
-                        "!=" | "<>" | "ne" => cmp != 0,
-                        _ => false,
-                    };
-                    Ok(Some(BuiltinOutcome::Value(Value::Bool(ok))))
-                } else {
-                    Ok(Some(BuiltinOutcome::Value(Value::Int(i64::from(cmp)))))
-                }
-            }
             b"class_alias" => {
                 let orig = arg_b(self, 0);
                 let alias = arg_b(self, 1);
@@ -697,29 +677,6 @@ fn extract_xml_tag_texts(xml: &str, tag: &str) -> Vec<String> {
         pos = content_start + end_rel + close.len();
     }
     out
-}
-
-fn compare_versions(a: &str, b: &str) -> i32 {
-    let pa: Vec<i64> = a
-        .split(['.', '-', '+'])
-        .filter_map(|p| p.parse::<i64>().ok())
-        .collect();
-    let pb: Vec<i64> = b
-        .split(['.', '-', '+'])
-        .filter_map(|p| p.parse::<i64>().ok())
-        .collect();
-    let len = pa.len().max(pb.len());
-    for i in 0..len {
-        let x = pa.get(i).copied().unwrap_or(0);
-        let y = pb.get(i).copied().unwrap_or(0);
-        if x < y {
-            return -1;
-        }
-        if x > y {
-            return 1;
-        }
-    }
-    0
 }
 
 fn token_kind_id(kind: &TokenKind) -> Option<i64> {

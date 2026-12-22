@@ -11,6 +11,7 @@ mod constants;
 mod dump;
 mod ext_array;
 mod ext_class;
+mod ext_core;
 pub mod ext_date;
 mod ext_files;
 mod ext_format;

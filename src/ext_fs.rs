@@ -22,7 +22,10 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
     ),
     ("file(string $filename, int $flags = 0)", file),
     ("readfile(string $filename)", readfile),
-    ("fopen(string $filename, string $mode)", fopen),
+    (
+        "fopen(string $filename, string $mode, bool $use_include_path = false, mixed $context = null)",
+        fopen,
+    ),
     ("fclose(mixed $stream)", fclose),
     ("fread(mixed $stream, int $length)", fread),
     ("fgets(mixed $stream, ?int $length = null)", fgets),

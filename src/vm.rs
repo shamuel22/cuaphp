@@ -5324,32 +5324,7 @@ impl Vm {
 
     /// Snapshot of what `foreach` yields for natively implemented traversable classes.
     fn builtin_iteration_items(&mut self, oid: ObjectId, ckey: &str) -> Option<PhpArray> {
-        let newest_first = match ckey {
-            "pdostatement" => return Some(self.pdo_statement_rows(oid)),
-            "arrayobject" | "splqueue" => false,
-            "splstack" => true,
-            _ => return None,
-        };
-        let Some(Value::Array(id)) = self.heap.object(oid).props.get(b"__items".as_slice()) else {
-            return None;
-        };
-        let mut entries: Vec<(ArrayKey, Value)> = self
-            .heap
-            .array(*id)
-            .raw_entries()
-            .iter()
-            .flatten()
-            .cloned()
-            .collect();
-        if newest_first {
-            entries.reverse();
-        }
-        let mut items = PhpArray::new();
-        for (k, v) in entries {
-            let v = self.heap.clone_deref(&v);
-            items.insert(k, v);
-        }
-        Some(items)
+        (ckey == "pdostatement").then(|| self.pdo_statement_rows(oid))
     }
 
     /// Step the innermost array `foreach`, returning the array and entry position to bind.
@@ -6634,7 +6609,22 @@ impl Vm {
         line: Option<u32>,
     ) -> Result<BuiltinOutcome, Diagnostic> {
         if spec.args.iter().any(|a| a.unpack) {
-            let args = self.unpack_call_args(frames, spec, unit_id, host)?;
+            let mut args = self.unpack_call_args(frames, spec, unit_id, host)?;
+            let direct = spec
+                .args
+                .iter()
+                .take_while(|a| !a.unpack && a.name.is_none());
+            for (i, (arg, (_, v))) in direct.zip(args.iter_mut()).enumerate() {
+                if let Some(slot) = arg.ref_slot
+                    && !arg.temporary
+                    && crate::native::takes_ref(name, i) == Some(true)
+                {
+                    let rid = self.ensure_var_ref(frames, slot);
+                    self.heap.retain_ref(rid);
+                    self.heap.release_value(v);
+                    *v = Value::Ref(rid);
+                }
+            }
             let values = match crate::native::place_named_args(name, args) {
                 Ok(v) => v,
                 Err((msg, args)) => {
@@ -6888,19 +6878,6 @@ pub(crate) fn uninstantiable_kind(kind: ClassKind) -> Option<&'static str> {
 fn builtin_class_ancestors(class: &str) -> &'static [&'static str] {
     match class {
         "generator" => &["iterator", "traversable"],
-        "arrayobject" => &[
-            "iteratoraggregate",
-            "traversable",
-            "arrayaccess",
-            "countable",
-        ],
-        "splstack" | "splqueue" => &[
-            "spldoublylinkedlist",
-            "iterator",
-            "traversable",
-            "arrayaccess",
-            "countable",
-        ],
         "datetime" | "datetimeimmutable" => &["datetimeinterface"],
         "pdostatement" => &["iteratoraggregate", "traversable"],
         "reflectionclass" | "reflectionparameter" | "reflectionproperty" => {

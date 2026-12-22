@@ -194,6 +194,7 @@ fn table() -> &'static NameMap<&'static [u8], Native> {
             crate::dump::FUNCTIONS,
             crate::ext_array::FUNCTIONS,
             crate::ext_class::FUNCTIONS,
+            crate::ext_core::FUNCTIONS,
             crate::ext_files::FUNCTIONS,
             crate::ext_format::FUNCTIONS,
             crate::ext_fs::FUNCTIONS,
@@ -677,15 +678,18 @@ impl Call<'_, '_> {
     }
 
     pub(crate) fn raise(&mut self, vm: &mut Vm, level: i64, message: String) {
-        let file = vm
-            .units
-            .get(self.unit.0)
-            .and_then(|u| u.source_path.clone());
+        // Code of a built-in class reports where it was called from.
+        let (unit, line) = if vm.is_internal(self.unit) {
+            vm.current_site(self.frames)
+        } else {
+            (self.unit, self.line)
+        };
+        let file = vm.units.get(unit.0).and_then(|u| u.source_path.clone());
         let error = PhpError {
             level,
             message,
             file,
-            line: self.line.unwrap_or(0),
+            line: line.unwrap_or(0),
         };
         vm.report_error(self.host, error);
     }

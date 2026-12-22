@@ -107,3 +107,18 @@ fn output_buffers() {
 fn regex() {
     check("regex");
 }
+
+#[test]
+fn spl_containers() {
+    check("spl_containers");
+}
+
+#[test]
+fn spl_iterators() {
+    check("spl_iterators");
+}
+
+#[test]
+fn spl_files() {
+    check("spl_files");
+}

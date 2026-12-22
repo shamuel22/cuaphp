@@ -1,0 +1,49 @@
+a=>1 b=>2 
+2=>3 3=>4 4=>5 
+2=>3 3=>4 4=>5 
+0=>1 1=>2 2=>3 0=>1 1=>2 2=>3 0=>1 
+0=>1 2=>3 5=>6 8=>9 
+0=>1 2=>3 4=>5 6=>7 8=>9 
+0=>1 1=>2 x=>3 
+NULL
+1=>2 2=>3 3=>4 
+
+Accessing the value of an EmptyIterator
+a, b, c
+array(2) {
+  ["k"]=>
+  int(1)
+  ["l"]=>
+  int(2)
+}
+int(2)
+{"n":0,"s":0}=>{"n":1,"s":"x"} {"n":1,"s":1}=>{"n":2,"s":"y"} {"n":2,"s":null}=>{"n":3,"s":null} 
+[0,0]=>[1,"x"] [1,1]=>[2,"y"] [2,null]=>[3,null] 
+0=>apple 2=>avocado 
+0=>["1"] 2=>["4"] 
+0=>["a","b"] 2=>["d","e","f"] 
+0=>a# 2=>c# 
+a=>1 c=>2 e=>3 f=>4 
+a=>1 b=>{"c":2,"d":{"e":3},"empty":[]} c=>2 d=>{"e":3} e=>3 empty=>[] f=>4 
+a=>1 c=>2 e=>3 d=>{"e":3} empty=>[] b=>{"c":2,"d":{"e":3},"empty":[]} f=>4 
+a=>1 f=>4 
+a=>1 b=>{"c":2,"d":{"e":3},"empty":[]} f=>4 
+a=>1 b=>{"c":2,"d":{"e":3},"empty":[]} f=>4 
+a=>1 c=>2 f=>4 
+a=>1 b=>{"c":2,"d":{"e":3},"empty":[]} c=>2 d=>{"e":3} empty=>[] f=>4 
+a=>1 c=>2 d=>{"e":3} empty=>[] b=>{"c":2,"d":{"e":3},"empty":[]} f=>4 
+<begin>*a=>1 <ul1>*c=>2 <ul2>*e=>3 </ul2><ul2></ul2></ul1>*f=>4 <end>
+<begin>*a=>1 *b=>{"c":2,"d":{"e":3},"empty":[]} <ul1>*c=>2 *d=>{"e":3} <ul2>*e=>3 </ul2>*empty=>[] <ul2></ul2></ul1>*f=>4 <end>
+<begin>*a=>1 <ul1>*c=>2 <ul2>*e=>3 </ul2>*d=>{"e":3} <ul2></ul2>*empty=>[] </ul1>*b=>{"c":2,"d":{"e":3},"empty":[]} *f=>4 <end>
+[a] |-x
+[b] |-y
+[c] \-z
+0=>test1 1=>test3 2=>test4 
+b=>{"c":2,"d":{"e":3},"empty":[]} d=>{"e":3} empty=>[] 
+int(2)
+ValueError: LimitIterator::__construct(): Argument #2 ($offset) must be greater than or equal to 0
+InvalidArgumentException: An instance of RecursiveIterator or IteratorAggregate creating it is required
+OutOfBoundsException: Cannot seek to 2 which is behind offset 1 plus count 1
+BadMethodCallException: CachingIterator does not use a full cache (see CachingIterator::__construct)
+ValueError: RecursiveIteratorIterator::setMaxDepth(): Argument #1 ($maxDepth) must be greater than or equal to -1
+updated by Subject

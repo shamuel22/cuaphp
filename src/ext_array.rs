@@ -1426,14 +1426,6 @@ fn key_exists(vm: &mut Vm, c: &mut Call) -> NativeResult {
     Ok(Value::Bool(vm.heap.array(id).get(&key).is_some()))
 }
 
-/// Array whose internal pointer a function is about; for an object, its properties.
-fn pointer_array(vm: &mut Vm, c: &Call) -> Option<PhpArray> {
-    match c.args[0] {
-        Value::Array(id) => Some(vm.heap.array(id).clone()),
-        _ => None,
-    }
-}
-
 fn cursor_value(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let Some(id) = array_arg(c, 0) else {
         return object_cursor(vm, c);
@@ -1472,10 +1464,14 @@ fn object_cursor(vm: &mut Vm, c: &mut Call) -> NativeResult {
 }
 
 fn cursor_key(vm: &mut Vm, c: &mut Call) -> NativeResult {
-    let Some(arr) = pointer_array(vm, c) else {
+    let Some(id) = array_arg(c, 0) else {
         return Ok(Value::Null);
     };
-    Ok(arr.current().map_or(Value::Null, |(k, _)| k.to_value()))
+    Ok(vm
+        .heap
+        .array(id)
+        .current()
+        .map_or(Value::Null, |(k, _)| k.to_value()))
 }
 
 #[derive(Clone, Copy)]

@@ -12,7 +12,10 @@ use crate::bytecode::Program;
 use crate::heap::normalize_class_name;
 use crate::source::SourceFile;
 
-const FILES: [&str; 1] = [include_str!("prelude/core.php")];
+const FILES: [&str; 2] = [
+    include_str!("prelude/core.php"),
+    include_str!("prelude/spl.php"),
+];
 
 /// Number of prelude files.
 pub(crate) const COUNT: usize = FILES.len();
@@ -34,7 +37,8 @@ fn index() -> &'static HashMap<String, (usize, String)> {
                 let decl = line
                     .strip_prefix("class ")
                     .or_else(|| line.strip_prefix("interface "))
-                    .or_else(|| line.strip_prefix("enum "));
+                    .or_else(|| line.strip_prefix("enum "))
+                    .or_else(|| line.strip_prefix("trait "));
                 let Some(name) = decl.and_then(|d| d.split(' ').next()) else {
                     continue;
                 };

@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::bytecode::{CallSpec, ClassKind, TypeHint, UnitId, Visibility};
 use crate::heap::{ArrayKey, ObjectId, ObjectInstance, PhpArray, normalize_class_name};
@@ -48,45 +48,6 @@ impl Vm {
                     class_name: b"stdClass".to_vec(),
                     prop_order: Vec::new(),
                     props: crate::tables::PropMap::new(),
-                    destroyed: false,
-                });
-                Ok(Some(BuiltinOutcome::Value(Value::Object(oid))))
-            }
-            "arrayobject" => {
-                let arr_val = if let Some(first) = spec.args.first() {
-                    let v = self.read_deref(frames, first.reg);
-                    if matches!(v, Value::Array(_)) {
-                        v
-                    } else {
-                        self.heap.release_value(&v);
-                        Value::Array(self.heap.alloc_array(PhpArray::new()))
-                    }
-                } else {
-                    Value::Array(self.heap.alloc_array(PhpArray::new()))
-                };
-                let mut props = crate::tables::PropMap::new();
-                props.insert(b"__items".to_vec(), arr_val);
-                let oid = self.heap.alloc_object(ObjectInstance {
-                    class_name: b"ArrayObject".to_vec(),
-                    prop_order: vec![b"__items".to_vec()],
-                    props,
-                    destroyed: false,
-                });
-                Ok(Some(BuiltinOutcome::Value(Value::Object(oid))))
-            }
-            "splstack" | "splqueue" => {
-                let canonical = if key == "splstack" {
-                    b"SplStack".to_vec()
-                } else {
-                    b"SplQueue".to_vec()
-                };
-                let arr_val = Value::Array(self.heap.alloc_array(PhpArray::new()));
-                let mut props = crate::tables::PropMap::new();
-                props.insert(b"__items".to_vec(), arr_val);
-                let oid = self.heap.alloc_object(ObjectInstance {
-                    class_name: canonical,
-                    prop_order: vec![b"__items".to_vec()],
-                    props,
                     destroyed: false,
                 });
                 Ok(Some(BuiltinOutcome::Value(Value::Object(oid))))
@@ -197,22 +158,6 @@ impl Vm {
                 self.after_wait(frames)?;
                 Ok(Some(out))
             }
-            "arrayobject" => {
-                let res = self.call_array_object_method(oid, mlower, spec, frames);
-                Ok(Some(res))
-            }
-            "splstack" | "splqueue" => {
-                let res = self.call_spl_list_method(
-                    oid,
-                    ckey == "splstack",
-                    mlower,
-                    spec,
-                    frames,
-                    unit_id,
-                    line,
-                );
-                Ok(Some(res))
-            }
             "reflectionclass" => {
                 let res = self
                     .call_reflection_class_method(oid, mlower, spec, frames, host, unit_id, line)?;
@@ -242,218 +187,6 @@ impl Vm {
                 Ok(Some(res))
             }
             _ => Ok(None),
-        }
-    }
-
-    fn call_array_object_method(
-        &mut self,
-        oid: ObjectId,
-        mlower: &[u8],
-        spec: &CallSpec,
-        frames: &mut [CallFrame],
-    ) -> BuiltinOutcome {
-        let arr_id = match self.heap.object(oid).props.get(b"__items".as_slice()) {
-            Some(Value::Array(id)) => *id,
-            _ => return BuiltinOutcome::Value(Value::Null),
-        };
-        let value = match mlower {
-            b"count" => Value::Int(self.heap.array(arr_id).len() as i64),
-            b"getarraycopy" => {
-                let copy = self.heap.array(arr_id).clone();
-                for (_, v) in copy.raw_entries().iter().flatten() {
-                    self.heap.retain_value(v);
-                }
-                Value::Array(self.heap.alloc_array(copy))
-            }
-            b"append" => {
-                let val = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let sep = self.heap.separate_array(arr_id);
-                self.heap
-                    .object_mut(oid)
-                    .props
-                    .insert(b"__items".to_vec(), Value::Array(sep));
-                self.heap.array_mut(sep).push(val);
-                Value::Null
-            }
-            b"offsetget" => {
-                let key_v = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let k = ArrayKey::from_value(&key_v);
-                self.heap.release_value(&key_v);
-                match self.heap.array(arr_id).get(&k).cloned() {
-                    Some(v) => self.heap.clone_deref(&v),
-                    None => Value::Null,
-                }
-            }
-            b"offsetset" => {
-                let key_v = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let val = spec
-                    .args
-                    .get(1)
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let sep = self.heap.separate_array(arr_id);
-                self.heap
-                    .object_mut(oid)
-                    .props
-                    .insert(b"__items".to_vec(), Value::Array(sep));
-                if matches!(key_v, Value::Null | Value::Undefined) {
-                    self.heap.array_mut(sep).push(val);
-                } else {
-                    let k = ArrayKey::from_value(&key_v);
-                    if let Some(old) = self.heap.array_mut(sep).insert(k, val) {
-                        self.heap.release_value(&old);
-                    }
-                }
-                self.heap.release_value(&key_v);
-                Value::Null
-            }
-            b"offsetexists" => {
-                let key_v = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let k = ArrayKey::from_value(&key_v);
-                self.heap.release_value(&key_v);
-                Value::Bool(self.heap.array(arr_id).get(&k).is_some())
-            }
-            b"offsetunset" => {
-                let key_v = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let k = ArrayKey::from_value(&key_v);
-                self.heap.release_value(&key_v);
-                let sep = self.heap.separate_array(arr_id);
-                self.heap
-                    .object_mut(oid)
-                    .props
-                    .insert(b"__items".to_vec(), Value::Array(sep));
-                if let Some(old) = self.heap.array_mut(sep).remove(&k) {
-                    self.heap.release_value(&old);
-                }
-                Value::Null
-            }
-            _ => return BuiltinOutcome::Undefined,
-        };
-        BuiltinOutcome::Value(value)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn call_spl_list_method(
-        &mut self,
-        oid: ObjectId,
-        _is_stack: bool,
-        mlower: &[u8],
-        spec: &CallSpec,
-        frames: &mut [CallFrame],
-        unit_id: UnitId,
-        line: Option<u32>,
-    ) -> BuiltinOutcome {
-        let arr_id = match self.heap.object(oid).props.get(b"__items".as_slice()) {
-            Some(Value::Array(id)) => *id,
-            _ => return BuiltinOutcome::Value(Value::Null),
-        };
-        match mlower {
-            b"push" | b"enqueue" => {
-                let val = spec
-                    .args
-                    .first()
-                    .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
-                let sep = self.heap.separate_array(arr_id);
-                self.heap
-                    .object_mut(oid)
-                    .props
-                    .insert(b"__items".to_vec(), Value::Array(sep));
-                self.heap.array_mut(sep).push(val);
-                BuiltinOutcome::Value(Value::Null)
-            }
-            b"pop" => {
-                let sep = self.heap.separate_array(arr_id);
-                self.heap
-                    .object_mut(oid)
-                    .props
-                    .insert(b"__items".to_vec(), Value::Array(sep));
-                let last_key = self
-                    .heap
-                    .array(sep)
-                    .raw_entries()
-                    .iter()
-                    .rev()
-                    .flatten()
-                    .next()
-                    .map(|(k, _)| k.clone());
-                match last_key {
-                    Some(k) => BuiltinOutcome::Value(
-                        self.heap.array_mut(sep).remove(&k).unwrap_or(Value::Null),
-                    ),
-                    None => BuiltinOutcome::Throw(self.alloc_exc(
-                        b"RuntimeException",
-                        "Can't pop from an empty datastructure".to_string(),
-                        unit_id,
-                        line,
-                    )),
-                }
-            }
-            b"dequeue" | b"shift" => {
-                let sep = self.heap.separate_array(arr_id);
-                self.heap
-                    .object_mut(oid)
-                    .props
-                    .insert(b"__items".to_vec(), Value::Array(sep));
-                let first_key = self
-                    .heap
-                    .array(sep)
-                    .raw_entries()
-                    .iter()
-                    .flatten()
-                    .next()
-                    .map(|(k, _)| k.clone());
-                match first_key {
-                    Some(k) => BuiltinOutcome::Value(
-                        self.heap.array_mut(sep).remove(&k).unwrap_or(Value::Null),
-                    ),
-                    None => BuiltinOutcome::Throw(self.alloc_exc(
-                        b"RuntimeException",
-                        "Can't shift from an empty datastructure".to_string(),
-                        unit_id,
-                        line,
-                    )),
-                }
-            }
-            b"top" => {
-                let last = self
-                    .heap
-                    .array(arr_id)
-                    .raw_entries()
-                    .iter()
-                    .rev()
-                    .flatten()
-                    .next()
-                    .map(|(_, v)| v.clone());
-                BuiltinOutcome::Value(last.map_or(Value::Null, |v| self.heap.clone_deref(&v)))
-            }
-            b"bottom" => {
-                let first = self
-                    .heap
-                    .array(arr_id)
-                    .raw_entries()
-                    .iter()
-                    .flatten()
-                    .next()
-                    .map(|(_, v)| v.clone());
-                BuiltinOutcome::Value(first.map_or(Value::Null, |v| self.heap.clone_deref(&v)))
-            }
-            b"isempty" => BuiltinOutcome::Value(Value::Bool(self.heap.array(arr_id).is_empty())),
-            b"count" => BuiltinOutcome::Value(Value::Int(self.heap.array(arr_id).len() as i64)),
-            _ => BuiltinOutcome::Undefined,
         }
     }
 
@@ -1317,12 +1050,19 @@ impl Vm {
 
             // --- Filesystem & Streams ---
             b"basename" => {
-                let p = self.arg_string(spec, frames, 0);
-                let b = Path::new(&p)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(b.into_bytes()))))
+                let path = self.arg_bytes(spec, frames, 0);
+                let end = path.iter().rposition(|b| *b != b'/').map_or(0, |i| i + 1);
+                let start = path[..end].iter().rposition(|b| *b == b'/');
+                let mut base = &path[start.map_or(0, |i| i + 1)..end];
+                if spec.args.len() > 1 {
+                    let suffix = self.arg_bytes(spec, frames, 1);
+                    if let Some(stem) = base.strip_suffix(suffix.as_slice())
+                        && !stem.is_empty()
+                    {
+                        base = stem;
+                    }
+                }
+                Ok(Some(BuiltinOutcome::Value(Value::Bytes(base.to_vec()))))
             }
             b"sys_get_temp_dir" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
                 std::env::temp_dir()
@@ -1351,9 +1091,6 @@ impl Vm {
                     hay.ends_with(&needle),
                 ))))
             }
-            b"intval" => Ok(Some(BuiltinOutcome::Value(Value::Int(
-                self.arg_int(spec, frames, 0, 0),
-            )))),
             b"boolval" => {
                 let b = spec.args.first().is_some_and(|a| {
                     frames.last().unwrap().regs[a.reg.0 as usize].to_bool(&self.heap)
@@ -1519,42 +1256,6 @@ impl Vm {
                     .cloned()
                     .unwrap_or_else(|| Value::Bytes(b"cli".to_vec())),
             ))),
-            b"max" => {
-                let mut best: Option<Value> = None;
-                for a in &spec.args {
-                    let v = self.read_deref(frames, a.reg);
-                    match &best {
-                        None => best = Some(v),
-                        Some(b) => {
-                            if v.php_cmp(b, &self.heap) == Some(std::cmp::Ordering::Greater) {
-                                self.heap.release_value(b);
-                                best = Some(v);
-                            } else {
-                                self.heap.release_value(&v);
-                            }
-                        }
-                    }
-                }
-                Ok(Some(BuiltinOutcome::Value(best.unwrap_or(Value::Null))))
-            }
-            b"min" => {
-                let mut best: Option<Value> = None;
-                for a in &spec.args {
-                    let v = self.read_deref(frames, a.reg);
-                    match &best {
-                        None => best = Some(v),
-                        Some(b) => {
-                            if v.php_cmp(b, &self.heap) == Some(std::cmp::Ordering::Less) {
-                                self.heap.release_value(b);
-                                best = Some(v);
-                            } else {
-                                self.heap.release_value(&v);
-                            }
-                        }
-                    }
-                }
-                Ok(Some(BuiltinOutcome::Value(best.unwrap_or(Value::Null))))
-            }
             b"time" => {
                 let secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1877,12 +1578,6 @@ impl Vm {
     fn arg_string(&self, spec: &CallSpec, frames: &[CallFrame], idx: usize) -> String {
         String::from_utf8_lossy(&self.arg_bytes(spec, frames, idx)).into_owned()
     }
-
-    fn arg_int(&self, spec: &CallSpec, frames: &[CallFrame], idx: usize, default: i64) -> i64 {
-        spec.args.get(idx).map_or(default, |a| {
-            frames.last().unwrap().regs[a.reg.0 as usize].to_int(&self.heap)
-        })
-    }
 }
 
 /// Signatures of the functions `dispatch_builtin` and its helpers implement, sorted by name.
@@ -1942,7 +1637,6 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "http_response_code(int $response_code = ?)",
     "in_array(mixed $needle, array $haystack, bool $strict = ?)",
     "interface_exists(string $interface, bool $autoload = ?)",
-    "intval(mixed $value, int $base = ?)",
     "is_array(mixed $value)",
     "is_bool(mixed $value)",
     "is_float(mixed $value)",
@@ -1955,7 +1649,6 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "json_encode(mixed $value, int $flags = ?, int $depth = ?)",
     "json_last_error()",
     "json_last_error_msg()",
-    "max(mixed $value, mixed ...$values)",
     "mb_check_encoding(array|string|null $value = ?, ?string $encoding = ?)",
     "mb_chr(int $codepoint, ?string $encoding = ?)",
     "mb_convert_encoding(array|string $string, string $to_encoding, array|string|null $from_encoding = ?)",
@@ -1973,7 +1666,6 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "md5(string $string, bool $binary = ?)",
     "microtime(bool $as_float = ?)",
     "mime_content_type(mixed $filename)",
-    "min(mixed $value, mixed ...$values)",
     "mktime(int $hour, ?int $minute = ?, ?int $second = ?, ?int $month = ?, ?int $day = ?, ?int $year = ?)",
     "openssl_digest(string $data, string $digest_algo, bool $binary = ?)",
     "openssl_random_pseudo_bytes(int $length, mixed &$strong_result = ?)",
@@ -2002,7 +1694,6 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "time()",
     "token_get_all(string $code, int $flags = ?)",
     "token_name(int $id)",
-    "version_compare(string $version1, string $version2, ?string $operator = ?)",
     "zend_version()",
 ];
 
