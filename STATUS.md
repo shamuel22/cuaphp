@@ -4,7 +4,7 @@
 
 - **Active milestone:** H7 complete. Next: language and standard-library breadth measured with a frozen `php-src` PHPT corpus, then H8 (bytecode cache, preload) and H9 (release candidate).
 - **Session date:** 2026-12-21
-- **Last verified commit:** `main`, the H7 commit
+- **Last verified commit:** `main`, unbounded-recursion fixes after H7 (106/106 workspace tests, differential and HTTP parity)
 - **What works (with evidence):**
   - **20 honest built-in PHP modules (`phpx -m`):** `Core`, `ctype`, `date`, `dom`, `fileinfo`, `filter`, `hash`, `json`, `mbstring`, `pcre` (`libpcre2-8`), `PDO`, `pdo_pgsql` (safe-Rust wire v3.0), `pdo_sqlite` (`libsqlite3`), `Reflection`, `session`, `SPL`, `standard`, `tokenizer`, `xml`, `zlib` (`libz`).
   - **Engine hooks & modern syntax:** `static function`/`static fn`, casts `(int)`/`(float)`/`(string)`/`(bool)`/`(array)`/`(object)`, bitwise ops (`&`, `|`, `^`, `~`, `<<`, `>>`), `**`, `<=>`, `?:`, `??=`, heredoc/nowdoc, hex/bin/oct/sci numbers, shebang `#!`, `<?=`, `const`, `ob_start`/`ob_get_clean`, `ArrayAccess`, `Countable`, `__toString()`, `JsonSerializable`, `__invoke()`, `IteratorAggregate`.
