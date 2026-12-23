@@ -1,5 +1,6 @@
 //! Throwables, the location they were created at, and stack traces.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use super::{Callee, Vm};
@@ -41,7 +42,7 @@ pub(crate) struct NativeCall {
     /// Number of frames below it.
     depth: usize,
     /// Its name, if the calling instruction does not tell.
-    name: Option<Vec<u8>>,
+    name: Option<Cow<'static, [u8]>>,
 }
 
 /// Which parts of a stack trace are wanted.
@@ -115,7 +116,23 @@ impl Vm {
     ) -> T {
         self.native_calls.push(NativeCall {
             depth: frames.len(),
-            name: name.map(<[u8]>::to_vec),
+            name: name.map(|n| Cow::Owned(n.to_vec())),
+        });
+        let result = op(self, frames);
+        self.native_calls.pop();
+        result
+    }
+
+    /// Run a statically-named built-in so that stack traces show it without allocating its name.
+    pub(super) fn traced_static<T>(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        name: &'static [u8],
+        op: impl FnOnce(&mut Self, &mut Vec<CallFrame>) -> T,
+    ) -> T {
+        self.native_calls.push(NativeCall {
+            depth: frames.len(),
+            name: Some(Cow::Borrowed(name)),
         });
         let result = op(self, frames);
         self.native_calls.pop();
@@ -248,7 +265,7 @@ impl Vm {
     fn call_site(&self, frames: &[CallFrame], idx: usize) -> Option<(PathBuf, u32)> {
         let caller = frames.get(idx.checked_sub(1)?)?;
         // Unnamed scratch frames only hold arguments of the built-in called one level below.
-        let depth = match (caller.is_scratch, &caller.native_name) {
+        let depth = match (caller.is_scratch, caller.native_name()) {
             (true, Some(_)) => return None,
             (true, None) => idx - 1,
             (false, _) => idx,
@@ -290,7 +307,8 @@ impl Vm {
             if let Some(native) = native
                 && !internal
                 && !frame.is_scratch
-                && let Some(entry) = self.native_entry(frame, native.name.clone())
+                && let Some(entry) =
+                    self.native_entry(frame, native.name.as_deref().map(<[u8]>::to_vec))
             {
                 let site = self.frame_site(frame);
                 add(self, entry, site);
@@ -308,7 +326,7 @@ impl Vm {
                 continue;
             }
             let entry = if frame.is_scratch {
-                let Some(name) = frame.native_name.clone() else {
+                let Some(name) = frame.native_name().map(<[u8]>::to_vec) else {
                     continue;
                 };
                 let args: Vec<Value> = frame.regs.clone();
@@ -403,7 +421,7 @@ impl Vm {
             }
             self.heap.release_array(id);
         }
-        args.extend(frame.extra_args.iter().map(|v| (None, self.copy(v))));
+        args.extend(frame.extra_args().iter().map(|v| (None, self.copy(v))));
         TraceEntry {
             class: frame.declaring_class.as_ref().map(|s| s.to_vec()),
             is_static: this.is_none(),
@@ -899,7 +917,7 @@ fn passed_args(vm: &Vm, frame: &CallFrame) -> Vec<Value> {
             v => out.push(v.clone()),
         }
     }
-    out.extend(frame.extra_args.iter().cloned());
+    out.extend(frame.extra_args().iter().cloned());
     out
 }
 

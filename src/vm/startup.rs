@@ -712,7 +712,9 @@ impl CallFrame {
     /// Copy of a frame that is not running anything.
     fn duplicate(&self) -> Self {
         let mut copy = Self::new(self.func_ref, self.regs.clone());
-        copy.extra_vars = self.extra_vars.clone();
+        if let Some(extra) = self.extra_vars() {
+            copy.cold_mut().extra_vars = extra.clone();
+        }
         copy
     }
 }
@@ -757,10 +759,10 @@ impl Vm {
         let argv = Value::Array(self.heap.alloc_array(argv));
         for (name, v) in [(b"argv", argv), (b"argc", argc)] {
             let cell = self.heap.alloc_ref(v);
-            if let Some(old) = globals.extra_vars.remove(name) {
+            if let Some(old) = globals.cold_mut().extra_vars.remove(name) {
                 self.heap.release_ref(old);
             }
-            globals.extra_vars.insert(name, cell);
+            globals.cold_mut().extra_vars.insert(name, cell);
         }
     }
 
@@ -975,6 +977,7 @@ impl Vm {
             call_ic: Vec::new(),
             new_ic: Vec::new(),
             instof_ic: Vec::new(),
+            free_reg_vecs: Vec::new(),
         })
     }
 

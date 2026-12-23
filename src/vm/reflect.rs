@@ -23,6 +23,7 @@ impl Vm {
             Some(r) => std::mem::replace(&mut frames[top].regs[r.0 as usize], Value::Ref(cell)),
             None if frames[top].shares_scope => Value::Ref(cell),
             None => frames[top]
+                .cold_mut()
                 .extra_vars
                 .insert(name, cell)
                 .map_or(Value::Undefined, Value::Ref),
@@ -50,13 +51,9 @@ impl Vm {
             let frame = &frames[idx];
             let slots = self.chunk(frame.func_ref).var_slots.iter();
             names.extend(slots.map(|(n, _)| n.clone()));
-            names.extend(
-                frame
-                    .extra_vars
-                    .ordered()
-                    .into_iter()
-                    .map(|(n, _)| n.to_vec()),
-            );
+            if let Some(extra) = frame.extra_vars() {
+                names.extend(extra.ordered().into_iter().map(|(n, _)| n.to_vec()));
+            }
         }
         let mut out = PhpArray::new();
         for name in names {

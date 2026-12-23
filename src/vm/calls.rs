@@ -153,6 +153,66 @@ impl Vm {
         }
     }
 
+    /// Ultra-hot pure 1-arg built-ins executed directly from `CallNamed` without a `Call` struct.
+    #[inline]
+    fn try_fast_builtin_1arg(
+        &mut self,
+        op: crate::native::FastBuiltin,
+        frames: &mut [CallFrame],
+        dst: Reg,
+        arg: &CallArg,
+    ) -> bool {
+        use crate::native::FastBuiltin;
+        if arg.unpack || arg.name.is_some() {
+            return false;
+        }
+        let peek = self
+            .heap
+            .deref_value(&frames.last().expect("active frame").regs[arg.reg.0 as usize]);
+        if matches!(peek, Value::Undefined) {
+            return false;
+        }
+        let out = match op {
+            FastBuiltin::Strlen => match peek {
+                Value::Bytes(b) => Value::Int(b.len() as i64),
+                _ => return false,
+            },
+            FastBuiltin::Count => match peek {
+                Value::Array(id) => Value::Int(self.heap.array(*id).len() as i64),
+                _ => return false,
+            },
+            FastBuiltin::Ord => match peek {
+                Value::Bytes(b) => Value::Int(i64::from(b.first().copied().unwrap_or(0))),
+                _ => return false,
+            },
+            FastBuiltin::Chr => match peek {
+                Value::Int(n) => Value::Bytes(PhpStr::from_byte((n & 0xff) as u8)),
+                _ => return false,
+            },
+            FastBuiltin::IsNull => Value::Bool(matches!(peek, Value::Null)),
+            FastBuiltin::IsBool => Value::Bool(matches!(peek, Value::Bool(_))),
+            FastBuiltin::IsInt => Value::Bool(matches!(peek, Value::Int(_))),
+            FastBuiltin::IsFloat => Value::Bool(matches!(peek, Value::Float(_))),
+            FastBuiltin::IsString => Value::Bool(matches!(peek, Value::Bytes(_))),
+            FastBuiltin::IsArray => Value::Bool(matches!(peek, Value::Array(_))),
+            FastBuiltin::IsObject => match peek {
+                Value::Object(_) | Value::Closure(_) | Value::Generator(_) => Value::Bool(true),
+                Value::WeakRef(_) => return false,
+                _ => Value::Bool(false),
+            },
+            FastBuiltin::IsScalar => Value::Bool(matches!(
+                peek,
+                Value::Int(_) | Value::Float(_) | Value::Bool(_) | Value::Bytes(_)
+            )),
+            FastBuiltin::None => return false,
+        };
+        if arg.is_temp() {
+            self.write_temp(frames, arg.reg, Value::Undefined);
+        }
+        self.write_temp(frames, dst, out);
+        true
+    }
+
     pub(super) fn op_call_named(
         &mut self,
         frames: &mut Vec<CallFrame>,
@@ -175,14 +235,17 @@ impl Vm {
                     CallIcTarget::User(f) => {
                         return self.call_user(frames, at, Callee::function(f), spec, dst, host);
                     }
-                    CallIcTarget::Builtin { use_fallback } => {
-                        let builtin = if use_fallback {
-                            name.fallback.as_deref().unwrap_or(&name.lower)
-                        } else {
-                            &name.lower
-                        };
-                        let outcome =
-                            self.invoke_builtin(builtin, spec, frames, host, at.unit_id, at.line)?;
+                    CallIcTarget::Native(native) => {
+                        if native.fast_op != crate::native::FastBuiltin::None
+                            && self.trial.is_none()
+                            && let [arg] = spec.args.as_slice()
+                            && self.try_fast_builtin_1arg(native.fast_op, frames, dst, arg)
+                        {
+                            return Ok(());
+                        }
+                        let outcome = self.invoke_resolved_native(
+                            native, spec, frames, host, at.unit_id, at.line,
+                        )?;
                         self.drop_arg_temps(frames, spec);
                         return self.deliver(frames, dst, outcome);
                     }
@@ -211,10 +274,10 @@ impl Vm {
                 self.call_user(frames, at, Callee::function(f), spec, dst, host)
             }
             Err((builtin, used_fallback)) => {
-                if !crate::stdlib::is_builtin_function(builtin) {
+                let Some(native) = crate::native::lookup(builtin) else {
                     let msg = format!("Call to undefined function {}()", lossy(&name.display));
                     return Err(self.error(frames, msg));
-                }
+                };
                 if let Some(site_tag) = site {
                     if self.call_ic.is_empty() {
                         self.call_ic = vec![CallIcEntry::EMPTY; CALL_IC_LEN];
@@ -224,13 +287,18 @@ impl Vm {
                         site: site_tag,
                         epoch: self.fn_table_epoch,
                         check_epoch: used_fallback,
-                        target: CallIcTarget::Builtin {
-                            use_fallback: used_fallback,
-                        },
+                        target: CallIcTarget::Native(native),
                     };
                 }
+                if native.fast_op != crate::native::FastBuiltin::None
+                    && self.trial.is_none()
+                    && let [arg] = spec.args.as_slice()
+                    && self.try_fast_builtin_1arg(native.fast_op, frames, dst, arg)
+                {
+                    return Ok(());
+                }
                 let outcome =
-                    self.invoke_builtin(builtin, spec, frames, host, at.unit_id, at.line)?;
+                    self.invoke_resolved_native(native, spec, frames, host, at.unit_id, at.line)?;
                 self.drop_arg_temps(frames, spec);
                 self.deliver(frames, dst, outcome)
             }

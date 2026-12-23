@@ -45,9 +45,34 @@ pub(crate) struct Param {
     pub(crate) sensitive: bool,
 }
 
+/// Pure 1-arg built-ins that can run directly from the `CallNamed` inline cache without
+/// allocating a `Call` frame or touching stack-trace metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FastBuiltin {
+    None,
+    Strlen,
+    Count,
+    Ord,
+    Chr,
+    IsNull,
+    IsBool,
+    IsInt,
+    IsFloat,
+    IsString,
+    IsArray,
+    IsObject,
+    IsScalar,
+}
+
 pub(crate) struct Native {
     pub(crate) name: &'static str,
     pub(crate) params: Vec<Param>,
+    pub(crate) required: usize,
+    pub(crate) fixed: usize,
+    pub(crate) has_ref: bool,
+    pub(crate) has_variadic: bool,
+    pub(crate) inlined: bool,
+    pub(crate) fast_op: FastBuiltin,
     /// `None` for functions `Vm::dispatch_builtin` implements.
     func: Option<NativeFn>,
 }
@@ -188,8 +213,38 @@ fn parse_decl(sig: &'static str, func: Option<NativeFn>) -> Native {
                 sensitive,
             }
         })
-        .collect();
-    Native { name, params, func }
+        .collect::<Vec<_>>();
+    let required = params.iter().filter(|p| !p.optional).count();
+    let fixed = params.iter().take_while(|p| !p.variadic).count();
+    let has_ref = params.iter().any(|p| p.by_ref);
+    let has_variadic = params.last().is_some_and(|p| p.variadic);
+    let inlined = matches!(name, "call_user_func" | "call_user_func_array");
+    let fast_op = match name {
+        "strlen" => FastBuiltin::Strlen,
+        "count" | "sizeof" => FastBuiltin::Count,
+        "ord" => FastBuiltin::Ord,
+        "chr" => FastBuiltin::Chr,
+        "is_null" => FastBuiltin::IsNull,
+        "is_bool" => FastBuiltin::IsBool,
+        "is_int" | "is_integer" | "is_long" => FastBuiltin::IsInt,
+        "is_float" | "is_double" => FastBuiltin::IsFloat,
+        "is_string" => FastBuiltin::IsString,
+        "is_array" => FastBuiltin::IsArray,
+        "is_object" => FastBuiltin::IsObject,
+        "is_scalar" => FastBuiltin::IsScalar,
+        _ => FastBuiltin::None,
+    };
+    Native {
+        name,
+        params,
+        required,
+        fixed,
+        has_ref,
+        has_variadic,
+        inlined,
+        fast_op,
+        func,
+    }
 }
 
 fn table() -> &'static NameMap<&'static [u8], Native> {
@@ -307,9 +362,42 @@ impl Vm {
         unit: UnitId,
         line: Option<u32>,
     ) -> Result<BuiltinOutcome, Diagnostic> {
-        if native.func.is_none() && self.fits(native, spec, frames) {
-            let name = native.name.as_bytes();
-            return self.dispatch_builtin(name, spec, frames, host, unit, line);
+        if self.fits(native, spec, frames) {
+            if let Some(func) = native.func {
+                if !native.has_ref {
+                    let mut args = self.take_reg_vec(0);
+                    let target_len = native.fixed.max(spec.args.len());
+                    args.reserve(target_len);
+                    for a in &spec.args {
+                        // Keep caller temps alive while the built-in runs so exception stack traces
+                        // see its arguments; `op_call_named` drops arg temps after return.
+                        args.push(self.read_deref(frames, a.reg));
+                    }
+                    while args.len() < native.fixed {
+                        args.push(Value::Undefined);
+                    }
+                    let mut call = Call {
+                        name: native.name,
+                        args,
+                        slots: Vec::new(),
+                        frames,
+                        host,
+                        unit,
+                        line,
+                    };
+                    let result = func(self, &mut call);
+                    let args = std::mem::take(&mut call.args);
+                    self.recycle_reg_vec(args);
+                    return match result {
+                        Ok(v) => Ok(BuiltinOutcome::Value(v)),
+                        Err(Fail::Throw(exc)) => Ok(BuiltinOutcome::Throw(exc)),
+                        Err(Fail::Abort(diag)) => Err(diag),
+                    };
+                }
+            } else {
+                let name = native.name.as_bytes();
+                return self.dispatch_builtin(name, spec, frames, host, unit, line);
+            }
         }
         let (mut args, slots) = match self.bind_native_args(native, spec, frames, host, unit, line)
         {
@@ -344,7 +432,7 @@ impl Vm {
         };
         let result = func(self, &mut call);
         let args = std::mem::take(&mut call.args);
-        self.release_all(args);
+        self.recycle_reg_vec(args);
         match result {
             Ok(v) => Ok(BuiltinOutcome::Value(v)),
             Err(Fail::Throw(exc)) => Ok(BuiltinOutcome::Throw(exc)),
@@ -353,26 +441,31 @@ impl Vm {
     }
 
     /// Whether a call passes arguments of the declared types by position.
+    #[inline]
     fn fits(&self, native: &Native, spec: &CallSpec, frames: &[CallFrame]) -> bool {
-        let required = native.params.iter().filter(|p| !p.optional).count();
         let Some(frame) = frames.last() else {
             return false;
         };
-        spec.args.len() >= required
-            && spec.args.iter().enumerate().all(|(i, a)| {
-                let param = match native.params.get(i) {
-                    Some(p) => p,
-                    None => match native.params.last() {
-                        Some(p) if p.variadic => p,
-                        _ => return false,
-                    },
-                };
-                let v = self.heap.deref_value(&frame.regs[a.reg.0 as usize]);
-                a.name.is_none()
-                    && !a.unpack
-                    && !matches!(v, Value::Undefined)
-                    && param.hint.as_ref().is_none_or(|h| is_exactly(v, h))
-            })
+        if frame.is_scratch
+            || spec.args.len() < native.required
+            || (!native.has_variadic && spec.args.len() > native.fixed)
+        {
+            return false;
+        }
+        spec.args.iter().enumerate().all(|(i, a)| {
+            let param = match native.params.get(i) {
+                Some(p) => p,
+                None => match native.params.last() {
+                    Some(p) if p.variadic => p,
+                    _ => return false,
+                },
+            };
+            let v = self.heap.deref_value(&frame.regs[a.reg.0 as usize]);
+            a.name.is_none()
+                && !a.unpack
+                && !matches!(v, Value::Undefined)
+                && param.hint.as_ref().is_none_or(|h| is_exactly(v, h))
+        })
     }
 
     #[allow(clippy::type_complexity)]
