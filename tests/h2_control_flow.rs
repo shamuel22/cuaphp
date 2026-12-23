@@ -125,6 +125,9 @@ fn verifier_rejects_out_of_bounds_jump_target() {
             is_generator: false,
             this_slot: None,
             var_slots: vec![],
+            superglobal_slots: vec![],
+            argv_slot: None,
+            argc_slot: None,
             instructions: vec![Instruction::Jump { target: 99 }, Instruction::Halt],
             line_map: vec![1, 1],
             register_count: 0,
@@ -144,5 +147,66 @@ fn verifier_rejects_out_of_bounds_jump_target() {
             target: 99,
             len: 2,
         })
+    );
+}
+
+#[test]
+fn direct_variable_operands_preserve_php_evaluation_order_and_warnings() {
+    let code = br#"<?php
+$i = 1; echo $i + $i++, ",";
+$i = 1; echo $i + ++$i, ",";
+$i = 2; echo $i * ($i = 5), ",";
+$i = 2; echo $i - ($i += 3), ",";
+$a = [1]; echo $a[0] + ($a[0] = 9), ",";
+$i = 1; $i += $i++; echo $i, ",";
+$i = 1; $i += ++$i; echo $i, ",";
+$s = "a"; echo $s . ($s = "b"), ",";
+$s = "a"; $s .= ($s = "b"); echo $s, ",";
+unset($u); echo $u + ($u = 5), ",";
+unset($v1, $v2); echo $v1 + $v2, ",";
+unset($x); echo ($x ? "T" : "F"), ",";
+function ret_undef() { return $nope; }
+echo (ret_undef() === null ? "N" : "X"), ",";
+class Guard { public function __destruct() { echo "D"; } }
+if (new Guard()) { echo "B"; }
+echo "\n";
+"#;
+    let src = source_from_bytes("eval_order.php", code.to_vec());
+    let mut host = BufferHost::default();
+    execute_source(&src, &mut host, ExecutionBudget::default()).unwrap();
+    assert_eq!(host.stdout, b"3,4,25,0,10,3,4,bb,bb,10,0,F,N,DB\n");
+    let stderr = String::from_utf8_lossy(&host.stderr);
+    assert!(stderr.contains("Undefined variable $v1"), "{stderr}");
+    assert!(stderr.contains("Undefined variable $v2"), "{stderr}");
+    assert!(stderr.contains("Undefined variable $x"), "{stderr}");
+    assert!(stderr.contains("Undefined variable $nope"), "{stderr}");
+    assert!(
+        !stderr.contains("Undefined variable $u"),
+        "$u is assigned before + reads it: {stderr}"
+    );
+
+    // Throwing error handler fires before return-type check on `return $undef`.
+    let ret_err_code = br#"<?php
+set_error_handler(function($s, $m) { throw new RuntimeException($m); });
+function need_str(): string { return $missing; }
+try {
+    need_str();
+} catch (RuntimeException $e) {
+    echo "caught:", $e->getMessage(), "\n";
+}
+// Path-key temps are consumed so WeakMap self-cycles collect cleanly.
+$map = new WeakMap();
+$map[$map] = $map;
+$ref = WeakReference::create($map);
+$map = null;
+gc_collect_cycles();
+echo ($ref->get() === null ? "gc_ok" : "gc_leaked"), "\n";
+"#;
+    let ret_src = source_from_bytes("ret_err_and_wm.php", ret_err_code.to_vec());
+    let mut ret_host = BufferHost::default();
+    execute_source(&ret_src, &mut ret_host, ExecutionBudget::default()).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ret_host.stdout),
+        "caught:Undefined variable $missing\ngc_ok\n"
     );
 }

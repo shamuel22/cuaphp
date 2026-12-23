@@ -926,17 +926,25 @@ impl Vm {
         regs: &mut [Value],
         include_cli_argv: bool,
     ) {
+        let chunk = &self.units[func_ref.unit.0].functions[func_ref.func.0 as usize];
+        let has_argv = include_cli_argv
+            && !self.cli_args.is_empty()
+            && (chunk.argv_slot.is_some() || chunk.argc_slot.is_some());
+        if chunk.superglobal_slots.is_empty() && !has_argv {
+            return;
+        }
         let unit = Arc::clone(&self.units[func_ref.unit.0]);
-        for (vname, slot) in &unit.functions[func_ref.func.0 as usize].var_slots {
-            if !(vname.starts_with(b"_") || include_cli_argv) {
-                continue;
-            }
+        let chunk = &unit.functions[func_ref.func.0 as usize];
+        for (vname, slot) in &chunk.superglobal_slots {
             if let Some(&rid) = self.superglobals.get(vname) {
                 self.note_request_data();
                 self.heap.retain_ref(rid);
                 let old = std::mem::replace(&mut regs[slot.0 as usize], Value::Ref(rid));
                 self.heap.release_value(&old);
-            } else if include_cli_argv && vname == b"argv" && !self.cli_args.is_empty() {
+            }
+        }
+        if has_argv {
+            if let Some(slot) = chunk.argv_slot {
                 let mut arr = PhpArray::new();
                 for a in &self.cli_args {
                     arr.push(Value::Bytes(a.as_bytes().to_vec()));
@@ -944,7 +952,8 @@ impl Vm {
                 let aid = self.heap.alloc_array(arr);
                 let old = std::mem::replace(&mut regs[slot.0 as usize], Value::Array(aid));
                 self.heap.release_value(&old);
-            } else if include_cli_argv && vname == b"argc" && !self.cli_args.is_empty() {
+            }
+            if let Some(slot) = chunk.argc_slot {
                 let old = std::mem::replace(
                     &mut regs[slot.0 as usize],
                     Value::Int(self.cli_args.len() as i64),
@@ -1555,7 +1564,7 @@ impl Vm {
             }
             let chunk: &FunctionChunk = &unit.functions[func_ref.func.0 as usize];
             let instr_pc = frames.last().unwrap().pc;
-            let Some(&instr) = chunk.instructions.get(instr_pc) else {
+            let Some(instr) = chunk.instructions.get(instr_pc) else {
                 let default_ret = if frames.last().unwrap().is_include {
                     Value::Int(1)
                 } else {
@@ -1586,7 +1595,7 @@ impl Vm {
                 line,
             };
 
-            match instr {
+            match *instr {
                 Instruction::LoadConst { dst, constant } => {
                     let val = self.const_value(unit_id, constant);
                     self.write_temp(frames, dst, val);
@@ -1867,6 +1876,7 @@ impl Vm {
                     {
                         self.warn_undefined(frames, host, arr);
                     }
+                    self.check_defined(frames, host, key);
                     let container = if take {
                         self.take_temp(frames, arr)
                     } else {
@@ -2327,6 +2337,7 @@ impl Vm {
                         self.write_temp(frames, dst, Value::Int(n));
                         continue;
                     }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     if let Some(union) = self.array_union(frames, lhs, rhs)? {
                         self.write_temp(frames, dst, union);
                         continue;
@@ -2347,6 +2358,7 @@ impl Vm {
                         self.write_temp(frames, dst, Value::Int(n));
                         continue;
                     }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     if let Some(msg) = self.unsupported_operands(frames, lhs, rhs, "-") {
                         let exc = self.alloc_exc(b"TypeError", msg, unit_id, line);
                         self.throw_exception(frames, exc, instr_pc, stop_depth)?;
@@ -2363,6 +2375,7 @@ impl Vm {
                         self.write_temp(frames, dst, Value::Int(n));
                         continue;
                     }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     if let Some(msg) = self.unsupported_operands(frames, lhs, rhs, "*") {
                         let exc = self.alloc_exc(b"TypeError", msg, unit_id, line);
                         self.throw_exception(frames, exc, instr_pc, stop_depth)?;
@@ -2373,6 +2386,7 @@ impl Vm {
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::Div { dst, lhs, rhs } => {
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     if let Some(msg) = self.unsupported_operands(frames, lhs, rhs, "/") {
                         let exc = self.alloc_exc(b"TypeError", msg, unit_id, line);
                         self.throw_exception(frames, exc, instr_pc, stop_depth)?;
@@ -2394,6 +2408,7 @@ impl Vm {
                         self.write_temp(frames, dst, Value::Int(n));
                         continue;
                     }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     if let Some(msg) = self.unsupported_operands(frames, lhs, rhs, "%") {
                         let exc = self.alloc_exc(b"TypeError", msg, unit_id, line);
                         self.throw_exception(frames, exc, instr_pc, stop_depth)?;
@@ -2409,6 +2424,7 @@ impl Vm {
                     }
                 }
                 Instruction::Pow { dst, lhs, rhs } => {
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     if let Some(msg) = self.unsupported_operands(frames, lhs, rhs, "**") {
                         let exc = self.alloc_exc(b"TypeError", msg, unit_id, line);
                         self.throw_exception(frames, exc, instr_pc, stop_depth)?;
@@ -2420,6 +2436,11 @@ impl Vm {
                     self.write_temp(frames, dst, out);
                 }
                 Instruction::BitAnd { dst, lhs, rhs } => {
+                    if let Some((a, b)) = int_operands(frames, lhs, rhs) {
+                        self.write_temp(frames, dst, Value::Int(a & b));
+                        continue;
+                    }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     if let Some(msg) = self.unsupported_operands(frames, lhs, rhs, "&") {
                         let exc = self.alloc_exc(b"TypeError", msg, unit_id, line);
                         self.throw_exception(frames, exc, instr_pc, stop_depth)?;
@@ -2431,6 +2452,11 @@ impl Vm {
                     self.write_temp(frames, dst, Value::Int(l & r));
                 }
                 Instruction::BitOr { dst, lhs, rhs } => {
+                    if let Some((a, b)) = int_operands(frames, lhs, rhs) {
+                        self.write_temp(frames, dst, Value::Int(a | b));
+                        continue;
+                    }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     if let Some(msg) = self.unsupported_operands(frames, lhs, rhs, "|") {
                         let exc = self.alloc_exc(b"TypeError", msg, unit_id, line);
                         self.throw_exception(frames, exc, instr_pc, stop_depth)?;
@@ -2442,6 +2468,11 @@ impl Vm {
                     self.write_temp(frames, dst, Value::Int(l | r));
                 }
                 Instruction::BitXor { dst, lhs, rhs } => {
+                    if let Some((a, b)) = int_operands(frames, lhs, rhs) {
+                        self.write_temp(frames, dst, Value::Int(a ^ b));
+                        continue;
+                    }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     if let Some(msg) = self.unsupported_operands(frames, lhs, rhs, "^") {
                         let exc = self.alloc_exc(b"TypeError", msg, unit_id, line);
                         self.throw_exception(frames, exc, instr_pc, stop_depth)?;
@@ -2453,6 +2484,16 @@ impl Vm {
                     self.write_temp(frames, dst, Value::Int(l ^ r));
                 }
                 Instruction::ShiftLeft { dst, lhs, rhs } => {
+                    if let Some((a, b)) = int_operands(frames, lhs, rhs) {
+                        let out = if !(0..64).contains(&b) {
+                            0
+                        } else {
+                            a.wrapping_shl(b as u32)
+                        };
+                        self.write_temp(frames, dst, Value::Int(out));
+                        continue;
+                    }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     if let Some(msg) = self.unsupported_operands(frames, lhs, rhs, "<<") {
                         let exc = self.alloc_exc(b"TypeError", msg, unit_id, line);
                         self.throw_exception(frames, exc, instr_pc, stop_depth)?;
@@ -2469,6 +2510,18 @@ impl Vm {
                     self.write_temp(frames, dst, Value::Int(out));
                 }
                 Instruction::ShiftRight { dst, lhs, rhs } => {
+                    if let Some((a, b)) = int_operands(frames, lhs, rhs) {
+                        let out = if b < 0 {
+                            0
+                        } else if b >= 64 {
+                            if a < 0 { -1 } else { 0 }
+                        } else {
+                            a.wrapping_shr(b as u32)
+                        };
+                        self.write_temp(frames, dst, Value::Int(out));
+                        continue;
+                    }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     if let Some(msg) = self.unsupported_operands(frames, lhs, rhs, ">>") {
                         let exc = self.alloc_exc(b"TypeError", msg, unit_id, line);
                         self.throw_exception(frames, exc, instr_pc, stop_depth)?;
@@ -2487,6 +2540,16 @@ impl Vm {
                     self.write_temp(frames, dst, Value::Int(out));
                 }
                 Instruction::Spaceship { dst, lhs, rhs } => {
+                    if let Some((a, b)) = int_operands(frames, lhs, rhs) {
+                        let ord = match a.cmp(&b) {
+                            Ordering::Less => -1,
+                            Ordering::Equal => 0,
+                            Ordering::Greater => 1,
+                        };
+                        self.write_temp(frames, dst, Value::Int(ord));
+                        continue;
+                    }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     let f = frames.last().unwrap();
                     let ord =
                         match f.regs[lhs.0 as usize].php_cmp(&f.regs[rhs.0 as usize], &self.heap) {
@@ -2498,8 +2561,10 @@ impl Vm {
                     self.write_temp(frames, dst, Value::Int(ord));
                 }
                 Instruction::Concat { dst, lhs, rhs } => {
+                    self.check_defined(frames, host, lhs);
                     let l = self.checked_read_deref(frames, lhs)?;
                     let mut out = self.stringify(frames, l, host)?;
+                    self.check_defined(frames, host, rhs);
                     let r = self.checked_read_deref(frames, rhs)?;
                     let r = self.stringify(frames, r, host)?;
                     self.reserve_memory(frames, out.len() + r.len())?;
@@ -2507,46 +2572,93 @@ impl Vm {
                     self.write_temp(frames, dst, Value::Bytes(out));
                 }
                 Instruction::Plus { dst, src } => {
+                    if let Value::Int(n) = frames.last().unwrap().regs[src.0 as usize] {
+                        self.write_temp(frames, dst, Value::Int(n));
+                        continue;
+                    }
+                    self.check_defined(frames, host, src);
                     let res = frames.last().unwrap().regs[src.0 as usize].php_plus(&self.heap);
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::Neg { dst, src } => {
+                    if let Value::Int(n) = frames.last().unwrap().regs[src.0 as usize]
+                        && let Some(neg) = n.checked_neg()
+                    {
+                        self.write_temp(frames, dst, Value::Int(neg));
+                        continue;
+                    }
+                    self.check_defined(frames, host, src);
                     let res = frames.last().unwrap().regs[src.0 as usize].php_neg(&self.heap);
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::Not { dst, src } => {
+                    if let Value::Bool(b) = frames.last().unwrap().regs[src.0 as usize] {
+                        self.write_temp(frames, dst, Value::Bool(!b));
+                        continue;
+                    }
+                    self.check_defined(frames, host, src);
                     let res = Value::Bool(
                         !frames.last().unwrap().regs[src.0 as usize].to_bool(&self.heap),
                     );
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::BitNot { dst, src } => {
+                    if let Value::Int(n) = frames.last().unwrap().regs[src.0 as usize] {
+                        self.write_temp(frames, dst, Value::Int(!n));
+                        continue;
+                    }
+                    self.check_defined(frames, host, src);
                     let n = frames.last().unwrap().regs[src.0 as usize].to_int(&self.heap);
                     self.write_temp(frames, dst, Value::Int(!n));
                 }
                 Instruction::CastInt { dst, src } => {
+                    if let Value::Int(n) = frames.last().unwrap().regs[src.0 as usize] {
+                        self.write_temp(frames, dst, Value::Int(n));
+                        continue;
+                    }
+                    self.check_defined(frames, host, src);
                     let n = frames.last().unwrap().regs[src.0 as usize].to_int(&self.heap);
                     self.write_temp(frames, dst, Value::Int(n));
                 }
                 Instruction::CastFloat { dst, src } => {
+                    match frames.last().unwrap().regs[src.0 as usize] {
+                        Value::Float(f) => {
+                            self.write_temp(frames, dst, Value::Float(f));
+                            continue;
+                        }
+                        Value::Int(n) => {
+                            self.write_temp(frames, dst, Value::Float(n as f64));
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    self.check_defined(frames, host, src);
                     let f = frames.last().unwrap().regs[src.0 as usize].to_float(&self.heap);
                     self.write_temp(frames, dst, Value::Float(f));
                 }
                 Instruction::CastString { dst, src } => {
-                    let raw = self.read_deref(frames, src);
+                    self.check_defined(frames, host, src);
+                    let raw = self.checked_read_deref(frames, src)?;
                     let bytes = self.stringify(frames, raw, host)?;
                     self.write_temp(frames, dst, Value::Bytes(bytes));
                 }
                 Instruction::CastBool { dst, src } => {
+                    if let Value::Bool(b) = frames.last().unwrap().regs[src.0 as usize] {
+                        self.write_temp(frames, dst, Value::Bool(b));
+                        continue;
+                    }
+                    self.check_defined(frames, host, src);
                     let b = frames.last().unwrap().regs[src.0 as usize].to_bool(&self.heap);
                     self.write_temp(frames, dst, Value::Bool(b));
                 }
                 Instruction::CastArray { dst, src } => {
+                    self.check_defined(frames, host, src);
                     let v = self.read_deref(frames, src);
                     let out = self.cast_to_array(v);
                     self.write_temp(frames, dst, out);
                 }
                 Instruction::CastObject { dst, src } => {
+                    self.check_defined(frames, host, src);
                     let v = self.read_deref(frames, src);
                     let out = self.cast_to_object(v);
                     self.write_temp(frames, dst, out);
@@ -2559,12 +2671,22 @@ impl Vm {
                     }
                 }
                 Instruction::ToBool { dst, src } => {
+                    if let Value::Bool(b) = frames.last().unwrap().regs[src.0 as usize] {
+                        self.write_temp(frames, dst, Value::Bool(b));
+                        continue;
+                    }
+                    self.check_defined(frames, host, src);
                     let res = Value::Bool(
                         frames.last().unwrap().regs[src.0 as usize].to_bool(&self.heap),
                     );
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::Eq { dst, lhs, rhs } => {
+                    if let Some((a, b)) = int_operands(frames, lhs, rhs) {
+                        self.write_temp(frames, dst, Value::Bool(a == b));
+                        continue;
+                    }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     let f = frames.last().unwrap();
                     let res = Value::Bool(
                         f.regs[lhs.0 as usize].php_eq(&f.regs[rhs.0 as usize], &self.heap),
@@ -2573,6 +2695,11 @@ impl Vm {
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::Neq { dst, lhs, rhs } => {
+                    if let Some((a, b)) = int_operands(frames, lhs, rhs) {
+                        self.write_temp(frames, dst, Value::Bool(a != b));
+                        continue;
+                    }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     let f = frames.last().unwrap();
                     let res = Value::Bool(
                         !f.regs[lhs.0 as usize].php_eq(&f.regs[rhs.0 as usize], &self.heap),
@@ -2581,6 +2708,11 @@ impl Vm {
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::Identical { dst, lhs, rhs } => {
+                    if let Some((a, b)) = int_operands(frames, lhs, rhs) {
+                        self.write_temp(frames, dst, Value::Bool(a == b));
+                        continue;
+                    }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     let f = frames.last().unwrap();
                     let res = Value::Bool(
                         f.regs[lhs.0 as usize].php_identical(&f.regs[rhs.0 as usize], &self.heap),
@@ -2589,6 +2721,11 @@ impl Vm {
                     self.write_temp(frames, dst, res);
                 }
                 Instruction::NotIdentical { dst, lhs, rhs } => {
+                    if let Some((a, b)) = int_operands(frames, lhs, rhs) {
+                        self.write_temp(frames, dst, Value::Bool(a != b));
+                        continue;
+                    }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     let f = frames.last().unwrap();
                     let res = Value::Bool(
                         !f.regs[lhs.0 as usize].php_identical(&f.regs[rhs.0 as usize], &self.heap),
@@ -2601,6 +2738,7 @@ impl Vm {
                         self.write_temp(frames, dst, Value::Bool(a < b));
                         continue;
                     }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     let f = frames.last().unwrap();
                     let res = Value::Bool(
                         f.regs[lhs.0 as usize].php_cmp(&f.regs[rhs.0 as usize], &self.heap)
@@ -2614,6 +2752,7 @@ impl Vm {
                         self.write_temp(frames, dst, Value::Bool(a <= b));
                         continue;
                     }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     let f = frames.last().unwrap();
                     let res = Value::Bool(matches!(
                         f.regs[lhs.0 as usize].php_cmp(&f.regs[rhs.0 as usize], &self.heap),
@@ -2627,6 +2766,7 @@ impl Vm {
                         self.write_temp(frames, dst, Value::Bool(a > b));
                         continue;
                     }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     let f = frames.last().unwrap();
                     let res = Value::Bool(
                         f.regs[lhs.0 as usize].php_cmp(&f.regs[rhs.0 as usize], &self.heap)
@@ -2640,6 +2780,7 @@ impl Vm {
                         self.write_temp(frames, dst, Value::Bool(a >= b));
                         continue;
                     }
+                    self.check_binary_defined(frames, host, lhs, rhs);
                     let f = frames.last().unwrap();
                     let res = Value::Bool(matches!(
                         f.regs[lhs.0 as usize].php_cmp(&f.regs[rhs.0 as usize], &self.heap),
@@ -2695,13 +2836,31 @@ impl Vm {
                     }
                 }
                 Instruction::JumpIfFalse { cond, target } => {
-                    if !frames.last().unwrap().regs[cond.0 as usize].to_bool(&self.heap) {
-                        frames.last_mut().unwrap().pc = target as usize;
+                    match frames.last().unwrap().regs[cond.0 as usize] {
+                        Value::Bool(true) => {}
+                        Value::Bool(false) => {
+                            frames.last_mut().unwrap().pc = target as usize;
+                        }
+                        _ => {
+                            self.check_defined(frames, host, cond);
+                            if !frames.last().unwrap().regs[cond.0 as usize].to_bool(&self.heap) {
+                                frames.last_mut().unwrap().pc = target as usize;
+                            }
+                        }
                     }
                 }
                 Instruction::JumpIfTrue { cond, target } => {
-                    if frames.last().unwrap().regs[cond.0 as usize].to_bool(&self.heap) {
-                        frames.last_mut().unwrap().pc = target as usize;
+                    match frames.last().unwrap().regs[cond.0 as usize] {
+                        Value::Bool(true) => {
+                            frames.last_mut().unwrap().pc = target as usize;
+                        }
+                        Value::Bool(false) => {}
+                        _ => {
+                            self.check_defined(frames, host, cond);
+                            if frames.last().unwrap().regs[cond.0 as usize].to_bool(&self.heap) {
+                                frames.last_mut().unwrap().pc = target as usize;
+                            }
+                        }
                     }
                 }
                 Instruction::DeclareClass { class_idx } => {
@@ -3161,7 +3320,15 @@ impl Vm {
                 }
                 Instruction::Return { src } => {
                     let raw_ret = match src {
-                        Some(r) => self.checked_read_deref(frames, r)?,
+                        Some(r) => {
+                            if self.check_defined_deliver(frames, host, r)? {
+                                continue;
+                            }
+                            match self.checked_read_deref(frames, r)? {
+                                Value::Undefined => Value::Null,
+                                v => v,
+                            }
+                        }
                         None => Value::Null,
                     };
                     let hint = chunk.return_type.as_ref().filter(|_| !chunk.is_generator);
@@ -3223,6 +3390,7 @@ impl Vm {
                     }
                 }
                 Instruction::Echo { src } => {
+                    self.check_defined(frames, host, src);
                     let raw = self.read_deref(frames, src);
                     let bytes = self.stringify(frames, raw, host)?;
                     if !bytes.is_empty()
@@ -5522,7 +5690,8 @@ impl Vm {
             unit: new_unit,
             func: FuncId(0),
         };
-        let new_chunk = Arc::clone(&self.units[new_unit.0]).functions[0].clone();
+        let new_code = Arc::clone(&self.units[new_unit.0]);
+        let new_chunk = &new_code.functions[0];
         let mut new_regs = vec![Value::Undefined; new_chunk.register_count as usize];
         // Share caller's variable scope (unwrapping nested includes to the enclosing scope).
         let mut scope_idx = frames.len() - 1;
@@ -5880,6 +6049,55 @@ impl Vm {
         self.heap.clone_deref(&raw)
     }
 
+    #[inline]
+    fn check_defined(&mut self, frames: &[CallFrame], host: &mut dyn Host, slot: Reg) {
+        if matches!(
+            self.heap
+                .deref_value(&frames.last().unwrap().regs[slot.0 as usize]),
+            Value::Undefined
+        ) {
+            self.warn_undefined(frames, host, slot);
+        }
+    }
+
+    /// Like [`Self::check_defined`], also running any registered error handler before an
+    /// instruction that might otherwise throw a type/value error first (e.g. `Return`).
+    /// Returns `Ok(true)` if the error handler called `exit()`.
+    #[inline]
+    fn check_defined_deliver(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
+        slot: Reg,
+    ) -> Result<bool, Diagnostic> {
+        if matches!(
+            self.heap
+                .deref_value(&frames.last().unwrap().regs[slot.0 as usize]),
+            Value::Undefined
+        ) {
+            self.warn_undefined(frames, host, slot);
+            if !self.pending_errors.is_empty() && !self.in_error_handler {
+                self.deliver_errors(frames, host)?;
+                if self.exiting.is_some() {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    #[inline]
+    fn check_binary_defined(
+        &mut self,
+        frames: &[CallFrame],
+        host: &mut dyn Host,
+        lhs: Reg,
+        rhs: Reg,
+    ) {
+        self.check_defined(frames, host, lhs);
+        self.check_defined(frames, host, rhs);
+    }
+
     /// Warn about reading an unset variable, unless the register is not a variable at all.
     fn warn_undefined(&mut self, frames: &[CallFrame], host: &mut dyn Host, slot: Reg) {
         let f = frames.last().unwrap();
@@ -5896,7 +6114,7 @@ impl Vm {
         &mut self,
         frames: &mut [CallFrame],
         host: &mut dyn Host,
-        dst: Reg,
+        dst: Option<Reg>,
         slot: Reg,
         inc: bool,
         pre: bool,
@@ -5905,7 +6123,9 @@ impl Vm {
             && let Some(next) = n.checked_add(if inc { 1 } else { -1 })
         {
             frames.last_mut().unwrap().regs[slot.0 as usize] = Value::Int(next);
-            self.write_temp(frames, dst, Value::Int(if pre { next } else { n }));
+            if let Some(dst) = dst {
+                self.write_temp(frames, dst, Value::Int(if pre { next } else { n }));
+            }
             return Ok(());
         }
         let old = self.read_deref(frames, slot);
@@ -5914,7 +6134,11 @@ impl Vm {
         }
         let (new, out) = self.step_value(frames, host, old, inc, pre)?;
         self.assign_var_slot(frames, slot, new);
-        self.write_temp(frames, dst, out);
+        if let Some(dst) = dst {
+            self.write_temp(frames, dst, out);
+        } else {
+            self.heap.release_value(&out);
+        }
         Ok(())
     }
 
@@ -6046,12 +6270,39 @@ impl Vm {
 
     #[inline]
     fn write_temp(&mut self, frames: &mut [CallFrame], reg: Reg, val: Value) {
-        let old = std::mem::replace(&mut frames.last_mut().unwrap().regs[reg.0 as usize], val);
+        let slot = &mut frames.last_mut().unwrap().regs[reg.0 as usize];
+        if matches!(
+            slot,
+            Value::Undefined
+                | Value::Null
+                | Value::Bool(_)
+                | Value::Int(_)
+                | Value::Float(_)
+                | Value::Resource(_)
+        ) {
+            *slot = val;
+            return;
+        }
+        let old = std::mem::replace(slot, val);
         self.heap.release_value(&old);
     }
 
     fn rebind_slot(&mut self, frames: &mut [CallFrame], slot: Reg, val: Value) {
         let top = frames.len() - 1;
+        if !frames[top].shares_scope
+            && matches!(
+                frames[top].regs[slot.0 as usize],
+                Value::Undefined
+                    | Value::Null
+                    | Value::Bool(_)
+                    | Value::Int(_)
+                    | Value::Float(_)
+                    | Value::Resource(_)
+            )
+        {
+            frames[top].regs[slot.0 as usize] = val;
+            return;
+        }
         let old = std::mem::replace(&mut frames[top].regs[slot.0 as usize], val);
         self.heap.release_value(&old);
         if !frames[top].shares_scope {
@@ -6097,12 +6348,25 @@ impl Vm {
         }
     }
 
+    #[inline]
     pub(crate) fn assign_var_slot(&mut self, frames: &mut [CallFrame], slot: Reg, val: Value) {
-        let existing_ref = match frames.last().unwrap().regs[slot.0 as usize] {
-            Value::Ref(rid) => Some(rid),
-            _ => None,
-        };
-        if let Some(rid) = existing_ref {
+        let f = frames.last_mut().unwrap();
+        let cell = &mut f.regs[slot.0 as usize];
+        if !f.shares_scope
+            && matches!(
+                cell,
+                Value::Undefined
+                    | Value::Null
+                    | Value::Bool(_)
+                    | Value::Int(_)
+                    | Value::Float(_)
+                    | Value::Resource(_)
+            )
+        {
+            *cell = val;
+            return;
+        }
+        if let Value::Ref(rid) = *cell {
             self.heap.set_ref_val(rid, val);
         } else {
             self.rebind_slot(frames, slot, val);

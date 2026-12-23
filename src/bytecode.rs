@@ -676,12 +676,12 @@ pub enum Instruction {
         rhs: Reg,
     },
     IncVar {
-        dst: Reg,
+        dst: Option<Reg>,
         slot: Reg,
         pre: bool,
     },
     DecVar {
-        dst: Reg,
+        dst: Option<Reg>,
         slot: Reg,
         pre: bool,
     },
@@ -929,6 +929,10 @@ pub struct FunctionChunk {
     pub is_generator: bool,
     pub this_slot: Option<Reg>,
     pub var_slots: Vec<(Vec<u8>, Reg)>,
+    /// Precomputed slots for PHP superglobals (`_GET`, `_POST`, etc.), avoiding per-call scans.
+    pub superglobal_slots: Vec<(Vec<u8>, Reg)>,
+    pub argv_slot: Option<Reg>,
+    pub argc_slot: Option<Reg>,
     pub instructions: Vec<Instruction>,
     pub line_map: Vec<u32>,
     pub register_count: u32,
@@ -1307,6 +1311,15 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
         for (_, slot) in &chunk.var_slots {
             check_reg(0, *slot)?;
         }
+        for (_, slot) in &chunk.superglobal_slots {
+            check_reg(0, *slot)?;
+        }
+        if let Some(s) = chunk.argv_slot {
+            check_reg(0, s)?;
+        }
+        if let Some(s) = chunk.argc_slot {
+            check_reg(0, s)?;
+        }
         for p in &chunk.params {
             check_reg(0, p.slot)?;
             if let Some(c) = p.default_const {
@@ -1584,7 +1597,9 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                     check_reg(pc, val)?;
                 }
                 Instruction::IncVar { dst, slot, .. } | Instruction::DecVar { dst, slot, .. } => {
-                    check_reg(pc, dst)?;
+                    if let Some(dst) = dst {
+                        check_reg(pc, dst)?;
+                    }
                     check_reg(pc, slot)?;
                 }
                 Instruction::Add { dst, lhs, rhs }

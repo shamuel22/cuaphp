@@ -75,6 +75,9 @@ fn empty_chunk(name: Vec<u8>, return_type: Option<TypeHint>, strict_types: bool)
         is_generator: false,
         this_slot: None,
         var_slots: Vec::new(),
+        superglobal_slots: Vec::new(),
+        argv_slot: None,
+        argc_slot: None,
         instructions: Vec::new(),
         line_map: Vec::new(),
         register_count: 0,
@@ -726,6 +729,40 @@ struct JumpPoint {
     foreach_depth: u32,
 }
 
+/// Runtime value class tracked per register during compilation to omit redundant `UnsetVar`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TempState {
+    /// Holds `Value::Undefined` (freshly allocated, consumed by `take_temp`, or already unset).
+    Empty,
+    /// Only ever holds trivial scalars (`Null`, `Bool`, `Int`, `Float`) with no heap handle or
+    /// string buffer.
+    Scalar,
+    /// May hold a heap handle (`Array`, `Object`, `Ref`, etc.) or `Bytes` string that must be
+    /// released on statement end.
+    Owned,
+}
+
+fn is_superglobal_name(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"_GET"
+            | b"_POST"
+            | b"_SERVER"
+            | b"_COOKIE"
+            | b"_SESSION"
+            | b"_ENV"
+            | b"_REQUEST"
+            | b"_FILES"
+    )
+}
+
+fn unwrap_paren(mut expr: &Expr) -> &Expr {
+    while let ExprKind::Paren(inner) = &expr.kind {
+        expr = inner;
+    }
+    expr
+}
+
 struct FnCompiler<'p, 's> {
     prog: &'p mut ProgramCompiler<'s>,
     name: Vec<u8>,
@@ -738,6 +775,9 @@ struct FnCompiler<'p, 's> {
     stmt_temps: Vec<Reg>,
     /// Released temporaries available for reuse, keeping frames small in long functions.
     free_temps: Vec<Reg>,
+    /// Per-register `(state, cfg_epoch)` used to omit `UnsetVar` on empty or scalar temporaries.
+    reg_states: Vec<(TempState, u32)>,
+    cfg_epoch: u32,
     loops: Vec<LoopContext>,
     finally_ctx: Vec<FinallyContext>,
     scopes: u32,
@@ -791,6 +831,8 @@ impl<'p, 's> FnCompiler<'p, 's> {
             vars,
             stmt_temps: Vec::new(),
             free_temps: Vec::new(),
+            reg_states: vec![(TempState::Empty, 0); next_reg as usize],
+            cfg_epoch: 0,
             loops: Vec::new(),
             finally_ctx: Vec::new(),
             scopes: 0,
@@ -816,6 +858,18 @@ impl<'p, 's> FnCompiler<'p, 's> {
         // In order of appearance, as registers are handed out.
         let mut var_slots: Vec<(Vec<u8>, Reg)> = self.vars.into_iter().collect();
         var_slots.sort_unstable_by_key(|(_, reg)| reg.0);
+        let mut superglobal_slots = Vec::new();
+        let mut argv_slot = None;
+        let mut argc_slot = None;
+        for (name, slot) in &var_slots {
+            if is_superglobal_name(name) {
+                superglobal_slots.push((name.clone(), *slot));
+            } else if name == b"argv" {
+                argv_slot = Some(*slot);
+            } else if name == b"argc" {
+                argc_slot = Some(*slot);
+            }
+        }
         FunctionChunk {
             name: self.name,
             params: Vec::new(),
@@ -825,6 +879,9 @@ impl<'p, 's> FnCompiler<'p, 's> {
             is_generator: self.is_generator,
             this_slot: self.this_slot,
             var_slots,
+            superglobal_slots,
+            argv_slot,
+            argc_slot,
             instructions: self.instructions,
             line_map: self.line_map,
             register_count: self.next_reg,
@@ -913,7 +970,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
             StmtKind::Echo(exprs) => {
                 let mark = self.stmt_temps.len();
                 for expr in exprs {
-                    let src = self.compile_expr(expr)?;
+                    let src = self.compile_operand(expr)?;
                     self.emit(Instruction::Echo { src }, self.line(expr.span));
                 }
                 self.release_temps_since(mark, line);
@@ -942,20 +999,10 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 then_branch,
                 else_branch,
             } => {
-                let mark = self.stmt_temps.len();
-                let cond_reg = self.compile_expr(cond)?;
-                let cond_bool = self.alloc_raw_reg(cond.span)?;
-                self.emit(
-                    Instruction::ToBool {
-                        dst: cond_bool,
-                        src: cond_reg,
-                    },
-                    self.line(cond.span),
-                );
-                self.release_temps_since(mark, line);
+                let cond_reg = self.compile_cond(cond, cond.span, line)?;
                 let jmp_false = self.emit_placeholder(
                     Instruction::JumpIfFalse {
-                        cond: cond_bool,
+                        cond: cond_reg,
                         target: 0,
                     },
                     self.line(cond.span),
@@ -976,20 +1023,11 @@ impl<'p, 's> FnCompiler<'p, 's> {
             }
             StmtKind::While { cond, body } => {
                 let loop_start = self.current_pc();
-                let mark = self.stmt_temps.len();
-                let cond_reg = self.compile_expr(cond)?;
-                let cond_bool = self.alloc_raw_reg(cond.span)?;
-                self.emit(
-                    Instruction::ToBool {
-                        dst: cond_bool,
-                        src: cond_reg,
-                    },
-                    self.line(cond.span),
-                );
-                self.release_temps_since(mark, line);
+                self.cfg_epoch += 1;
+                let cond_reg = self.compile_cond(cond, cond.span, line)?;
                 let jmp_exit = self.emit_placeholder(
                     Instruction::JumpIfFalse {
-                        cond: cond_bool,
+                        cond: cond_reg,
                         target: 0,
                     },
                     self.line(cond.span),
@@ -1016,6 +1054,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
             }
             StmtKind::DoWhile { body, cond } => {
                 let body_start = self.current_pc();
+                self.cfg_epoch += 1;
                 let id = self.new_scope();
                 self.loops.push(LoopContext {
                     id,
@@ -1026,20 +1065,11 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 self.compile_stmt(body)?;
                 let ctx = self.loops.pop().expect("balanced loop stack");
                 let cond_start = self.current_pc();
-                let mark = self.stmt_temps.len();
-                let cond_reg = self.compile_expr(cond)?;
-                let cond_bool = self.alloc_raw_reg(cond.span)?;
-                self.emit(
-                    Instruction::ToBool {
-                        dst: cond_bool,
-                        src: cond_reg,
-                    },
-                    self.line(cond.span),
-                );
-                self.release_temps_since(mark, line);
+                self.cfg_epoch += 1;
+                let cond_reg = self.compile_cond(cond, cond.span, line)?;
                 self.emit(
                     Instruction::JumpIfTrue {
-                        cond: cond_bool,
+                        cond: cond_reg,
                         target: body_start,
                     },
                     self.line(cond.span),
@@ -1066,25 +1096,22 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 }
                 self.release_temps_since(mark_init, line);
                 let cond_start = self.current_pc();
+                self.cfg_epoch += 1;
                 let mut jmp_exit = None;
                 if !cond.is_empty() {
-                    let mark_c = self.stmt_temps.len();
-                    let mut last_reg = Reg(0);
-                    for expr in cond {
-                        last_reg = self.compile_expr(expr)?;
+                    let last = cond.len() - 1;
+                    if last > 0 {
+                        let mark_c = self.stmt_temps.len();
+                        for expr in &cond[..last] {
+                            self.discard = true;
+                            let _ = self.compile_expr(expr)?;
+                        }
+                        self.release_temps_since(mark_c, line);
                     }
-                    let cond_bool = self.alloc_raw_reg(stmt.span)?;
-                    self.emit(
-                        Instruction::ToBool {
-                            dst: cond_bool,
-                            src: last_reg,
-                        },
-                        line,
-                    );
-                    self.release_temps_since(mark_c, line);
+                    let cond_reg = self.compile_cond(&cond[last], stmt.span, line)?;
                     jmp_exit = Some(self.emit_placeholder(
                         Instruction::JumpIfFalse {
-                            cond: cond_bool,
+                            cond: cond_reg,
                             target: 0,
                         },
                         line,
@@ -1100,6 +1127,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 self.compile_stmt(body)?;
                 let ctx = self.loops.pop().expect("balanced loop stack");
                 let step_start = self.current_pc();
+                self.cfg_epoch += 1;
                 let mark_s = self.stmt_temps.len();
                 for expr in step {
                     self.discard = true;
@@ -1431,8 +1459,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                             r
                         }
                     };
-                    let dst = self.alloc_reg(stmt.span)?;
-                    self.emit(Instruction::AssignVar { dst, slot, src }, line);
+                    self.emit(Instruction::StoreVar { slot, src }, line);
                     self.release_temps_since(mark, line);
                     let after = self.current_pc();
                     self.patch_jump(bind, after);
@@ -1486,7 +1513,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
             }
             StmtKind::Return(expr) => {
                 let src = match expr {
-                    Some(e) => Some(self.compile_expr(e)?),
+                    Some(e) => Some(self.compile_operand(e)?),
                     None => None,
                 };
                 self.emit(Instruction::Return { src }, line);
@@ -1641,6 +1668,50 @@ impl<'p, 's> FnCompiler<'p, 's> {
         self.compile_expr(expr)
     }
 
+    /// Compile an operand that the consumer only reads (never `take_temp`s) and that warns on
+    /// `Undefined` at execution time. Plain variables resolve directly to their slot, avoiding
+    /// `ReadVar` copies and matching PHP's compiled-variable evaluation order (`$i + $i++ == 3`).
+    fn compile_operand(&mut self, expr: &Expr) -> Result<Reg, Diagnostic> {
+        let inner = unwrap_paren(expr);
+        if let ExprKind::Variable(name) = &inner.kind
+            && name != b"GLOBALS"
+        {
+            return self.var_reg(name, inner.span);
+        }
+        self.compile_expr(expr)
+    }
+
+    /// Compile a branch condition and release its temporaries before the branch instruction.
+    fn compile_cond(
+        &mut self,
+        expr: &Expr,
+        span: Span,
+        release_line: u32,
+    ) -> Result<Reg, Diagnostic> {
+        let inner = unwrap_paren(expr);
+        if let ExprKind::Variable(name) = &inner.kind
+            && name != b"GLOBALS"
+        {
+            return self.var_reg(name, inner.span);
+        }
+        let mark = self.stmt_temps.len();
+        let cond_reg = self.compile_expr(expr)?;
+        if self.reg_state(cond_reg) == TempState::Scalar {
+            self.release_temps_since(mark, release_line);
+            return Ok(cond_reg);
+        }
+        let cond_bool = self.alloc_raw_reg(span)?;
+        self.emit(
+            Instruction::ToBool {
+                dst: cond_bool,
+                src: cond_reg,
+            },
+            self.line(expr.span),
+        );
+        self.release_temps_since(mark, release_line);
+        Ok(cond_bool)
+    }
+
     /// `a . b . c …` without recursion on the left operand: such chains can be very long.
     fn compile_binary_chain(&mut self, expr: &Expr) -> Result<Reg, Diagnostic> {
         let mut pending = Vec::new();
@@ -1649,9 +1720,9 @@ impl<'p, 's> FnCompiler<'p, 's> {
             pending.push((*op, rhs, cur.span));
             cur = lhs;
         }
-        let mut acc = self.compile_expr(cur)?;
+        let mut acc = self.compile_operand(cur)?;
         for (op, rhs, span) in pending.into_iter().rev() {
-            let rreg = self.compile_expr(rhs)?;
+            let rreg = self.compile_operand(rhs)?;
             let dst = self.alloc_reg(span)?;
             self.emit(binary_instr(op, dst, acc, rreg), self.line(span));
             acc = dst;
@@ -2510,7 +2581,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     ExprKind::Variable(name) => (self.var_reg(name, target.span)?, false),
                     _ => (self.compile_link(target, quiet)?, true),
                 };
-                let key = self.compile_expr(key)?;
+                let key = self.compile_operand(key)?;
                 let dst = self.alloc_reg(expr.span)?;
                 self.emit(
                     Instruction::ArrayGet {
@@ -2705,7 +2776,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 Ok(dst)
             }
             ExprKind::Unary { op, expr: inner } => {
-                let src = self.compile_expr(inner)?;
+                let src = self.compile_operand(inner)?;
                 let dst = self.alloc_reg(expr.span)?;
                 let instr = match op {
                     UnaryOp::Plus => Instruction::Plus { dst, src },
@@ -2717,7 +2788,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 Ok(dst)
             }
             ExprKind::Cast { kind, expr: inner } => {
-                let src = self.compile_expr(inner)?;
+                let src = self.compile_operand(inner)?;
                 let dst = self.alloc_reg(expr.span)?;
                 let instr = match kind {
                     CastKind::Int => Instruction::CastInt { dst, src },
@@ -2744,9 +2815,18 @@ impl<'p, 's> FnCompiler<'p, 's> {
                         Instruction::DecVar { dst, slot, pre }
                     }
                 };
+                if let Place::Var { slot, .. } = place {
+                    if discard {
+                        self.emit(step(None, slot, pre), line);
+                        return Ok(slot);
+                    }
+                    let dst = self.alloc_reg(expr.span)?;
+                    self.emit(step(Some(dst), slot, pre), line);
+                    return Ok(dst);
+                }
                 let dst = self.alloc_reg(expr.span)?;
                 match place {
-                    Place::Var { slot, .. } => self.emit(step(dst, slot, pre), line),
+                    Place::Var { .. } => unreachable!(),
                     Place::Elem {
                         slot,
                         key_start,
@@ -2775,7 +2855,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     ),
                     _ => {
                         let cur = self.read_place(&place, false, expr.span)?;
-                        self.emit(step(dst, cur, pre), line);
+                        self.emit(step(Some(dst), cur, pre), line);
                         self.write_place(&place, cur, expr.span)?;
                     }
                 }
@@ -2784,11 +2864,11 @@ impl<'p, 's> FnCompiler<'p, 's> {
             ExprKind::Binary { .. } => self.compile_binary_chain(expr),
             ExprKind::Logical { op, lhs, rhs } => {
                 let dst = self.alloc_reg(expr.span)?;
-                let lreg = self.compile_expr(lhs)?;
+                let lreg = self.compile_operand(lhs)?;
                 if *op == LogicalOp::Xor {
                     let lb = self.alloc_reg(lhs.span)?;
                     self.emit(Instruction::ToBool { dst: lb, src: lreg }, line);
-                    let rreg = self.compile_expr(rhs)?;
+                    let rreg = self.compile_operand(rhs)?;
                     let rb = self.alloc_reg(rhs.span)?;
                     self.emit(
                         Instruction::ToBool { dst: rb, src: rreg },
@@ -2822,7 +2902,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     ),
                     LogicalOp::Xor => unreachable!(),
                 };
-                let rreg = self.compile_expr(rhs)?;
+                let rreg = self.compile_operand(rhs)?;
                 self.emit(Instruction::ToBool { dst, src: rreg }, self.line(rhs.span));
                 let end = self.current_pc();
                 self.patch_jump(short_jmp, end);
@@ -3080,27 +3160,51 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 Ok(dst)
             }
             ExprKind::CompoundAssign { op, target, value } => {
-                let place = self.compile_place(target, expr.span)?;
-                let rhs = self.compile_expr(value)?;
-                if let Place::Var { slot, name } = place
-                    && discard
-                    && *op == BinaryOp::Concat
-                {
+                if let LValue::Var(name) = target {
+                    if name == b"this" {
+                        return Err(self.prog.compile_error("Cannot re-assign $this", expr.span));
+                    }
+                    let slot = self.var_reg(name, expr.span)?;
+                    if discard && *op == BinaryOp::Concat {
+                        let rhs = self.compile_expr(value)?;
+                        let name_const = self.prog.add_const(Constant::Bytes(name.clone()));
+                        self.emit(
+                            Instruction::ConcatVar {
+                                slot,
+                                name: name_const,
+                                src: rhs,
+                            },
+                            line,
+                        );
+                        return Ok(rhs);
+                    }
+                    let rhs = self.compile_operand(value)?;
+                    let res = self.alloc_reg(expr.span)?;
+                    self.emit(binary_instr(*op, res, slot, rhs), line);
+                    if discard {
+                        self.emit(Instruction::StoreVar { slot, src: res }, line);
+                        return Ok(res);
+                    }
+                    let dst = self.alloc_reg(expr.span)?;
                     self.emit(
-                        Instruction::ConcatVar {
+                        Instruction::AssignVar {
+                            dst,
                             slot,
-                            name,
-                            src: rhs,
+                            src: res,
                         },
                         line,
                     );
-                    return Ok(rhs);
+                    return Ok(dst);
                 }
+                let place = self.compile_place(target, expr.span)?;
+                let rhs = self.compile_operand(value)?;
                 let cur = self.read_place(&place, false, expr.span)?;
                 let res = self.alloc_reg(expr.span)?;
                 self.emit(binary_instr(*op, res, cur, rhs), line);
                 // The old value must not keep an array shared while the place is written.
-                self.emit(Instruction::UnsetVar { slot: cur }, line);
+                if self.reg_state(cur) == TempState::Owned {
+                    self.emit(Instruction::UnsetVar { slot: cur }, line);
+                }
                 self.write_place(&place, res, expr.span)
             }
             ExprKind::Call {
@@ -3584,7 +3688,254 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 self.prog.source.line_col(span.start),
             )
         })?;
+        self.reg_states.push((TempState::Empty, self.cfg_epoch));
         Ok(Reg(idx))
+    }
+
+    fn reg_state(&self, reg: Reg) -> TempState {
+        self.reg_states
+            .get(reg.0 as usize)
+            .map_or(TempState::Empty, |&(s, _)| s)
+    }
+
+    fn mark_scalar(&mut self, reg: Reg) {
+        if let Some(entry) = self.reg_states.get_mut(reg.0 as usize)
+            && (entry.0 != TempState::Owned || entry.1 == self.cfg_epoch)
+        {
+            *entry = (TempState::Scalar, self.cfg_epoch);
+        }
+    }
+
+    fn mark_owned(&mut self, reg: Reg) {
+        if let Some(entry) = self.reg_states.get_mut(reg.0 as usize) {
+            *entry = (TempState::Owned, self.cfg_epoch);
+        }
+    }
+
+    fn mark_empty(&mut self, reg: Reg) {
+        if let Some(entry) = self.reg_states.get_mut(reg.0 as usize)
+            && (entry.0 != TempState::Owned || entry.1 == self.cfg_epoch)
+        {
+            *entry = (TempState::Empty, self.cfg_epoch);
+        }
+    }
+
+    fn update_reg_states(&mut self, instr: &Instruction) {
+        use Instruction as I;
+        match *instr {
+            I::LoadConst { dst, constant } => {
+                if matches!(
+                    self.prog.constants[constant.0 as usize],
+                    Constant::Null | Constant::Bool(_) | Constant::Int(_) | Constant::Float(_)
+                ) {
+                    self.mark_scalar(dst);
+                } else {
+                    self.mark_owned(dst);
+                }
+            }
+            I::IssetVar { dst, .. }
+            | I::IssetProp { dst, .. }
+            | I::NotNull { dst, .. }
+            | I::EmptyVar { dst, .. }
+            | I::InstanceOf { dst, .. }
+            | I::Sub { dst, .. }
+            | I::Mul { dst, .. }
+            | I::Div { dst, .. }
+            | I::Mod { dst, .. }
+            | I::Pow { dst, .. }
+            | I::BitAnd { dst, .. }
+            | I::BitOr { dst, .. }
+            | I::BitXor { dst, .. }
+            | I::ShiftLeft { dst, .. }
+            | I::ShiftRight { dst, .. }
+            | I::Spaceship { dst, .. }
+            | I::Plus { dst, .. }
+            | I::Neg { dst, .. }
+            | I::Not { dst, .. }
+            | I::BitNot { dst, .. }
+            | I::CastInt { dst, .. }
+            | I::CastFloat { dst, .. }
+            | I::CastBool { dst, .. }
+            | I::ToBool { dst, .. }
+            | I::Eq { dst, .. }
+            | I::Neq { dst, .. }
+            | I::Identical { dst, .. }
+            | I::NotIdentical { dst, .. }
+            | I::Lt { dst, .. }
+            | I::Lte { dst, .. }
+            | I::Gt { dst, .. }
+            | I::Gte { dst, .. } => self.mark_scalar(dst),
+            I::IssetElem {
+                dst,
+                arr,
+                key,
+                take,
+                ..
+            } => {
+                if take {
+                    self.mark_empty(arr);
+                }
+                self.mark_empty(key);
+                self.mark_scalar(dst);
+            }
+            I::UnsetVar { slot } => self.mark_empty(slot),
+            I::StoreVar { src, .. } | I::ConcatVar { src, .. } => self.mark_empty(src),
+            I::ArrayPush { val, .. } => self.mark_empty(val),
+            I::ArrayInitSet { key, val, .. } => {
+                self.mark_empty(key);
+                self.mark_empty(val);
+            }
+            I::ArraySpread { src, .. } => self.mark_empty(src),
+            I::ArrayGet { dst, arr, take, .. } => {
+                if take {
+                    self.mark_empty(arr);
+                }
+                self.mark_owned(dst);
+            }
+            I::ArrayPathAssign {
+                dst,
+                key_start,
+                key_count,
+                val,
+                ..
+            }
+            | I::PropPathAssign {
+                dst,
+                key_start,
+                key_count,
+                val,
+                ..
+            } => {
+                self.mark_empty(val);
+                for i in 0..key_count {
+                    self.mark_empty(Reg(key_start.0 + i));
+                }
+                self.mark_owned(dst);
+            }
+            I::ArrayPathUpdate {
+                dst,
+                key_start,
+                key_count,
+                ..
+            } => {
+                for i in 0..key_count {
+                    self.mark_empty(Reg(key_start.0 + i));
+                }
+                self.mark_owned(dst);
+            }
+            I::ArrayPathUnset {
+                key_start,
+                key_count,
+                ..
+            }
+            | I::SetElemRef {
+                key_start,
+                key_count,
+                ..
+            } => {
+                for i in 0..key_count {
+                    self.mark_empty(Reg(key_start.0 + i));
+                }
+            }
+            I::BindArrayElemRef {
+                dst_slot,
+                key_start,
+                key_count,
+                ..
+            }
+            | I::BindPropElemRef {
+                dst_slot,
+                key_start,
+                key_count,
+                ..
+            } => {
+                for i in 0..key_count {
+                    self.mark_empty(Reg(key_start.0 + i));
+                }
+                self.mark_owned(dst_slot);
+            }
+            I::Move { dst, .. }
+            | I::AssignVar { dst, .. }
+            | I::ReadVar { dst, .. }
+            | I::ReadConst { dst, .. }
+            | I::NewArray { dst }
+            | I::ReadDynVar { dst, .. }
+            | I::Add { dst, .. }
+            | I::Concat { dst, .. }
+            | I::CastString { dst, .. }
+            | I::CastArray { dst, .. }
+            | I::CastObject { dst, .. }
+            | I::MakeClosure { dst, .. }
+            | I::MakeCallable { dst, .. }
+            | I::CallNamed { dst, .. }
+            | I::CallValue { dst, .. }
+            | I::NewObject { dst, .. }
+            | I::CloneObj { dst, .. }
+            | I::PropGet { dst, .. }
+            | I::PropSet { dst, .. }
+            | I::PropUpdate { dst, .. }
+            | I::CallMethod { dst, .. }
+            | I::CallStaticMethod { dst, .. }
+            | I::StaticPropGet { dst, .. }
+            | I::StaticPropSet { dst, .. }
+            | I::ClassConstGet { dst, .. }
+            | I::Yield { dst, .. }
+            | I::IncludeFile { dst, .. } => self.mark_owned(dst),
+            I::IncVar { dst: Some(dst), .. } | I::DecVar { dst: Some(dst), .. } => {
+                self.mark_owned(dst);
+            }
+            I::IncVar { dst: None, .. } | I::DecVar { dst: None, .. } => {}
+            I::BindVarRef { dst_slot, .. }
+            | I::BindPropRef { dst_slot, .. }
+            | I::BindStaticRef { dst_slot, .. }
+            | I::BindDynVar { dst_slot, .. }
+            | I::BindGlobal { slot: dst_slot, .. } => self.mark_owned(dst_slot),
+            I::BindStatic { slot, .. } => {
+                self.mark_owned(slot);
+                self.cfg_epoch += 1;
+            }
+            I::ForeachNext {
+                key_slot, val_slot, ..
+            } => {
+                if let Some(ks) = key_slot {
+                    self.mark_owned(ks);
+                }
+                self.mark_owned(val_slot);
+                self.cfg_epoch += 1;
+            }
+            I::Jump { .. }
+            | I::JumpFinally { .. }
+            | I::JumpIfFalse { .. }
+            | I::JumpIfTrue { .. }
+            | I::InitParam { .. }
+            | I::JumpIfRefArg { .. }
+            | I::EnterFinally
+            | I::EndFinally => {
+                self.cfg_epoch += 1;
+            }
+            I::ArrayPushRef { .. }
+            | I::SetPropRef { .. }
+            | I::SetStaticRef { .. }
+            | I::SetDynVarRef { .. }
+            | I::UnsetDynVar { .. }
+            | I::ForeachBegin { .. }
+            | I::ForeachEnd
+            | I::DefineConst { .. }
+            | I::DeclareFunction { .. }
+            | I::DeclareAnonClass { .. }
+            | I::DeclareClass { .. }
+            | I::MatchError { .. }
+            | I::AssignProps { .. }
+            | I::PropUnset { .. }
+            | I::PropPathUnset { .. }
+            | I::Throw { .. }
+            | I::Return { .. }
+            | I::Echo { .. }
+            | I::Exit { .. }
+            | I::PushSuppress
+            | I::PopSuppress
+            | I::Halt => {}
+        }
     }
 
     fn alloc_reg(&mut self, span: Span) -> Result<Reg, Diagnostic> {
@@ -3602,7 +3953,9 @@ impl<'p, 's> FnCompiler<'p, 's> {
         let mut seen = HashSet::new();
         temps.retain(|reg| seen.insert(reg.0));
         for reg in temps {
-            self.emit(Instruction::UnsetVar { slot: reg }, line);
+            if self.reg_state(reg) == TempState::Owned {
+                self.emit(Instruction::UnsetVar { slot: reg }, line);
+            }
             if !self.free_temps.contains(&reg) {
                 self.free_temps.push(reg);
             }
@@ -3624,6 +3977,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
     }
 
     fn emit(&mut self, instr: Instruction, line: u32) {
+        self.update_reg_states(&instr);
         self.instructions.push(instr);
         self.line_map.push(line);
     }
@@ -3635,6 +3989,7 @@ impl<'p, 's> FnCompiler<'p, 's> {
     }
 
     fn patch_jump(&mut self, idx: usize, target: u32) {
+        self.cfg_epoch += 1;
         match &mut self.instructions[idx] {
             Instruction::Jump { target: t }
             | Instruction::JumpFinally { target: t, .. }

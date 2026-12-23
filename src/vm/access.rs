@@ -147,9 +147,14 @@ impl Vm {
     }
 
     /// Owned key operands of a path.
-    pub(crate) fn take_keys(&mut self, frames: &[CallFrame], start: Reg, count: u32) -> Vec<Value> {
+    pub(crate) fn take_keys(
+        &mut self,
+        frames: &mut [CallFrame],
+        start: Reg,
+        count: u32,
+    ) -> Vec<Value> {
         (0..count)
-            .map(|i| self.read_deref(frames, Reg(start.0 + i)))
+            .map(|i| self.take_temp(frames, Reg(start.0 + i)))
             .collect()
     }
 
@@ -1303,17 +1308,19 @@ impl Vm {
         def: &RuntimePropDef,
         verb: &str,
     ) -> Res<()> {
-        let class = lossy(&def.owner_class).into_owned();
-        let name = lossy(&def.name).into_owned();
-        let initialized = self
-            .heap
-            .object(oid)
-            .props
-            .get(&def.key)
-            .is_some_and(|v| !matches!(self.heap.deref_value(v), Value::Undefined));
-        if def.is_readonly && initialized && !self.is_cloning(frames, oid) {
-            let msg = format!("Cannot {verb} readonly property {class}::${name}");
-            return Err(self.error(frames, msg));
+        if def.is_readonly {
+            let initialized = self
+                .heap
+                .object(oid)
+                .props
+                .get(&def.key)
+                .is_some_and(|v| !matches!(self.heap.deref_value(v), Value::Undefined));
+            if initialized && !self.is_cloning(frames, oid) {
+                let class = lossy(&def.owner_class);
+                let name = lossy(&def.name);
+                let msg = format!("Cannot {verb} readonly property {class}::${name}");
+                return Err(self.error(frames, msg));
+            }
         }
         let set = match def.set_visibility {
             Some(v) => v,
@@ -1323,6 +1330,8 @@ impl Vm {
         if self.can_access(frames, &def.owner_class, set) {
             return Ok(());
         }
+        let class = lossy(&def.owner_class);
+        let name = lossy(&def.name);
         let readonly = if def.is_readonly { " readonly" } else { "" };
         let msg = format!(
             "Cannot {verb} {}(set){readonly} property {class}::${name} from {}",
