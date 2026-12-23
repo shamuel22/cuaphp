@@ -6,7 +6,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 
-use crate::ext_fs::{Backend, Stream, change, describe, permitted, with_stream};
+use crate::ext_fs::{Backend, Stream, change, describe, find, permitted, with_stream};
 use crate::ext_string::{csv_array, csv_options, csv_record};
 use crate::heap::{ArrayKey, PhpArray};
 use crate::native::{Call, NativeDecl, NativeResult, array_value, string};
@@ -36,34 +36,39 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
     ("filetype(string $filename)", filetype),
     ("is_executable(string $filename)", |vm, c| {
         let p = c.text(0);
-        let ok = !p.is_empty() && permitted(vm, c, &p, false);
-        Ok(Value::Bool(ok && fs::metadata(&p).is_ok_and(|m| m.mode() & 0o111 != 0)))
+        let ok = !p.is_empty()
+            && matches!(find(vm, c, &p), Ok(Some(f)) if fs::metadata(&f).is_ok_and(|m| m.mode() & 0o111 != 0));
+        Ok(Value::Bool(ok))
     }),
     ("clearstatcache(bool $clear_realpath_cache = false, string $filename = \"\")", |_, _| Ok(Value::Null)),
     ("chmod(string $filename, int $permissions)", |vm, c| {
         let (p, mode) = (c.text(0), c.int(1, 0) as u32 & 0o7777);
-        change(vm, c, &[&p], || fs::set_permissions(&p, fs::Permissions::from_mode(mode)))
+        let found = vm.caps.object(Path::new(&p), true);
+        let changed = found.and_then(|f| fs::set_permissions(&f, fs::Permissions::from_mode(mode)));
+        change(vm, c, &[&p], changed)
     }),
     ("symlink(string $target, string $link)", |vm, c| {
         let (target, link) = (c.text(0), c.text(1));
-        if !permitted(vm, c, &target, false) {
+        // A relative target starts from the directory of the link.
+        let from = Path::new(&link).parent().unwrap_or(Path::new("")).join(&target);
+        if !permitted(vm, c, &from.to_string_lossy(), false) {
             return Ok(Value::Bool(false));
         }
-        plain_change(vm, c, &link, || std::os::unix::fs::symlink(&target, &link))
+        let at = vm.caps.entry(Path::new(&link), true);
+        plain_change(vm, c, at.and_then(|at| std::os::unix::fs::symlink(&target, &at)))
     }),
     ("link(string $target, string $link)", |vm, c| {
         let (target, link) = (c.text(0), c.text(1));
-        if !permitted(vm, c, &target, true) {
-            return Ok(Value::Bool(false));
-        }
-        plain_change(vm, c, &link, || fs::hard_link(&target, &link))
+        let at = |path: &str| vm.caps.entry(Path::new(path), true);
+        let linked = at(&target).and_then(|old| fs::hard_link(&old, at(&link)?));
+        plain_change(vm, c, linked)
     }),
     ("readlink(string $path)", |vm, c| {
         let p = c.text(0);
         if !permitted(vm, c, &p, false) {
             return Ok(Value::Bool(false));
         }
-        Ok(match fs::read_link(&p) {
+        Ok(match vm.caps.entry(Path::new(&p), false).and_then(fs::read_link) {
             Ok(to) => Value::Bytes(to.into_os_string().into_vec()),
             Err(e) => {
                 c.warn(vm, describe(&e));
@@ -121,16 +126,7 @@ fn not_a_directory(vm: &mut Vm, c: &Call) -> NativeResult {
 }
 
 /// `change` for functions whose warnings do not name the path.
-fn plain_change(
-    vm: &mut Vm,
-    c: &mut Call,
-    path: &str,
-    op: impl FnOnce() -> io::Result<()>,
-) -> NativeResult {
-    let result = vm
-        .caps
-        .check_path(Path::new(path), true)
-        .and_then(|()| op());
+fn plain_change(vm: &mut Vm, c: &mut Call, result: io::Result<()>) -> NativeResult {
     if let Err(e) = &result {
         c.warn(vm, describe(e));
     }
@@ -174,18 +170,20 @@ fn stat_fields(vm: &mut Vm, fields: [i64; 13]) -> Value {
 /// Metadata of the file argument 0 names, with PHP's warning if there is none.
 fn metadata(vm: &mut Vm, c: &mut Call, follow: bool) -> Option<fs::Metadata> {
     let path = c.text(0);
-    if path.is_empty() || !permitted(vm, c, &path, false) {
+    if path.is_empty() {
         return None;
     }
+    let target = find(vm, c, &path).ok()?;
     let (found, how) = if follow {
-        (fs::metadata(&path), "stat")
+        (target.and_then(|f| fs::metadata(&f).ok()), "stat")
     } else {
-        (fs::symlink_metadata(&path), "Lstat")
+        let entry = vm.caps.entry(Path::new(&path), false);
+        (entry.and_then(fs::symlink_metadata).ok(), "Lstat")
     };
-    if found.is_err() {
+    if found.is_none() {
         c.warn(vm, format!("{how} failed for {path}"));
     }
-    found.ok()
+    found
 }
 
 fn stat(vm: &mut Vm, c: &mut Call, follow: bool) -> NativeResult {
@@ -222,8 +220,8 @@ fn opendir(vm: &mut Vm, c: &mut Call) -> NativeResult {
     if dir.is_empty() {
         return Err(c.throw(vm, b"ValueError", "Path must not be empty"));
     }
-    let listing = vm.caps.check_path(Path::new(&dir), false);
-    match listing.and_then(|()| fs::read_dir(&dir)) {
+    let found = vm.caps.object(Path::new(&dir), false);
+    match found.and_then(|f| fs::read_dir(&f)) {
         Ok(entries) => {
             let mut names = vec![b".".to_vec(), b"..".to_vec()];
             names.extend(entries.flatten().map(|e| e.file_name().into_vec()));
@@ -384,16 +382,16 @@ fn glob(vm: &mut Vm, c: &mut Call) -> NativeResult {
                 }
                 let dir: &[u8] = if base.is_empty() { b"." } else { &base };
                 let dir = Path::new(std::ffi::OsStr::from_bytes(dir));
-                if vm.caps.check_path(dir, false).is_err() {
+                let Ok(listed) = vm.caps.object(dir, false) else {
                     continue;
-                }
+                };
                 let how = FNM_PERIOD
                     | if flags & NOESCAPE != 0 {
                         FNM_NOESCAPE
                     } else {
                         0
                     };
-                let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+                let entries = fs::read_dir(&listed).into_iter().flatten().flatten();
                 let mut names: Vec<_> = entries.map(|e| e.file_name().into_vec()).collect();
                 if part.first() == Some(&b'.') {
                     names.extend([b".".to_vec(), b"..".to_vec()]);

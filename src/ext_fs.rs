@@ -5,7 +5,7 @@ use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use crate::capability::WriteMode;
+use crate::capability::{Checked, WriteMode};
 use crate::heap::{ArrayKey, PhpArray};
 use crate::native::{Call, Fail, NativeDecl, NativeResult, array_value, string};
 use crate::value::Value;
@@ -929,22 +929,37 @@ pub(crate) fn permitted(vm: &mut Vm, c: &mut Call, path: &str, write: bool) -> b
     }
 }
 
+/// The file a path leads to, for reading its metadata. `None` if it is missing. Warns and fails
+/// when the profile denies it.
+pub(crate) fn find(vm: &mut Vm, c: &mut Call, path: &str) -> Result<Option<Checked>, Refused> {
+    match vm.caps.object(Path::new(path), false) {
+        Ok(found) => Ok(Some(found)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => {
+            c.warn(vm, describe(&e));
+            Err(Refused)
+        }
+    }
+}
+
+/// The profile denied access, and the script has been told.
+pub(crate) struct Refused;
+
 fn stat_bool(vm: &mut Vm, c: &mut Call, test: impl Fn(&fs::Metadata) -> bool) -> NativeResult {
     let path = c.text(0);
     let ok = !path.is_empty()
-        && permitted(vm, c, &path, false)
-        && fs::metadata(&path).is_ok_and(|m| test(&m));
+        && matches!(find(vm, c, &path), Ok(Some(f)) if fs::metadata(&f).is_ok_and(|m| test(&m)));
     Ok(Value::Bool(ok))
 }
 
 fn stat_int(vm: &mut Vm, c: &mut Call, get: impl Fn(&fs::Metadata) -> i64) -> NativeResult {
     let path = c.text(0);
-    if !permitted(vm, c, &path, false) {
+    let Ok(found) = find(vm, c, &path) else {
         return Ok(Value::Bool(false));
-    }
-    match fs::metadata(&path) {
-        Ok(m) => Ok(Value::Int(get(&m))),
-        Err(_) => {
+    };
+    match found.and_then(|f| fs::metadata(&f).ok()) {
+        Some(m) => Ok(Value::Int(get(&m))),
+        None => {
             c.warn(vm, format!("stat failed for {path}"));
             Ok(Value::Bool(false))
         }
@@ -953,45 +968,46 @@ fn stat_int(vm: &mut Vm, c: &mut Call, get: impl Fn(&fs::Metadata) -> i64) -> Na
 
 fn is_link(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let path = c.text(0);
-    let ok =
-        permitted(vm, c, &path, false) && fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink());
+    let ok = permitted(vm, c, &path, false)
+        && vm
+            .caps
+            .entry(Path::new(&path), false)
+            .and_then(fs::symlink_metadata)
+            .is_ok_and(|m| m.is_symlink());
     Ok(Value::Bool(ok))
 }
 
 fn is_readable(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let path = c.text(0);
-    let ok = permitted(vm, c, &path, false)
-        && (File::open(&path).is_ok() || fs::read_dir(&path).is_ok());
+    let ok = matches!(find(vm, c, &path),
+        Ok(Some(f)) if File::open(&f).is_ok() || fs::read_dir(&f).is_ok());
     Ok(Value::Bool(ok))
 }
 
 fn is_writable(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let path = c.text(0);
-    if vm.caps.check_path(Path::new(&path), true).is_err() {
+    let Ok(found) = vm.caps.object(Path::new(&path), true) else {
         return Ok(Value::Bool(false));
-    }
-    let Ok(meta) = fs::metadata(&path) else {
+    };
+    let Ok(meta) = fs::metadata(&found) else {
         return Ok(Value::Bool(false));
     };
     let ok = if meta.is_dir() {
-        phpx_os::may_write(Path::new(&path))
+        phpx_os::may_write(found.as_ref())
     } else {
-        fs::OpenOptions::new().write(true).open(&path).is_ok()
+        fs::OpenOptions::new().write(true).open(&found).is_ok()
     };
     Ok(Value::Bool(ok))
 }
 
-/// Run a filesystem change, warning `func(path): reason` on failure.
+/// Report a filesystem change, warning `func(path): reason` on failure.
 pub(crate) fn change(
     vm: &mut Vm,
     c: &mut Call,
     paths: &[&str],
-    op: impl FnOnce() -> io::Result<()>,
+    result: io::Result<()>,
 ) -> NativeResult {
-    let checked = paths
-        .iter()
-        .try_for_each(|p| vm.caps.check_path(Path::new(p), true));
-    match checked.and_then(|()| op()) {
+    match result {
         Ok(()) => Ok(Value::Bool(true)),
         Err(e) => {
             let msg = if c.name == "mkdir" {
@@ -1007,18 +1023,16 @@ pub(crate) fn change(
 
 fn unlink(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let p = c.text(0);
-    // The link itself is removed, so its directory is what must be writable.
-    if vm.caps.is_restricted() && fs::symlink_metadata(&p).is_ok_and(|m| m.is_symlink()) {
-        let parent = Path::new(&p).parent().map(|d| d.display().to_string());
-        let parent = parent.filter(|d| !d.is_empty()).unwrap_or(".".into());
-        return change(vm, c, &[&parent], || fs::remove_file(&p));
-    }
-    change(vm, c, &[&p], || fs::remove_file(&p))
+    let removed = vm.caps.entry(Path::new(&p), true);
+    let removed = removed.and_then(|at| fs::remove_file(&at));
+    change(vm, c, &[&p], removed)
 }
 
 fn rename(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let (from, to) = (c.text(0), c.text(1));
-    change(vm, c, &[&from, &to], || fs::rename(&from, &to))
+    let at = |path: &str| vm.caps.entry(Path::new(path), true);
+    let renamed = at(&from).and_then(|old| fs::rename(&old, at(&to)?));
+    change(vm, c, &[&from, &to], renamed)
 }
 
 fn copy(vm: &mut Vm, c: &mut Call) -> NativeResult {
@@ -1039,28 +1053,26 @@ fn copy(vm: &mut Vm, c: &mut Call) -> NativeResult {
 }
 
 fn mkdir(vm: &mut Vm, c: &mut Call) -> NativeResult {
-    use std::os::unix::fs::DirBuilderExt;
     let p = c.text(0);
-    let mut b = fs::DirBuilder::new();
-    b.mode((c.int(1, 0o777) & 0o7777) as u32);
+    let mode = (c.int(1, 0o777) & 0o7777) as u32;
     // Rust treats an existing directory as success when recursive; PHP does not.
     let recursive = c.boolean(2, false) && !Path::new(&p).exists();
-    b.recursive(recursive);
-    change(vm, c, &[&p], || b.create(&p))
+    let created = vm.caps.create_dir(Path::new(&p), mode, recursive);
+    change(vm, c, &[&p], created)
 }
 
 fn rmdir(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let p = c.text(0);
-    change(vm, c, &[&p], || fs::remove_dir(&p))
+    let removed = vm.caps.entry(Path::new(&p), true);
+    let removed = removed.and_then(|at| fs::remove_dir(&at));
+    change(vm, c, &[&p], removed)
 }
 
 fn touch(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let p = c.text(0);
-    let caps = std::sync::Arc::clone(&vm.caps);
-    change(vm, c, &[&p], || {
-        caps.open_write(Path::new(&p), WriteMode::Append, false)?
-            .set_modified(std::time::SystemTime::now())
-    })
+    let file = vm.caps.open_write(Path::new(&p), WriteMode::Append, false);
+    let touched = file.and_then(|f| f.set_modified(std::time::SystemTime::now()));
+    change(vm, c, &[&p], touched)
 }
 
 fn tempnam(vm: &mut Vm, c: &mut Call) -> NativeResult {
@@ -1095,8 +1107,8 @@ fn scandir(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let dir = c.text(0);
     let listing = vm
         .caps
-        .check_path(Path::new(&dir), false)
-        .and_then(|()| fs::read_dir(&dir));
+        .object(Path::new(&dir), false)
+        .and_then(|found| fs::read_dir(&found));
     match listing {
         Ok(rd) => {
             let mut names = vec![b".".to_vec(), b"..".to_vec()];
@@ -1126,8 +1138,9 @@ fn scandir(vm: &mut Vm, c: &mut Call) -> NativeResult {
 fn realpath(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let p = c.text(0);
     let p = if p.is_empty() { ".".to_string() } else { p };
-    if !permitted(vm, c, &p, false) {
+    let Ok(Some(found)) = find(vm, c, &p) else {
         return Ok(Value::Bool(false));
-    }
-    Ok(fs::canonicalize(p).map_or(Value::Bool(false), |c| string(c.display().to_string())))
+    };
+    let real = found.real_path();
+    Ok(real.map_or(Value::Bool(false), |r| string(r.display().to_string())))
 }

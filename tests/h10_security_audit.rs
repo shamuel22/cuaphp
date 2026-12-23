@@ -197,3 +197,33 @@ fn ambiguous_request_lines_are_refused() {
     assert!(send("GET /?q=%C3%A9%20a HTTP/1.1").ends_with("index:\u{e9} a"));
     server.stop();
 }
+
+/// The restricted profile lets scripts use their directory normally and refuses every way out of
+/// it, by name, through a link, or with `..`. That a path cannot be exchanged between the check
+/// and its use is tested in `src/capability.rs`.
+#[test]
+fn restricted_file_functions_stay_in_their_directory() {
+    let dir = TempDir::new("files");
+    let base = fs::canonicalize(&dir.0).unwrap();
+    let (rw, out) = (base.join("rw"), base.join("out"));
+    fs::create_dir(&rw).unwrap();
+    fs::create_dir_all(out.join("empty")).unwrap();
+    fs::write(out.join("keep"), "keep").unwrap();
+    std::os::unix::fs::symlink(&out, rw.join("out")).unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/restricted");
+    let run = Command::new(env!("CARGO_BIN_EXE_phpx"))
+        .arg("--profile=restricted")
+        .arg(format!("--allow-write={}", rw.display()))
+        .arg(fixtures.join("files.php"))
+        .args([&rw, &out])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let expected = fs::read_to_string(fixtures.join("files.out")).unwrap();
+    for (want, got) in expected.lines().zip(stdout.lines()) {
+        assert_eq!(want, got);
+    }
+    assert_eq!(expected.lines().count(), stdout.lines().count());
+    assert_eq!(names(&out), ["empty", "keep"]);
+    assert_eq!(fs::read(out.join("keep")).unwrap(), b"keep");
+}

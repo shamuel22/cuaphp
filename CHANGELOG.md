@@ -8,6 +8,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 - In the restricted profile, `--preload`, `--bootstrap`, and `--router` make only the named file readable. They used to open its whole directory to every script, without saying so. **If such a file includes others outside the document root, list them with `--allow-read`.**
+- In the restricted profile, file functions act on the file or directory that was checked, which PHPX now holds open. They used to resolve the path a second time, so that a link exchanged in between could lead outside the allowlist. SQLite databases are opened by their resolved path, without following links, and the file that was opened is checked.
+
+### Fixed
+- In the restricted profile, `symlink()` resolves a relative target from the directory of the link, as the operating system does.
 
 ## [0.1.0-rc.2] - 2026-12-23
 

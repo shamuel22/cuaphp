@@ -26,6 +26,8 @@ const SQLITE_CONSTRAINT: c_int = 19;
 
 const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
+/// Fail if any part of the path is a symbolic link.
+const SQLITE_OPEN_NOFOLLOW: c_int = 0x0100_0000;
 
 const SQLITE_LIMIT_ATTACHED: c_int = 7;
 
@@ -190,6 +192,15 @@ unsafe extern "C" fn authorize(
 impl SqliteConnection {
     /// Open a SQLite database file or `:memory:`.
     pub fn open(path: &str) -> Result<Self, SqliteError> {
+        Self::open_with(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
+    }
+
+    /// Open an existing database by its canonical path, without following links.
+    pub fn open_real(path: &str) -> Result<Self, SqliteError> {
+        Self::open_with(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW)
+    }
+
+    fn open_with(path: &str, flags: c_int) -> Result<Self, SqliteError> {
         let c_path = CString::new(path).map_err(|_| SqliteError {
             sqlstate: "HY000".to_string(),
             code: 21,
@@ -197,14 +208,7 @@ impl SqliteConnection {
         })?;
         let mut db: *mut sqlite3 = ptr::null_mut();
         // SAFETY: `c_path` is a valid NUL-terminated C string; `db` is a valid out-pointer.
-        let rc = unsafe {
-            sqlite3_open_v2(
-                c_path.as_ptr(),
-                &mut db,
-                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
-                ptr::null(),
-            )
-        };
+        let rc = unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut db, flags, ptr::null()) };
         if rc != SQLITE_OK {
             let msg = if !db.is_null() {
                 // SAFETY: `db` is not null: SQLite returns a handle even for a failed open.
