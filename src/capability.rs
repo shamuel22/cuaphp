@@ -393,10 +393,13 @@ impl Capabilities {
         let meta = fs::metadata(&found)?;
         let before = open_files()?;
         let opened = open(real)?;
-        let foreign = open_files()?
-            .into_iter()
-            .any(|f| !before.contains(&f) && (f.1, f.2) != (meta.dev(), meta.ino()));
-        if foreign {
+        // Other threads may open files too, and a library may use a descriptor it already has. What
+        // must not happen is that it opened something, and not this file.
+        let new = open_files()?.into_iter().filter(|f| !before.contains(f));
+        let mut same = new
+            .map(|f| (f.1, f.2) == (meta.dev(), meta.ino()))
+            .peekable();
+        if same.peek().is_some() && !same.any(|same| same) {
             return Err(refused(path, true).into());
         }
         Ok(opened)
@@ -466,6 +469,7 @@ mod tests {
         }
         fs::write(base.join("ro/a.txt"), "a").unwrap();
         fs::write(base.join("secret/s.txt"), "s").unwrap();
+        fs::write(base.join("noise"), "").unwrap();
         let caps = Capabilities::restricted(
             &[base.join("ro")],
             &[base.join("rw")],
@@ -571,6 +575,13 @@ mod tests {
         assert!(caps.open_elsewhere(&other, open).is_err());
         assert!(caps.open_elsewhere(&base.join("secret/new"), open).is_err());
         assert!(!base.join("secret/new").exists());
+        // Files that other threads open meanwhile are not the library's.
+        let mut noise = Vec::new();
+        let noisy = caps.open_elsewhere(&path, |p| {
+            noise.push(open(&base.join("noise")));
+            open(p)
+        });
+        noisy.unwrap();
         fs::remove_dir_all(base).unwrap();
     }
 
