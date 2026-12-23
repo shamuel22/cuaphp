@@ -498,6 +498,11 @@ fn time_limits_apply_within_built_in_functions() {
         "preg_match('/[ab]{1,50000}[bc]/', str_repeat('a', 1000000));".to_string(),
         "preg_split('/(*UTF)(?:x|[ab]{1,50000})[bc]/', str_repeat('a', 1000000));".to_string(),
         "strtr(str_repeat('a', 1000000), ['b' => 1, str_repeat('b', 500000) => 2]);".to_string(),
+        "$x = str_repeat('x', 8000000); $a = []; for ($i = 0; $i < 100000; $i++) $a[] = &$x; in_array($x . 'y', $a) || in_array(substr($x, 1) . 'y', $a, true);".to_string(),
+        "$x = str_repeat('x', 8000000); $a = []; for ($i = 0; $i < 100000; $i++) $a[] = &$x; sort($a);".to_string(),
+        "$x = str_repeat('x', 8000000); $a = []; for ($i = 0; $i < 100000; $i++) $a[] = &$x; array_unique($a);".to_string(),
+        "$x = str_repeat('a', 2000000); similar_text($x . 'b', $x . 'c'); similar_text($x, str_repeat('b', 2000000));".to_string(),
+        "levenshtein(str_repeat('a', 2000000), str_repeat('b', 2000000));".to_string(),
         format!("{shared} $x == $y;"),
         format!("{shared} $x <=> $y;"),
         format!("{shared} $x === $y;"),
@@ -654,5 +659,89 @@ fn restricted_scripts_cannot_lift_their_limits() {
         );
         assert!(text.ends_with("bye"), "{text}");
         assert!(time < Duration::from_secs(15), "{time:?}");
+    }
+}
+
+/// The interactions between components, which the reviews of single files did not see.
+#[test]
+fn replacing_text_takes_linear_time() {
+    // With a comparison at every place, each of these takes more than ten minutes.
+    let out = run(r#"
+        ini_set('memory_limit', '1G');
+        $n = 4000000; $text = str_repeat('a', 2 * $n);
+        foreach (['str_replace', 'str_ireplace'] as $f) {
+            echo strlen($f(str_repeat('a', $n - 1) . 'b', 'x', $text)), ' ';
+            echo $f(['Ab', 'b'], ['b', '-'], 'AbabABxb', $n1), $n1, ' ';
+            echo json_encode($f('aa', 'a', ['k' => 'aaaaa', 'aA'], $n2)), $n2, ' ';
+        }"#);
+    let same = r#"8000000 -a-ABx-4 {"k":"aaa","0":"aA"}2 "#;
+    let folded = r#"8000000 ---x-7 {"k":"aaa","0":"a"}3 "#;
+    assert_eq!(out, [same, folded].concat());
+}
+
+/// `fprintf()` gave its first argument away without counting it, so that it was freed twice.
+#[test]
+fn a_wrong_stream_argument_is_not_freed_twice() {
+    let out = run(r#"
+        foreach (['fprintf', 'vfprintf'] as $f) {
+            $stream = [1]; $other = [$stream];
+            try { $f($stream, 'x', []); } catch (TypeError) { echo 'error '; }
+            $new = [2]; $more = [3];
+            echo json_encode([$stream, $other, $new, $more]), ' ';
+        }"#);
+    assert_eq!(out, "error [[1],[[1]],[2],[3]] ".repeat(2));
+}
+
+/// Programs put search terms of their users into patterns. The compiled ones take memory that no
+/// limit of a request counts.
+#[test]
+fn compiled_patterns_kept_for_later_take_little_memory() {
+    let (out, _) = attempt(
+        &[],
+        r#"
+        $size = function () {
+            preg_match('/VmRSS:\s+(\d+)/', file_get_contents('/proc/self/status'), $m);
+            return $m[1] >> 10;
+        };
+        $before = $size();
+        for ($i = 0; $i < 1000; $i++) preg_match('/' . str_repeat('ab', 14000) . $i . '/i', 'text');
+        $grown = $size() - $before;
+        echo $grown < 50 ? 'bounded' : "$grown MiB";"#,
+    );
+    assert_eq!(out, "bounded");
+}
+
+/// F-1606fca679, and what came of it: with the time over for one part of the engine and not for
+/// another, comparisons were cut short and reported as too deep.
+#[test]
+fn a_snapshot_keeps_the_time_limit_of_its_bootstrap_file() {
+    let dir = TempDir::new("snapshot-limit");
+    fs::write(
+        dir.0.join("boot.php"),
+        "<?php set_time_limit(1); $ready = 1;",
+    )
+    .unwrap();
+    let main = "<?php
+        echo $ready, ini_get('max_execution_time');
+        $a = array_fill(0, 20000, [1, 2]); $b = $a; $b[19999] = [1, 3];
+        while (true) if ($a == $b) echo 'wrong';";
+    fs::write(dir.0.join("main.php"), main).unwrap();
+    for options in [
+        &["--bootstrap=boot.php"][..],
+        &["--bootstrap=boot.php", "--snapshot"],
+    ] {
+        let started = std::time::Instant::now();
+        let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+            .current_dir(&dir.0)
+            .args(["-d", "display_errors=1", "--max-wall-time=20"])
+            .args(options)
+            .arg("main.php")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.starts_with("11"), "{options:?}: {text}");
+        let limit = "Maximum execution time of 1 second exceeded";
+        assert!(text.contains(limit), "{options:?}: {text}");
+        assert!(started.elapsed() < Duration::from_secs(15), "{options:?}");
     }
 }

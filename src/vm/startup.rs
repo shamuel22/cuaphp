@@ -980,7 +980,10 @@ impl Vm {
         copy.raw_request_body = std::mem::take(&mut self.raw_request_body);
         copy.http = std::mem::take(&mut self.http);
         std::mem::swap(&mut copy.meter, &mut self.meter);
-        copy.meter.set_memory_limit(copy.budget.memory_limit);
+        // The limits are settings of the program. Making the copy has announced the deadlines of its
+        // own meter, which is not the one in use now.
+        copy.update_memory_limit();
+        copy.update_time_limit();
         *self = copy;
     }
 

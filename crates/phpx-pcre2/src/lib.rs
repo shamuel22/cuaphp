@@ -38,6 +38,7 @@ const INFO_CAPTURECOUNT: u32 = 4;
 const INFO_NAMECOUNT: u32 = 17;
 const INFO_NAMEENTRYSIZE: u32 = 18;
 const INFO_NAMETABLE: u32 = 19;
+const INFO_SIZE: u32 = 22;
 
 const ERROR_NOMATCH: c_int = -1;
 const ERROR_BADUTFOFFSET: c_int = -36;
@@ -213,6 +214,14 @@ impl Regex {
         // SAFETY: `self.code` is live and the result of these items is a `uint32_t`.
         unsafe { pcre2_pattern_info_8(self.code, item, (&raw mut value).cast::<c_void>()) };
         value as usize
+    }
+
+    /// Bytes PCRE2 has allocated for the compiled pattern.
+    pub fn size(&self) -> usize {
+        let mut value: usize = 0;
+        // SAFETY: `self.code` is live and the result of this item is a `size_t`.
+        unsafe { pcre2_pattern_info_8(self.code, INFO_SIZE, (&raw mut value).cast::<c_void>()) };
+        value
     }
 
     /// Number of groups, counting the whole match.
@@ -420,6 +429,8 @@ mod tests {
 
     #[test]
     fn utf8_is_checked_wherever_a_search_starts() {
+        let long = Regex::new(&b"abc".repeat(5000), 0).unwrap();
+        assert!((15_000..100_000).contains(&long.size()), "{}", long.size());
         let re = Regex::new(b".", UTF).unwrap();
         let mut s = search(&re, "aé€".as_bytes());
         assert_eq!(s.find(3, false), Ok(true));

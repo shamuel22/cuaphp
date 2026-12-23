@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use crate::budget::ELEMENT;
+use crate::budget::{ELEMENT, WORK_INTERVAL};
 use crate::ext_array::natural_cmp;
 use crate::heap::{ArrayKey, PhpArray};
 use crate::html_entities::HTML401;
@@ -146,39 +146,22 @@ fn texts(vm: &mut Vm, c: &mut Call, i: usize) -> Result<Vec<Vec<u8>>, Fail> {
 
 /// Replace every occurrence of `needle`, adding to `count`.
 fn replace_all(text: Vec<u8>, needle: &[u8], with: &[u8], fold: bool, count: &mut i64) -> Vec<u8> {
-    let Some(&first) = needle.first() else {
-        return text;
-    };
-    if needle.len() > text.len() {
+    if needle.is_empty() || needle.len() > text.len() {
         return text;
     }
-    let other = if fold {
-        first.to_ascii_uppercase() ^ first.to_ascii_lowercase() ^ first
-    } else {
-        first
-    };
+    // Where to search, if that is not the text itself.
+    let folded = fold.then(|| (text.to_ascii_lowercase(), needle.to_ascii_lowercase()));
+    let (hay, needle) = folded
+        .as_ref()
+        .map_or((&text[..], needle), |(hay, needle)| (hay, needle));
     let mut out: Option<Vec<u8>> = None;
-    let (mut copied, mut at) = (0, 0);
-    let last = text.len() - needle.len();
-    while at <= last {
-        let Some(skip) = text[at..=last]
-            .iter()
-            .position(|&b| b == first || b == other)
-        else {
-            break;
-        };
-        at += skip;
-        let candidate = &text[at..at + needle.len()];
-        if candidate == needle || (fold && candidate.eq_ignore_ascii_case(needle)) {
-            let out = out.get_or_insert_with(|| Vec::with_capacity(text.len()));
-            out.extend_from_slice(&text[copied..at]);
-            out.extend_from_slice(with);
-            *count += 1;
-            at += needle.len();
-            copied = at;
-        } else {
-            at += 1;
-        }
+    let mut copied = 0;
+    while let Some(skip) = find(&hay[copied..], needle) {
+        let out = out.get_or_insert_with(|| Vec::with_capacity(text.len()));
+        out.extend_from_slice(&text[copied..copied + skip]);
+        out.extend_from_slice(with);
+        *count += 1;
+        copied += skip + needle.len();
     }
     match out {
         Some(mut out) => {
@@ -209,6 +192,7 @@ fn replace(vm: &mut Vm, c: &mut Call, fold: bool) -> NativeResult {
                 false => replacements.get(i),
             };
             let with = with.map_or(&b""[..], Vec::as_slice);
+            vm.spend(c.frames, text.len() + ELEMENT)?;
             if (text.len() / needle.len().max(1)).saturating_mul(with.len()) >= 1 << 20 {
                 // Know the size of the result before building it.
                 let mut found = 0;
@@ -1079,7 +1063,12 @@ fn step_text(vm: &mut Vm, c: &mut Call, up: bool) -> NativeResult {
 
 // --- Measuring ---
 
-fn similar(a: &[u8], b: &[u8]) -> usize {
+/// `spend` is told how many bytes were compared.
+fn similar<E>(
+    a: &[u8],
+    b: &[u8],
+    mut spend: impl FnMut(usize) -> Result<(), E>,
+) -> Result<usize, E> {
     let mut total = 0;
     let mut work = vec![(a, b)];
     while let Some((a, b)) = work.pop() {
@@ -1088,6 +1077,7 @@ fn similar(a: &[u8], b: &[u8]) -> usize {
             if a.len() - i <= best {
                 break;
             }
+            let mut compared = 0;
             for j in 0..b.len() {
                 if b.len() - j <= best {
                     break;
@@ -1100,7 +1090,12 @@ fn similar(a: &[u8], b: &[u8]) -> usize {
                 if n > best {
                     (best, at) = (n, (i, j));
                 }
+                compared += n + 1;
+                if compared >= WORK_INTERVAL {
+                    spend(std::mem::take(&mut compared))?;
+                }
             }
+            spend(compared)?;
         }
         if best > 0 {
             total += best;
@@ -1108,12 +1103,13 @@ fn similar(a: &[u8], b: &[u8]) -> usize {
             work.push((&a[at.0 + best..], &b[at.1 + best..]));
         }
     }
-    total
+    Ok(total)
 }
 
 fn similar_text(vm: &mut Vm, c: &mut Call) -> NativeResult {
-    let (a, b) = (c.bytes(0), c.bytes(1));
-    let (n, all) = (similar(a, b), a.len() + b.len());
+    let (a, b) = (c.bytes(0).to_vec(), c.bytes(1).to_vec());
+    let n = similar(&a, &b, |bytes| vm.spend(c.frames, bytes))?;
+    let all = a.len() + b.len();
     if c.has(2) {
         let percent = if all == 0 {
             0.0
@@ -1125,13 +1121,15 @@ fn similar_text(vm: &mut Vm, c: &mut Call) -> NativeResult {
     Ok(Value::Int(n as i64))
 }
 
-fn levenshtein(_: &mut Vm, c: &mut Call) -> NativeResult {
-    let (a, b) = (c.bytes(0), c.bytes(1));
+fn levenshtein(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let (a, b) = (c.bytes(0).to_vec(), c.bytes(1).to_vec());
+    vm.reserve_memory(c.frames, b.len() * size_of::<i64>())?;
     let (insert, replace, delete) = (c.int(2, 1), c.int(3, 1), c.int(4, 1));
     let mut row: Vec<i64> = (0..=b.len() as i64)
         .map(|n| n.wrapping_mul(insert))
         .collect();
-    for x in a {
+    for x in &a {
+        vm.spend(c.frames, b.len() + 1)?;
         let mut diagonal = row[0];
         row[0] = row[0].wrapping_add(delete);
         for (j, y) in b.iter().enumerate() {

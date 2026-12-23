@@ -750,16 +750,7 @@ impl Heap {
     /// their size.
     pub(crate) fn compare_nested<T>(&self, elements: usize, f: impl FnOnce() -> T) -> Option<T> {
         let depth = self.compare_depth.get();
-        let work = self.compare_work.get().saturating_add(elements + 1);
-        if work < WORK_INTERVAL / 8 {
-            self.compare_work.set(work);
-        } else {
-            self.compare_work.set(0);
-            if time_is_up() {
-                self.compare_overflow.set(true);
-            }
-        }
-        if depth >= MAX_COMPARE_DEPTH || self.compare_overflow.get() {
+        if depth >= MAX_COMPARE_DEPTH || !self.compare_goes_on(elements + 1) {
             self.compare_overflow.set(true);
             return None;
         }
@@ -769,7 +760,28 @@ impl Heap {
         Some(out)
     }
 
-    /// Whether a comparison was cut short by [`Heap::compare_nested`] since the last call.
+    /// Count work of a comparison, in elements. False once the time is up.
+    fn compare_goes_on(&self, elements: usize) -> bool {
+        let work = self.compare_work.get().saturating_add(elements);
+        if work < WORK_INTERVAL / 8 {
+            self.compare_work.set(work);
+        } else {
+            self.compare_work.set(0);
+            if time_is_up() {
+                self.compare_overflow.set(true);
+            }
+        }
+        !self.compare_overflow.get()
+    }
+
+    /// Whether there is time to compare two strings. Many references to a long one take little
+    /// memory, but each comparison reads all of it.
+    pub(crate) fn may_compare_text(&self, a: &[u8], b: &[u8]) -> bool {
+        let shared = a.len().min(b.len());
+        shared < 4096 || self.compare_goes_on(shared / 16)
+    }
+
+    /// Whether a comparison was cut short since the last call.
     pub(crate) fn take_compare_overflow(&self) -> bool {
         self.compare_overflow.get() && self.compare_overflow.replace(false)
     }

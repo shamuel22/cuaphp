@@ -267,7 +267,9 @@ impl Value {
             (Self::Bool(a), Self::Bool(b)) => a == b,
             (Self::Int(a), Self::Int(b)) | (Self::Resource(a), Self::Resource(b)) => a == b,
             (Self::Float(a), Self::Float(b)) => a == b,
-            (Self::Bytes(a), Self::Bytes(b)) => a == b,
+            (Self::Bytes(a), Self::Bytes(b)) => {
+                a.len() == b.len() && heap.may_compare_text(a, b) && a == b
+            }
             (Self::Array(a), Self::Array(b)) => {
                 if a == b {
                     return true;
@@ -324,6 +326,9 @@ impl Value {
                 }
             }
             (Self::Bytes(a), Self::Bytes(b)) => {
+                if !heap.may_compare_text(a, b) {
+                    return false;
+                }
                 if let (Some(na), Some(nb)) = (
                     parse_strict_numeric_string(a),
                     parse_strict_numeric_string(b),
@@ -412,6 +417,9 @@ impl Value {
                 None => Some(a.as_slice().cmp(format_php_float(*b).as_bytes())),
             },
             (Self::Bytes(a), Self::Bytes(b)) => {
+                if !heap.may_compare_text(a, b) {
+                    return None;
+                }
                 if let (Some(na), Some(nb)) = (
                     parse_strict_numeric_string(a),
                     parse_strict_numeric_string(b),
@@ -553,12 +561,7 @@ fn compare_numeric_text((a, na): (&[u8], Number), (b, nb): (&[u8], Number)) -> O
 }
 
 pub fn parse_strict_numeric_string(bytes: &[u8]) -> Option<Number> {
-    let trimmed = trim_php_ascii_ws(bytes);
-    if trimmed.is_empty() {
-        return None;
-    }
-    let s = std::str::from_utf8(trimmed).ok()?;
-    let bytes_s = s.as_bytes();
+    let bytes_s = trim_php_ascii_ws(bytes);
     let mut i = 0;
     if matches!(bytes_s.get(i), Some(b'+' | b'-')) {
         i += 1;
@@ -599,6 +602,8 @@ pub fn parse_strict_numeric_string(bytes: &[u8]) -> Option<Number> {
     if i != bytes_s.len() {
         return None;
     }
+    // Only now, so that a long text that is no number costs nothing.
+    let s = std::str::from_utf8(bytes_s).ok()?;
     if !is_float && let Ok(n) = s.parse::<i64>() {
         return Some(Number::Int(n));
     }

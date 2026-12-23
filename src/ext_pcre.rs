@@ -25,6 +25,9 @@ const GREP_INVERT: i64 = 1;
 const INTERNAL_ERROR: i64 = 1;
 /// Compiled patterns a thread keeps.
 const CACHED_PATTERNS: usize = 1024;
+/// Most memory for them. Programs put search terms of their users into patterns, and nothing else
+/// counts what PCRE2 allocates.
+const CACHED_BYTES: usize = 8 * 1024 * 1024;
 
 #[rustfmt::skip]
 pub(crate) const FUNCTIONS: &[NativeDecl] = &[
@@ -51,7 +54,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
 
 thread_local! {
     /// Patterns depend on nothing but their text, so requests can share them.
-    static CACHE: RefCell<HashMap<Vec<u8>, Rc<Regex>>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<Cache> = RefCell::default();
 }
 
 /// Splits `/pattern/flags` and compiles it.
@@ -115,19 +118,33 @@ fn parse(text: &[u8]) -> Result<Regex, String> {
     Regex::new(&body[..end], options).map_err(|e| format!("Compilation failed: {e}"))
 }
 
+#[derive(Default)]
+struct Cache {
+    patterns: HashMap<Vec<u8>, Rc<Regex>>,
+    bytes: usize,
+}
+
+impl Cache {
+    fn keep(&mut self, pattern: &[u8], regex: &Rc<Regex>) {
+        let size = pattern.len() + regex.size();
+        if self.patterns.len() >= CACHED_PATTERNS || self.bytes + size > CACHED_BYTES {
+            *self = Self::default();
+        }
+        if size <= CACHED_BYTES {
+            self.bytes += size;
+            self.patterns.insert(pattern.to_vec(), regex.clone());
+        }
+    }
+}
+
 fn compile(vm: &mut Vm, c: &mut Call, pattern: &[u8]) -> Option<Rc<Regex>> {
-    if let Some(regex) = CACHE.with_borrow(|cache| cache.get(pattern).cloned()) {
+    if let Some(regex) = CACHE.with_borrow(|cache| cache.patterns.get(pattern).cloned()) {
         return Some(regex);
     }
     match parse(pattern) {
         Ok(regex) => {
             let regex = Rc::new(regex);
-            CACHE.with_borrow_mut(|cache| {
-                if cache.len() >= CACHED_PATTERNS {
-                    cache.clear();
-                }
-                cache.insert(pattern.to_vec(), regex.clone());
-            });
+            CACHE.with_borrow_mut(|cache| cache.keep(pattern, &regex));
             Some(regex)
         }
         Err(message) => {

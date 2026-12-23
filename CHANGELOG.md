@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+Found by a last pass of the security audit, over the interactions between components.
+
+### Security
+- `str_replace()` and `str_ireplace()` take linear time whatever the text, and check the time limit. `0.1.0-rc.3` had fixed the other searches, but not these.
+- Searching, sorting, and comparing many references to one long string checks the time limit.
+- `similar_text()` and `levenshtein()` check the time limit. Comparing a long text with many short ones no longer reads all of it each time to see whether it is a number.
+- The compiled regular expressions that a worker keeps take at most 8 MiB. No limit counted them.
+
+### Fixed
+- With `--snapshot`, `max_execution_time` set by the bootstrap file is enforced. In `0.1.0-rc.3`, once that time had passed, the script went on, and comparing arrays could throw "Nesting level too deep" by mistake.
+- `fprintf()` and `vfprintf()` with an array or object in place of the stream could end the process.
+
 ## [0.1.0-rc.3] - 2026-12-23
 
 A security release. Upgrade from `0.1.0-rc.2`, which stays vulnerable to the defects below. They were the 43 medium-severity findings of the [security audit](SECURITY.md#security-audit-of-the-engine) of `0.1.0-rc.1`; findings of low severity remain open. Changes that may need yours are in bold. It is still not a stable release: the 24-hour soak has not been run.

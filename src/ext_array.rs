@@ -325,9 +325,11 @@ fn compare(vm: &mut Vm, c: &mut Call, a: &Value, b: &Value, flags: i64) -> Resul
         }),
         SORT_STRING | SORT_LOCALE_STRING | SORT_NATURAL => {
             if let (Value::Bytes(a), Value::Bytes(b)) = (a, b) {
+                vm.spend(c.frames, a.len().min(b.len()))?;
                 return Ok(compare_text(a, b, flags));
             }
             let (a, b) = (text(vm, c, a)?, text(vm, c, b)?);
+            vm.spend(c.frames, a.len() + b.len())?;
             Ok(compare_text(&a, &b, flags))
         }
         _ => {
@@ -792,7 +794,9 @@ fn array_unique(vm: &mut Vm, c: &mut Call) -> NativeResult {
     if flags == SORT_STRING {
         let mut seen = std::collections::HashSet::new();
         for (k, v) in &items {
-            if seen.insert(text(vm, c, v)?) {
+            let text = text(vm, c, v)?;
+            vm.spend(c.frames, text.len() + ELEMENT)?;
+            if seen.insert(text) {
                 out.insert(k.clone(), keep(vm, v));
             }
         }

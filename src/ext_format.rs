@@ -30,6 +30,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
 
 fn put(vm: &mut Vm, c: &mut Call, out: Vec<u8>) -> NativeResult {
     let n = out.len() as i64;
+    vm.heap.retain_value(&c.args[0]);
     let written = c.invoke(
         vm,
         &Value::Bytes(b"fwrite".to_vec()),
