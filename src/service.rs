@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
@@ -103,7 +103,7 @@ struct Worker {
     id: u64,
     generation: u64,
     child: Child,
-    socket: UnixStream,
+    reader: BufReader<UnixStream>,
     served: u64,
 }
 
@@ -227,7 +227,7 @@ impl Service {
             id,
             generation,
             child,
-            socket,
+            reader: BufReader::with_capacity(64 * 1024, socket),
             served: 0,
         })
     }
@@ -237,11 +237,11 @@ impl Service {
         let Worker {
             id,
             mut child,
-            socket,
+            reader,
             served,
             ..
         } = worker;
-        drop(socket);
+        drop(reader);
         let deadline = Instant::now() + EXIT_TIMEOUT;
         loop {
             match child.try_wait() {
@@ -402,10 +402,10 @@ impl Service {
                     return;
                 }
             };
-            let _ = w.socket.set_write_timeout(Some(STARTUP_TIMEOUT));
+            let _ = w.reader.get_ref().set_write_timeout(Some(STARTUP_TIMEOUT));
             // A worker acts only on complete frames, so if this write fails the request cannot
             // have started and another worker may take it.
-            match ipc::write_frame(&mut w.socket, ipc::TAG_REQUEST, &frame) {
+            match ipc::write_frame(w.reader.get_mut(), ipc::TAG_REQUEST, &frame) {
                 Ok(()) => break w,
                 Err(e) => self.discard(w, &format!("did not accept a request: {e}")),
             }
@@ -683,17 +683,24 @@ struct Relay<'a> {
 impl Relay<'_> {
     fn run(&mut self, worker: &mut Worker, seq: u64, deadline: Instant) -> io::Result<End> {
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
+            if worker.reader.buffer().is_empty() {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                worker.reader.get_ref().set_read_timeout(Some(left))?;
             }
-            worker.socket.set_read_timeout(Some(left))?;
-            let Some((tag, payload)) = ipc::read_frame(&mut worker.socket, 16 * ipc::MAX_CHUNK)?
+            let Some((tag, payload)) = ipc::read_frame(&mut worker.reader, 16 * ipc::MAX_CHUNK)?
             else {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             };
             let was_ok = self.client_ok;
             match tag {
+                ipc::TAG_FULL if self.framing.is_none() => {
+                    let full = ipc::decode_full(&payload)?;
+                    self.send_full(full.head, &full.body);
+                    return Ok(full.end);
+                }
                 ipc::TAG_HEAD if self.framing.is_none() => {
                     self.send_head(ipc::decode_head(&payload)?);
                 }
@@ -716,7 +723,11 @@ impl Relay<'_> {
             }
             if was_ok && !self.client_ok {
                 // The script stops at its next output, unless it ignores aborts.
-                ipc::write_frame(&mut worker.socket, ipc::TAG_ABORT, &ipc::encode_seq(seq))?;
+                ipc::write_frame(
+                    worker.reader.get_mut(),
+                    ipc::TAG_ABORT,
+                    &ipc::encode_seq(seq),
+                )?;
             }
         }
     }
@@ -724,6 +735,28 @@ impl Relay<'_> {
     fn write(&mut self, bytes: &[u8]) {
         if self.client_ok && self.client.write_all(bytes).is_err() {
             self.client_ok = false;
+        }
+    }
+
+    fn send_full(&mut self, mut head: ipc::Head, body: &[u8]) {
+        if let Some(w) = self.worker_header.take() {
+            head.headers.push(("X-CuaPHP-Worker".to_string(), w));
+        }
+        let framing = if head.status < 200 || matches!(head.status, 204 | 304) {
+            Framing::None
+        } else {
+            Framing::Length(head.length.unwrap_or(body.len()))
+        };
+        self.framing = Some(framing);
+        self.status = head.status;
+        let mut out = response_head(head.status, &head.headers, framing);
+        let send_body = !self.is_head && !body.is_empty() && framing != Framing::None;
+        if send_body {
+            out.extend_from_slice(body);
+        }
+        self.write(&out);
+        if self.client_ok && send_body {
+            self.sent += body.len() as u64;
         }
     }
 

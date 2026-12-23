@@ -128,6 +128,7 @@ fn not_a_directory(vm: &mut Vm, c: &Call) -> NativeResult {
 
 /// `change` for functions whose warnings do not name the path.
 fn plain_change(vm: &mut Vm, c: &mut Call, result: io::Result<()>) -> NativeResult {
+    vm.invalidate_path_cache();
     if let Err(e) = &result {
         c.warn(vm, describe(e));
     }

@@ -560,6 +560,8 @@ pub struct Vm {
     pub(crate) instof_ic: Vec<InstOfIcEntry>,
     /// Bounded pool of reusable register / native-argument `Vec<Value>` buffers.
     pub(crate) free_reg_vecs: Vec<Vec<Value>>,
+    /// Per-request cache of canonicalized include parent directories (cleared on FS mutations).
+    resolved_dirs: HashMap<PathBuf, PathBuf>,
 }
 
 /// Both operands of the running instruction, if they are plain integers.
@@ -669,6 +671,7 @@ impl Vm {
             new_ic: Vec::new(),
             instof_ic: Vec::new(),
             free_reg_vecs: Vec::new(),
+            resolved_dirs: HashMap::new(),
         }
     }
 
@@ -6313,6 +6316,44 @@ impl Vm {
         Ok(())
     }
 
+    /// Clear the per-request include-directory resolution cache after any filesystem mutation.
+    #[inline]
+    pub(crate) fn invalidate_path_cache(&mut self) {
+        self.resolved_dirs.clear();
+    }
+
+    /// Canonicalize an include path, reusing canonical parent directories within this request.
+    fn canonicalize_include(&mut self, path: &Path) -> PathBuf {
+        if path.is_absolute()
+            && let (Some(parent), Some(fname)) = (path.parent(), path.file_name())
+            && matches!(
+                path.components().next_back(),
+                Some(std::path::Component::Normal(_))
+            )
+        {
+            let canon_dir = if let Some(cached) = self.resolved_dirs.get(parent) {
+                Some(cached.clone())
+            } else if let Ok(canon) = fs::canonicalize(parent) {
+                if self.resolved_dirs.len() < 512 {
+                    self.resolved_dirs
+                        .insert(parent.to_path_buf(), canon.clone());
+                }
+                Some(canon)
+            } else {
+                None
+            };
+            if let Some(dir) = canon_dir {
+                let candidate = dir.join(fname);
+                if let Ok(meta) = fs::symlink_metadata(&candidate)
+                    && !meta.file_type().is_symlink()
+                {
+                    return candidate;
+                }
+            }
+        }
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
     fn load_include(
         &mut self,
         frames: &[CallFrame],
@@ -6323,7 +6364,7 @@ impl Vm {
         host: &mut dyn Host,
     ) -> Result<Loaded, Diagnostic> {
         let resolved = self.resolve_include_path(unit_id, raw);
-        let canonical = fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+        let canonical = self.canonicalize_include(&resolved);
         let once = matches!(kind, IncludeKind::IncludeOnce | IncludeKind::RequireOnce);
         if once && self.included_files.contains(&canonical) {
             return Ok(Loaded::Value(Value::Bool(true)));

@@ -28,6 +28,8 @@ pub(crate) const TAG_HEAD: u8 = b'H';
 pub(crate) const TAG_BODY: u8 = b'B';
 pub(crate) const TAG_LOG: u8 = b'L';
 pub(crate) const TAG_END: u8 = b'E';
+/// Coalesced head + buffered body + end in a single frame for complete responses <= `MAX_CHUNK`.
+pub(crate) const TAG_FULL: u8 = b'F';
 
 fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("invalid frame: {what}"))
@@ -379,6 +381,80 @@ pub(crate) fn decode_end(payload: &[u8]) -> io::Result<End> {
     })
 }
 
+/// Complete buffered response (head, body, and end metadata) sent in a single IPC frame.
+pub(crate) struct FullResponse {
+    pub(crate) head: Head,
+    pub(crate) body: Vec<u8>,
+    pub(crate) end: End,
+}
+
+pub(crate) fn encode_full(
+    status: u16,
+    headers: &[(String, String)],
+    body: &[u8],
+    end: &End,
+) -> Vec<u8> {
+    let mut e = Encoder::default();
+    e.0.reserve(64 + body.len());
+    e.u64(u64::from(status));
+    e.pairs(headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    e.bytes(body);
+    let limit = match end.completion.limit {
+        None => 0,
+        Some(LimitKind::Steps) => 1,
+        Some(LimitKind::Memory) => 2,
+        Some(LimitKind::CpuTime) => 3,
+        Some(LimitKind::WallTime) => 4,
+    };
+    e.u64(limit)
+        .u64(u64::from(end.completion.internal_error))
+        .u64(end.completion.peak_memory as u64)
+        .str(end.retire.as_deref().unwrap_or(""));
+    e.0
+}
+
+pub(crate) fn decode_full(payload: &[u8]) -> io::Result<FullResponse> {
+    let mut d = Decoder(payload);
+    let status = u16::try_from(d.u64()?)
+        .ok()
+        .filter(|s| (100..=999).contains(s))
+        .ok_or_else(|| invalid("status"))?;
+    let headers = d.pairs()?;
+    let unsafe_byte = |b: u8| matches!(b, b'\r' | b'\n' | 0);
+    if headers
+        .iter()
+        .any(|(k, v)| k.bytes().chain(v.bytes()).any(unsafe_byte))
+    {
+        return Err(invalid("header"));
+    }
+    let body = d.bytes()?.to_vec();
+    let limit = match d.u64()? {
+        0 => None,
+        1 => Some(LimitKind::Steps),
+        2 => Some(LimitKind::Memory),
+        3 => Some(LimitKind::CpuTime),
+        4 => Some(LimitKind::WallTime),
+        _ => return Err(invalid("limit")),
+    };
+    let end = End {
+        completion: Completion {
+            limit,
+            internal_error: d.u64()? != 0,
+            peak_memory: d.u64()? as usize,
+        },
+        retire: Some(d.string()?).filter(|s| !s.is_empty()),
+    };
+    Ok(FullResponse {
+        head: Head {
+            status,
+            length: Some(body.len()),
+            headers,
+        },
+        body,
+        end,
+    })
+}
+
 pub(crate) fn encode_seq(seq: u64) -> Vec<u8> {
     seq.to_le_bytes().to_vec()
 }
@@ -420,5 +496,25 @@ mod tests {
         assert!(decode_head(&[200, 0, 0, 0, 0, 0, 0, 0].repeat(3)).is_err());
         let split = vec![("A".to_string(), "x\r\nB: y".to_string())];
         assert!(decode_head(&encode_head(200, None, &split)).is_err());
+        let end = End {
+            completion: Completion {
+                limit: Some(LimitKind::Memory),
+                internal_error: false,
+                peak_memory: 4096,
+            },
+            retire: Some("memory limit".to_string()),
+        };
+        let full = encode_full(
+            200,
+            &[("Content-Type".to_string(), "text/plain".to_string())],
+            b"hello",
+            &end,
+        );
+        let decoded = decode_full(&full).unwrap();
+        assert_eq!(decoded.head.status, 200);
+        assert_eq!(decoded.head.length, Some(5));
+        assert_eq!(decoded.body, b"hello");
+        assert_eq!(decoded.end, end);
+        assert!(decode_full(&encode_full(200, &split, b"ok", &end)).is_err());
     }
 }

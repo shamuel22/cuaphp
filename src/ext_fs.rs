@@ -1003,6 +1003,7 @@ pub(crate) fn change(
     paths: &[&str],
     result: io::Result<()>,
 ) -> NativeResult {
+    vm.invalidate_path_cache();
     match result {
         Ok(()) => Ok(Value::Bool(true)),
         Err(e) => {

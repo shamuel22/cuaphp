@@ -1,6 +1,6 @@
 //! Worker process: executes one request at a time, each in a new VM.
 
-use std::io;
+use std::io::{self, BufReader};
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -60,13 +60,14 @@ fn serve() -> io::Result<()> {
 }
 
 fn read_control(
-    mut socket: UnixStream,
+    socket: UnixStream,
     max_frame: usize,
     aborted: &AtomicU64,
     requests: &mpsc::Sender<(u64, Request)>,
 ) {
+    let mut reader = BufReader::with_capacity(64 * 1024, socket);
     // Returning drops the sender, which ends the worker once the current request is done.
-    while let Ok(Some((tag, payload))) = ipc::read_frame(&mut socket, max_frame) {
+    while let Ok(Some((tag, payload))) = ipc::read_frame(&mut reader, max_frame) {
         match tag {
             ipc::TAG_REQUEST => {
                 let Ok(r) = ipc::decode_request(&payload) else {
@@ -111,6 +112,7 @@ fn run_requests(
             socket: &mut socket,
             seq,
             aborted,
+            pending_complete: None,
         };
         if !startup.is_current() {
             // State prepared from files that have changed since is never used again.
@@ -126,7 +128,12 @@ fn run_requests(
             completion,
             retire: retire_reason(&completion, memory() - baseline),
         };
-        ipc::write_frame(&mut socket, ipc::TAG_END, &ipc::encode_end(&end))?;
+        if let Some(resp) = host.pending_complete.take() {
+            let frame = ipc::encode_full(resp.status, &resp.headers, &resp.body, &end);
+            ipc::write_frame(host.socket, ipc::TAG_FULL, &frame)?;
+        } else {
+            ipc::write_frame(host.socket, ipc::TAG_END, &ipc::encode_end(&end))?;
+        }
         if end.retire.is_some() {
             break;
         }
@@ -145,15 +152,39 @@ fn retire_reason(c: &Completion, retained: isize) -> Option<String> {
     (retained > MAX_RETAINED).then(|| format!("{retained} bytes retained after a request"))
 }
 
+struct PendingResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
 /// Sends a request's output to the supervisor as it is produced.
 struct WorkerHost<'a> {
     socket: &'a mut UnixStream,
     seq: u64,
     aborted: &'a AtomicU64,
+    /// Small complete response held briefly so `run_requests` sends head + body + end in one frame.
+    pending_complete: Option<PendingResponse>,
+}
+
+impl WorkerHost<'_> {
+    fn flush_pending(&mut self) -> io::Result<()> {
+        if let Some(resp) = self.pending_complete.take() {
+            let head = ipc::encode_head(resp.status, Some(resp.body.len()), &resp.headers);
+            ipc::write_frame(self.socket, ipc::TAG_HEAD, &head)?;
+            if !self.client_aborted() {
+                for chunk in resp.body.chunks(ipc::MAX_CHUNK) {
+                    ipc::write_frame(self.socket, ipc::TAG_BODY, chunk)?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Host for WorkerHost<'_> {
     fn write_stdout(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.flush_pending()?;
         if self.client_aborted() {
             return Ok(());
         }
@@ -164,6 +195,7 @@ impl Host for WorkerHost<'_> {
     }
 
     fn write_stderr(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.flush_pending()?;
         for chunk in bytes.chunks(ipc::MAX_CHUNK) {
             ipc::write_frame(self.socket, ipc::TAG_LOG, chunk)?;
         }
@@ -179,6 +211,7 @@ impl Host for WorkerHost<'_> {
     }
 
     fn begin_response(&mut self, status: u16, headers: &[(String, String)]) -> io::Result<()> {
+        self.flush_pending()?;
         let head = ipc::encode_head(status, None, headers);
         ipc::write_frame(self.socket, ipc::TAG_HEAD, &head)
     }
@@ -189,6 +222,19 @@ impl Host for WorkerHost<'_> {
         headers: &[(String, String)],
         body: &[u8],
     ) -> io::Result<()> {
+        if body.len() <= ipc::MAX_CHUNK {
+            let kept = if self.client_aborted() {
+                Vec::new()
+            } else {
+                body.to_vec()
+            };
+            self.pending_complete = Some(PendingResponse {
+                status,
+                headers: headers.to_vec(),
+                body: kept,
+            });
+            return Ok(());
+        }
         let head = ipc::encode_head(status, Some(body.len()), headers);
         ipc::write_frame(self.socket, ipc::TAG_HEAD, &head)?;
         self.write_stdout(body)

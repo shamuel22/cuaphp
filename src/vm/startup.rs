@@ -978,6 +978,7 @@ impl Vm {
             new_ic: Vec::new(),
             instof_ic: Vec::new(),
             free_reg_vecs: Vec::new(),
+            resolved_dirs: HashMap::new(),
         })
     }
 
