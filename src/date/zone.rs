@@ -561,6 +561,11 @@ impl Zone {
     /// `+2`, `+02:00`, `-0330`, `+02:00:30`.
     pub fn parse_offset(text: &str) -> Option<Self> {
         let rest = text.strip_prefix(['+', '-'])?;
+        // The longest form is `hh:mm:ss`. ASCII only, so that every index below is a character
+        // boundary.
+        if rest.len() > 8 || !rest.bytes().all(|b| b.is_ascii_digit() || b == b':') {
+            return None;
+        }
         let digits: Vec<&str> = rest.split(':').collect();
         let n = |s: &str| {
             let plain = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());

@@ -29,6 +29,10 @@ const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
 
 const SQLITE_LIMIT_ATTACHED: c_int = 7;
 
+const SQLITE_DENY: c_int = 1;
+/// Authorizer action: a statement calls the function named by the fourth argument.
+const SQLITE_FUNCTION: c_int = 31;
+
 /// SQLite virtual machine instructions between two deadline checks.
 const PROGRESS_OPS: c_int = 10_000;
 /// Wait for another connection's lock: PDO's default.
@@ -43,6 +47,15 @@ const SQLITE_NULL: c_int = 5;
 /// `SQLITE_TRANSIENT` tells SQLite to make its own private copy of bound buffers immediately.
 const SQLITE_TRANSIENT: isize = -1;
 
+type Authorizer = unsafe extern "C" fn(
+    *mut c_void,
+    c_int,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+    *const c_char,
+) -> c_int;
+
 #[link(name = "sqlite3")]
 unsafe extern "C" {
     fn sqlite3_open_v2(
@@ -54,6 +67,11 @@ unsafe extern "C" {
     fn sqlite3_close_v2(db: *mut sqlite3) -> c_int;
     fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int;
     fn sqlite3_limit(db: *mut sqlite3, id: c_int, new_val: c_int) -> c_int;
+    fn sqlite3_set_authorizer(
+        db: *mut sqlite3,
+        callback: Option<Authorizer>,
+        arg: *mut c_void,
+    ) -> c_int;
     fn sqlite3_progress_handler(
         db: *mut sqlite3,
         n_ops: c_int,
@@ -144,6 +162,31 @@ unsafe extern "C" fn past_deadline(arg: *mut c_void) -> c_int {
     c_int::from(deadline.is_some_and(|d| Instant::now() >= d))
 }
 
+/// SQLite authorizer callback: refuses `fts3_tokenizer()`, which takes and returns raw pointers.
+/// SQLite accepts them from bound parameters even where the function is switched off.
+///
+/// # Safety
+/// `function` must be null or a NUL-terminated string that is valid during the call.
+unsafe extern "C" fn authorize(
+    _arg: *mut c_void,
+    action: c_int,
+    _unused: *const c_char,
+    function: *const c_char,
+    _database: *const c_char,
+    _source: *const c_char,
+) -> c_int {
+    if action != SQLITE_FUNCTION || function.is_null() {
+        return SQLITE_OK;
+    }
+    // SAFETY: not null, and guaranteed by the caller.
+    let name = unsafe { CStr::from_ptr(function) }.to_bytes();
+    if name.eq_ignore_ascii_case(b"fts3_tokenizer") {
+        SQLITE_DENY
+    } else {
+        SQLITE_OK
+    }
+}
+
 impl SqliteConnection {
     /// Open a SQLite database file or `:memory:`.
     pub fn open(path: &str) -> Result<Self, SqliteError> {
@@ -182,10 +225,16 @@ impl SqliteConnection {
         unsafe {
             sqlite3_busy_timeout(db, BUSY_TIMEOUT_MS);
         }
-        Ok(Self {
+        let conn = Self {
             db,
             deadline: Rc::new(Cell::new(None)),
-        })
+        };
+        // SAFETY: `db` is open. The callback uses no argument, and SQLite passes it C strings.
+        let rc = unsafe { sqlite3_set_authorizer(db, Some(authorize), ptr::null_mut()) };
+        if rc != SQLITE_OK {
+            return Err(conn.last_error(rc));
+        }
+        Ok(conn)
     }
 
     /// Interrupt statements, and stop waiting for locks, once `deadline` has passed.
@@ -597,5 +646,34 @@ mod tests {
         assert_eq!(res.rows.len(), 1);
         assert_eq!(res.rows[0][0], SqliteValue::Text(b"SKU-1".to_vec()));
         assert_eq!(res.rows[0][1], SqliteValue::Int(10));
+    }
+
+    /// The function takes and returns raw pointers. Statements are only compiled here.
+    #[test]
+    fn tokenizer_pointers_are_out_of_reach() {
+        let mut conn = SqliteConnection::open(":memory:").expect("open memory db");
+        for sql in [
+            "SELECT fts3_tokenizer(?)",
+            "SELECT fts3_tokenizer(?, ?)",
+            "SELECT FTS3_Tokenizer(?, ?)",
+            "SELECT 1 WHERE \"fts3_tokenizer\"(?, ?) IS NULL",
+        ] {
+            conn.check(sql).expect_err(sql);
+        }
+        conn.exec_batch("CREATE TABLE t (a); CREATE VIEW v AS SELECT fts3_tokenizer(a, a) FROM t")
+            .and_then(|_| conn.check("SELECT * FROM v"))
+            .expect_err("through a view");
+        conn.check("SELECT upper(a), count(*) FROM t")
+            .expect("other functions");
+        // Full-text search itself still works, where the library has it.
+        if conn
+            .exec_batch("CREATE VIRTUAL TABLE f USING fts4(x, tokenize=porter)")
+            .is_ok()
+        {
+            conn.exec_batch("INSERT INTO f VALUES ('running')")
+                .expect("insert");
+            let found = conn.execute_bound("SELECT x FROM f WHERE f MATCH 'run'", &[]);
+            assert_eq!(found.expect("search").rows.len(), 1);
+        }
     }
 }

@@ -337,6 +337,22 @@ pub(crate) enum RequestReadResult {
     Closed,
 }
 
+/// Method, target and version of a request line.
+///
+/// Exactly three parts separated by single spaces, in visible ASCII (RFC 9112, section 3). Anything
+/// else could name another script here than in the proxy that checked the request.
+fn parse_request_line(line: &str) -> Option<(&str, &str, &str)> {
+    let line = line.strip_suffix('\n')?;
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let mut parts = line.split(' ');
+    let (method, target, protocol) = (parts.next()?, parts.next()?, parts.next()?);
+    let visible = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic());
+    let valid = parts.next().is_none()
+        && [method, target, protocol].into_iter().all(visible)
+        && protocol.starts_with("HTTP/");
+    valid.then_some((method, target, protocol))
+}
+
 pub(crate) fn read_http_request(stream: &TcpStream, max_body: usize) -> RequestReadResult {
     let Ok(cloned) = stream.try_clone() else {
         return RequestReadResult::Closed;
@@ -355,20 +371,19 @@ pub(crate) fn read_http_request(stream: &TcpStream, max_body: usize) -> RequestR
     if n > MAX_HTTP_HEADER_BYTES {
         return RequestReadResult::Error(431, "Request Header Fields Too Large");
     }
-    let parts: Vec<&str> = request_line.split_whitespace().collect();
-    if parts.len() < 2 {
+    let Some((method, target, protocol)) = parse_request_line(&request_line) else {
         return RequestReadResult::Error(400, "Bad Request");
-    }
-    let method = parts[0].to_ascii_uppercase();
-    let uri = parts[1].to_string();
+    };
+    let protocol = match protocol {
+        "HTTP/1.0" => "HTTP/1.0",
+        "HTTP/1.1" => "HTTP/1.1",
+        _ => return RequestReadResult::Error(505, "HTTP Version Not Supported"),
+    };
+    let method = method.to_ascii_uppercase();
+    let uri = target.to_string();
     let (path, query) = match uri.split_once('?') {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (uri.clone(), String::new()),
-    };
-
-    let protocol = match parts.get(2) {
-        Some(&"HTTP/1.0") => "HTTP/1.0",
-        _ => "HTTP/1.1",
     };
 
     let mut headers: BTreeMap<String, String> = BTreeMap::new();

@@ -116,6 +116,13 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    /// Whether the session is still the one that held `lock`. User code that runs while a session
+    /// is encoded or decoded can close it and choose another ID or directory.
+    fn holds(&self, lock: Option<&Arc<File>>) -> bool {
+        let same = |(a, b): (&Arc<File>, &Arc<File>)| Arc::ptr_eq(a, b);
+        self.active && self.lock.as_ref().zip(lock).is_some_and(same)
+    }
+
     /// Stop using the session. Its ID stays, so that it can be started again.
     fn leave(&mut self) {
         self.active = false;
@@ -129,18 +136,26 @@ impl Session {
     }
 }
 
-fn data_path(dir: &Path, id: &str) -> PathBuf {
-    dir.join(format!("sess_{id}"))
+/// A file of a session, which only a valid ID may name.
+fn session_file(dir: &Path, id: &str, suffix: &str) -> std::io::Result<PathBuf> {
+    if !is_valid_id(id) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    Ok(dir.join(format!("sess_{id}{suffix}")))
 }
 
-fn lock_path(dir: &Path, id: &str) -> PathBuf {
-    dir.join(format!("sess_{id}.lock"))
+fn data_path(dir: &Path, id: &str) -> std::io::Result<PathBuf> {
+    session_file(dir, id, "")
+}
+
+fn lock_path(dir: &Path, id: &str) -> std::io::Result<PathBuf> {
+    session_file(dir, id, ".lock")
 }
 
 /// Delete a session whose lock is held.
 fn remove(dir: &Path, id: &str) {
-    let _ = fs::remove_file(data_path(dir, id));
-    let _ = fs::remove_file(lock_path(dir, id));
+    let _ = data_path(dir, id).and_then(fs::remove_file);
+    let _ = lock_path(dir, id).and_then(fs::remove_file);
 }
 
 /// IDs become file names: nothing but these characters may pass.
@@ -233,7 +248,7 @@ fn session_start(vm: &mut Vm, c: &mut Call) -> NativeResult {
         if let Some(Value::Bytes(id)) = sent.map(|v| vm.heap.deref_value(v)) {
             let id = String::from_utf8_lossy(id).into_owned();
             // Only IDs this server created, so that nobody can choose another user's.
-            if is_valid_id(&id) && data_path(&vm.http.session_dir, &id).is_file() {
+            if data_path(&vm.http.session_dir, &id).is_ok_and(|p| p.is_file()) {
                 vm.http.session.id = id;
                 from_cookie = true;
             }
@@ -288,7 +303,10 @@ fn open(vm: &mut Vm, c: &mut Call) -> Result<bool, Fail> {
             Err(e) => return failed(vm, c, e),
         }
     }
-    let path = lock_path(&dir, &vm.http.session.id);
+    let path = match lock_path(&dir, &vm.http.session.id) {
+        Ok(path) => path,
+        Err(e) => return failed(vm, c, e),
+    };
     let mut pause = Duration::from_micros(200);
     loop {
         let file = match create(&path, false) {
@@ -330,7 +348,10 @@ fn create(path: &Path, new: bool) -> std::io::Result<File> {
 
 /// Read the session's data into `$_SESSION`, creating the file of a new one.
 fn load(vm: &mut Vm, c: &mut Call) -> Result<bool, Fail> {
-    let path = data_path(&vm.http.session_dir, &vm.http.session.id);
+    let Ok(path) = data_path(&vm.http.session_dir, &vm.http.session.id) else {
+        return Ok(false);
+    };
+    let lock = vm.http.session.lock.clone();
     let data = match fs::metadata(&path) {
         Ok(meta) => {
             vm.reserve_memory(c.frames, usize::try_from(meta.len()).unwrap_or(usize::MAX))?;
@@ -344,13 +365,19 @@ fn load(vm: &mut Vm, c: &mut Call) -> Result<bool, Fail> {
     let mut content = PhpArray::new();
     if !data.is_empty() {
         let value = c.invoke(vm, &string("unserialize"), vec![Value::Bytes(data)])?;
+        if !vm.http.session.holds(lock.as_ref()) {
+            vm.heap.release_value(&value);
+            c.warn(vm, "Session was closed while its data was decoded");
+            return Ok(false);
+        }
         let Value::Array(id) = value else {
             vm.heap.release_value(&value);
+            // Before the warning, whose handler can close the session.
+            vm.http.session.destroy(&vm.http.session_dir);
             c.warn(
                 vm,
                 "Failed to decode session object. Session has been destroyed",
             );
-            vm.http.session.destroy(&vm.http.session_dir);
             return Ok(false);
         };
         content = vm.heap.array(id).clone();
@@ -373,20 +400,29 @@ fn save(vm: &mut Vm, c: &mut Call) -> Result<(), Fail> {
         vm.heap.retain_value(v);
     }
     let content = array_value(vm, content);
+    let lock = vm.http.session.lock.clone();
     let text = c.invoke(vm, &string("serialize"), vec![content])?;
+    if !vm.http.session.holds(lock.as_ref()) {
+        c.warn(vm, "Session was closed while its data was encoded");
+        return Ok(());
+    }
     let Value::Bytes(text) = text else {
         return Ok(());
     };
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let (dir, id) = (&vm.http.session_dir, &vm.http.session.id);
     let unique = NEXT.fetch_add(1, Ordering::Relaxed);
-    let temporary = dir.join(format!("sess_{id}.{}-{unique}.tmp", std::process::id()));
+    let suffix = format!(".{}-{unique}.tmp", std::process::id());
     // Readers see the old data or the new, never a part of it.
-    let written = create(&temporary, true)
-        .and_then(|mut f| f.write_all(&text))
-        .and_then(|()| fs::rename(&temporary, data_path(dir, id)));
+    let written = session_file(dir, id, &suffix).and_then(|temporary| {
+        create(&temporary, true)
+            .and_then(|mut f| f.write_all(&text))
+            .and_then(|()| fs::rename(&temporary, data_path(dir, id)?))
+            .inspect_err(|_| {
+                let _ = fs::remove_file(&temporary);
+            })
+    });
     if let Err(e) = written {
-        let _ = fs::remove_file(&temporary);
         let why = crate::ext_fs::describe(&e);
         c.warn(vm, format!("Failed to write session data: {why}"));
     }
@@ -424,7 +460,7 @@ fn regenerate(vm: &mut Vm, c: &mut Call) -> NativeResult {
     if !open(vm, c)? {
         return Ok(Value::Bool(false));
     }
-    let _ = create(&data_path(&vm.http.session_dir, &vm.http.session.id), true);
+    let _ = data_path(&vm.http.session_dir, &vm.http.session.id).and_then(|p| create(&p, true));
     send_cookie(vm);
     Ok(Value::Bool(true))
 }
@@ -781,9 +817,11 @@ fn collect(vm: &Vm) -> i64 {
         if !is_valid_id(id) || id == vm.http.session.id {
             continue;
         }
-        let data = data_path(dir, id);
+        let Ok(data) = data_path(dir, id) else {
+            continue;
+        };
         // In use, or used again since: leave it.
-        let lock = create(&lock_path(dir, id), false);
+        let lock = lock_path(dir, id).and_then(|p| create(&p, false));
         let Some(_held) = lock.ok().filter(|f| f.try_lock().is_ok()) else {
             continue;
         };
