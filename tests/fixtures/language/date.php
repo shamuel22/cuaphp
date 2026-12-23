@@ -265,7 +265,7 @@ date_default_timezone_set('Europe/Paris');
 $t=[0,1268841906,-86400*400,1709164800,951782400,-62167219200,253402300800,1635643800,1625140800,-100000000000];
 $f=str_split('dDjlNSwzWFmMntLoXxyYaABgGhHisuveIOPpTZcrU'); 
 foreach($t as $x){ foreach(['Europe/Paris','America/St_Johns','UTC','Asia/Kolkata','Africa/Casablanca','Pacific/Apia'] as $z){ $d=(new DateTimeImmutable("@$x"))->setTimezone(new DateTimeZone($z)); foreach($f as $c) echo $c,'=',$d->format($c),' '; echo "\n"; } date_default_timezone_set('Europe/Paris'); foreach($f as $c) echo date($c,$x),'|',gmdate($c,$x),' '; echo "\n"; }
-echo date('\Y\\\\Y \a\t jS'),"\n" === 1 ?: '';
+echo date('\Y\\\\Y \a\t jS', 1797940800),"\n" === 1 ?: '';
 foreach([[0,0,0,1,1,2000],[25,61,61,13,32,2020],[-1,-1,-1,-1,-1,2020],[0,0,0,2,30,99],[1,2,3,4,5,69],[0,0,0,0,0,0]] as $a) echo mktime(...$a),' ',gmmktime(...$a),"\n";
 var_dump(checkdate(2,29,2023),checkdate(2,29,2024),checkdate(13,1,2000),idate('y',0),idate('Y',0),idate('t',86400*45));
 print_r(getdate(1268841906)); print_r(localtime(1268841906,true)); print_r(localtime(1268841906));
