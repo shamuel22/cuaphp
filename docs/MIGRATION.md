@@ -1,6 +1,6 @@
 # Migrating to PHPX
 
-This guide helps you decide whether an application can run on PHPX `0.1.0-rc.2`, and how to move it without risk. PHPX aims to run PHP 8.5 code unchanged. It does not run all of it yet: [COMPATIBILITY.md](../COMPATIBILITY.md) has the numbers.
+This guide helps you decide whether an application can run on PHPX `0.1.0-rc.3`, and how to move it without risk. PHPX aims to run PHP 8.5 code unchanged. It does not run all of it yet: [COMPATIBILITY.md](../COMPATIBILITY.md) has the numbers.
 
 **In short:** self-contained applications and services that use PDO (SQLite or PostgreSQL), sessions, JSON, and plain PHP are candidates. Laravel, Symfony, WordPress, and Composer itself are not, yet.
 

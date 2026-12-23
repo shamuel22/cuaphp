@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0-rc.3] - 2026-12-23
+
+A security release. Upgrade from `0.1.0-rc.2`, which stays vulnerable to the defects below. They were the 43 medium-severity findings of the [security audit](SECURITY.md#security-audit-of-the-engine) of `0.1.0-rc.1`; findings of low severity remain open. Changes that may need yours are in bold. It is still not a stable release: the 24-hour soak has not been run.
+
 ### Security
 - In the restricted profile, `--preload`, `--bootstrap`, and `--router` make only the named file readable. They used to open its whole directory to every script, without saying so. **If such a file includes others outside the document root, list them with `--allow-read`.**
 - In the restricted profile, file functions act on the file or directory that was checked, which PHPX now holds open. They used to resolve the path a second time, so that a link exchanged in between could lead outside the allowlist.

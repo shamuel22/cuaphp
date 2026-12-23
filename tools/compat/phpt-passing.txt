@@ -265,6 +265,7 @@ Zend/tests/bug53432.phpt
 Zend/tests/bug53632.phpt
 Zend/tests/bug53971.phpt
 Zend/tests/bug54039.phpt
+Zend/tests/bug54547.phpt
 Zend/tests/bug55007.phpt
 Zend/tests/bug55135.phpt
 Zend/tests/bug55247.phpt
@@ -423,6 +424,7 @@ Zend/tests/bw_or_assign_with_ref.phpt
 Zend/tests/call_to_abstract_method_args.phpt
 Zend/tests/call_user_functions/bug43426.phpt
 Zend/tests/call_user_functions/call_user_func_001.phpt
+Zend/tests/call_user_functions/call_user_func_002.phpt
 Zend/tests/call_user_functions/call_user_func_array_array_slice_type.phpt
 Zend/tests/call_user_functions/call_user_func_array_array_slice_type_strict.phpt
 Zend/tests/call_user_functions/call_user_func_array_invalid_type.phpt
@@ -1220,6 +1222,7 @@ Zend/tests/gh20672.phpt
 Zend/tests/gh20714.phpt
 Zend/tests/gh21603.phpt
 Zend/tests/gh21605.phpt
+Zend/tests/gh23232.phpt
 Zend/tests/gh23662.phpt
 Zend/tests/gh24050.phpt
 Zend/tests/gh24050_2.phpt
@@ -1625,7 +1628,9 @@ Zend/tests/named_params/attributes.phpt
 Zend/tests/named_params/backtrace.phpt
 Zend/tests/named_params/basic.phpt
 Zend/tests/named_params/bug80096.phpt
+Zend/tests/named_params/call_user_func_array.phpt
 Zend/tests/named_params/duplicate_param.phpt
+Zend/tests/named_params/gh17216.phpt
 Zend/tests/named_params/internal.phpt
 Zend/tests/named_params/references.phpt
 Zend/tests/named_params/reserved.phpt
@@ -3084,6 +3089,7 @@ ext/date/tests/timezone_open_warning.phpt
 ext/date/tests/timezone_transitions_get_basic1.phpt
 ext/date/tests/timezones-list.phpt
 ext/date/tests/timezones.phpt
+ext/date/tests/unserialize-test.phpt
 ext/filter/tests/008.phpt
 ext/filter/tests/009.phpt
 ext/filter/tests/010.phpt
@@ -3174,6 +3180,7 @@ ext/hash/tests/hash_pbkdf2_basic.phpt
 ext/hash/tests/hash_pbkdf2_error.phpt
 ext/hash/tests/hash_pbkdf2_large_length.phpt
 ext/hash/tests/md5.phpt
+ext/hash/tests/sensitive_parameter.phpt
 ext/hash/tests/sha1.phpt
 ext/hash/tests/sha224.phpt
 ext/hash/tests/sha256.phpt
@@ -3580,6 +3587,7 @@ ext/session/tests/bug70013.phpt
 ext/session/tests/bug70876.phpt
 ext/session/tests/bug71972.phpt
 ext/session/tests/bug71974.phpt
+ext/session/tests/bug72562.phpt
 ext/session/tests/bug72681.phpt
 ext/session/tests/bug73273.phpt
 ext/session/tests/bug74514.phpt
@@ -4934,9 +4942,12 @@ ext/standard/tests/class_object/interface_exists_variation4.phpt
 ext/standard/tests/class_object/is_a.phpt
 ext/standard/tests/class_object/is_a_variation_001.phpt
 ext/standard/tests/class_object/is_a_variation_003.phpt
+ext/standard/tests/class_object/is_subclass_of_variation_001.phpt
 ext/standard/tests/class_object/is_subclass_of_variation_003.phpt
+ext/standard/tests/class_object/is_subclass_of_variation_004.phpt
 ext/standard/tests/class_object/method_exists_basic_002.phpt
 ext/standard/tests/class_object/method_exists_basic_003.phpt
+ext/standard/tests/class_object/method_exists_variation_001.phpt
 ext/standard/tests/class_object/method_exists_variation_003.phpt
 ext/standard/tests/class_object/property_exists_error.phpt
 ext/standard/tests/class_object/property_exists_variation1.phpt
@@ -5064,6 +5075,7 @@ ext/standard/tests/file/fgetcsv.phpt
 ext/standard/tests/file/fgetcsv_default_escape_deprecation.phpt
 ext/standard/tests/file/fgetcsv_error_conditions.phpt
 ext/standard/tests/file/fgetcsv_tab_delimiter.phpt
+ext/standard/tests/file/fgetcsv_variation1.phpt
 ext/standard/tests/file/fgetcsv_variation10.phpt
 ext/standard/tests/file/fgetcsv_variation11.phpt
 ext/standard/tests/file/fgetcsv_variation12.phpt
@@ -5071,7 +5083,10 @@ ext/standard/tests/file/fgetcsv_variation13.phpt
 ext/standard/tests/file/fgetcsv_variation14.phpt
 ext/standard/tests/file/fgetcsv_variation15.phpt
 ext/standard/tests/file/fgetcsv_variation16.phpt
+ext/standard/tests/file/fgetcsv_variation17.phpt
+ext/standard/tests/file/fgetcsv_variation18.phpt
 ext/standard/tests/file/fgetcsv_variation19.phpt
+ext/standard/tests/file/fgetcsv_variation2.phpt
 ext/standard/tests/file/fgetcsv_variation20.phpt
 ext/standard/tests/file/fgetcsv_variation21.phpt
 ext/standard/tests/file/fgetcsv_variation22.phpt
@@ -5081,8 +5096,10 @@ ext/standard/tests/file/fgetcsv_variation30.phpt
 ext/standard/tests/file/fgetcsv_variation31.phpt
 ext/standard/tests/file/fgetcsv_variation32.phpt
 ext/standard/tests/file/fgetcsv_variation33.phpt
+ext/standard/tests/file/fgetcsv_variation6.phpt
 ext/standard/tests/file/fgetcsv_variation7.phpt
 ext/standard/tests/file/fgetcsv_variation8.phpt
+ext/standard/tests/file/fgetcsv_variation9.phpt
 ext/standard/tests/file/fgets_basic.phpt
 ext/standard/tests/file/fgets_variation1.phpt
 ext/standard/tests/file/fgets_variation2.phpt
@@ -5584,6 +5601,7 @@ ext/standard/tests/password/password_bcrypt_short.phpt
 ext/standard/tests/password/password_default.phpt
 ext/standard/tests/password/password_get_info.phpt
 ext/standard/tests/password/password_hash_error.phpt
+ext/standard/tests/password/password_hash_sensitive_parameter.phpt
 ext/standard/tests/password/password_needs_rehash_error.phpt
 ext/standard/tests/password/password_verify_error.phpt
 ext/standard/tests/serialize/002.phpt
@@ -5614,6 +5632,7 @@ ext/standard/tests/serialize/bug62836_1.phpt
 ext/standard/tests/serialize/bug64354_1.phpt
 ext/standard/tests/serialize/bug64354_2.phpt
 ext/standard/tests/serialize/bug65806.phpt
+ext/standard/tests/serialize/bug67072.phpt
 ext/standard/tests/serialize/bug68594.phpt
 ext/standard/tests/serialize/bug68976.phpt
 ext/standard/tests/serialize/bug69139.phpt
@@ -5669,6 +5688,7 @@ ext/standard/tests/serialize/unserializeS.phpt
 ext/standard/tests/serialize/unserialize_allowed_classes_option_invalid_value.phpt
 ext/standard/tests/serialize/unserialize_classes.phpt
 ext/standard/tests/serialize/unserialize_extra_data_001.phpt
+ext/standard/tests/serialize/unserialize_mem_leak.phpt
 ext/standard/tests/serialize/unserialize_neg_iv_edge_cases.phpt
 ext/standard/tests/serialize/unserialize_ref_to_overwritten_declared_prop.phpt
 ext/standard/tests/serialize/unserialize_subclasses.phpt
@@ -5766,6 +5786,7 @@ ext/standard/tests/strings/bug47168.phpt
 ext/standard/tests/strings/bug47481.phpt
 ext/standard/tests/strings/bug49687.phpt
 ext/standard/tests/strings/bug50847.phpt
+ext/standard/tests/strings/bug53319.phpt
 ext/standard/tests/strings/bug54238.phpt
 ext/standard/tests/strings/bug54322.phpt
 ext/standard/tests/strings/bug54332.phpt
@@ -5781,9 +5802,11 @@ ext/standard/tests/strings/bug64879.phpt
 ext/standard/tests/strings/bug65947.phpt
 ext/standard/tests/strings/bug67151.phpt
 ext/standard/tests/strings/bug67249.phpt
+ext/standard/tests/strings/bug68710.phpt
 ext/standard/tests/strings/bug69144.phpt
 ext/standard/tests/strings/bug70487.phpt
 ext/standard/tests/strings/bug70667.phpt
+ext/standard/tests/strings/bug70720.phpt
 ext/standard/tests/strings/bug71188.phpt
 ext/standard/tests/strings/bug71190.phpt
 ext/standard/tests/strings/bug71969.phpt
@@ -5792,6 +5815,7 @@ ext/standard/tests/strings/bug72146.phpt
 ext/standard/tests/strings/bug72152.phpt
 ext/standard/tests/strings/bug72263.phpt
 ext/standard/tests/strings/bug72264.phpt
+ext/standard/tests/strings/bug72433.phpt
 ext/standard/tests/strings/bug72663_3.phpt
 ext/standard/tests/strings/bug72823.phpt
 ext/standard/tests/strings/bug73817.phpt
@@ -6030,12 +6054,19 @@ ext/standard/tests/strings/strcspn_variation5.phpt
 ext/standard/tests/strings/strcspn_variation6.phpt
 ext/standard/tests/strings/strcspn_variation9.phpt
 ext/standard/tests/strings/strings001.phpt
+ext/standard/tests/strings/strip_tags.phpt
 ext/standard/tests/strings/strip_tags_array.phpt
 ext/standard/tests/strings/strip_tags_basic1.phpt
+ext/standard/tests/strings/strip_tags_basic2.phpt
+ext/standard/tests/strings/strip_tags_variation10.phpt
 ext/standard/tests/strings/strip_tags_variation11.phpt
 ext/standard/tests/strings/strip_tags_variation2.phpt
+ext/standard/tests/strings/strip_tags_variation4.phpt
+ext/standard/tests/strings/strip_tags_variation5.phpt
 ext/standard/tests/strings/strip_tags_variation6.phpt
+ext/standard/tests/strings/strip_tags_variation7.phpt
 ext/standard/tests/strings/strip_tags_variation8.phpt
+ext/standard/tests/strings/strip_tags_variation9.phpt
 ext/standard/tests/strings/stripcslashes_basic.phpt
 ext/standard/tests/strings/stripos.phpt
 ext/standard/tests/strings/stripos_basic1.phpt
@@ -6294,6 +6325,7 @@ tests/classes/autoload_012.phpt
 tests/classes/autoload_013.phpt
 tests/classes/autoload_018.phpt
 tests/classes/autoload_020.phpt
+tests/classes/autoload_021.phpt
 tests/classes/bug23951.phpt
 tests/classes/bug24399.phpt
 tests/classes/bug24445.phpt

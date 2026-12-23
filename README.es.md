@@ -26,10 +26,10 @@
   <a href="#contribuir">Contribuir</a>
 </p>
 
-**PHPX `0.1.0-rc.2` es una versión candidata para un único perfil: scripts de línea de comandos de PHP 8.5 y el servicio HTTP supervisado (`phpx serve`), en Linux x86-64.** Dentro de él, las aplicaciones de PHP sin framework, con sesiones y PDO (SQLite, PostgreSQL), funcionan sin tener PHP instalado. Laravel, Symfony, WordPress y Composer todavía no funcionan, y PHP ejecuta el código más rápido. Todo lo demás que aparece en esta página y no está en ese perfil es un objetivo.
+**PHPX `0.1.0-rc.3` es una versión candidata para un único perfil: scripts de línea de comandos de PHP 8.5 y el servicio HTTP supervisado (`phpx serve`), en Linux x86-64.** Dentro de él, las aplicaciones de PHP sin framework, con sesiones y PDO (SQLite, PostgreSQL), funcionan sin tener PHP instalado. Laravel, Symfony, WordPress y Composer todavía no funcionan, y PHP ejecuta el código más rápido. Todo lo demás que aparece en esta página y no está en ese perfil es un objetivo.
 
 > [!IMPORTANT]
-> **Una versión candidata no es una versión estable.** Supera sus propias pruebas y 6.713 de las 14.069 pruebas de la suite oficial de PHP que fijamos como corpus. Todavía no ha superado la prueba de carga de 24 horas, se ha probado en pocas máquinas y tiene [hallazgos de seguridad](SECURITY.md) de gravedad media sin corregir. Lee [Compatibilidad](COMPATIBILITY.md) y la [guía de migración](docs/MIGRATION.md) (en inglés) antes de depender de ella.
+> **Una versión candidata no es una versión estable.** Supera sus propias pruebas y 6.745 de las 14.069 pruebas de la suite oficial de PHP que fijamos como corpus. Todavía no ha superado la prueba de carga de 24 horas, se ha probado en pocas máquinas y tiene [hallazgos de seguridad](SECURITY.md) de gravedad baja sin corregir. Lee [Compatibilidad](COMPATIBILITY.md) y la [guía de migración](docs/MIGRATION.md) (en inglés) antes de depender de ella.
 
 ## Pruébalo
 

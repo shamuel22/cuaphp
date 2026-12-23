@@ -41,9 +41,9 @@ Moving the link changes nothing until the signal. A release whose `index.php` (o
 To go back to an earlier version of PHPX itself, keep the previous binary. Session files, databases, and code need no conversion between versions, unless the [changelog](../CHANGELOG.md) says so. The code cache of another version is never used.
 
 ```bash
-install -m 755 phpx-0.1.0-rc.2 /usr/local/lib/phpx/       # one file per version
-/usr/local/lib/phpx/phpx-0.1.0-rc.2 -r 'echo "ok\n";'     # it runs on this machine
-ln -sfn phpx-0.1.0-rc.2 /usr/local/lib/phpx/current
+install -m 755 phpx-0.1.0-rc.3 /usr/local/lib/phpx/       # one file per version
+/usr/local/lib/phpx/phpx-0.1.0-rc.3 -r 'echo "ok\n";'     # it runs on this machine
+ln -sfn phpx-0.1.0-rc.3 /usr/local/lib/phpx/current
 systemctl restart phpx                                    # drains, then starts the new one
 ```
 
@@ -78,7 +78,7 @@ Memory used inside SQLite, PCRE2, and OpenSSL does not count towards `memory_lim
 
 PHPX has no function that starts processes in either profile.
 
-**The restricted profile is not a sandbox.** It limits what correct engine code does for a script. It does not contain a script that exploits a defect in the engine or in a C library, and [ways around its file allowlist are known](../SECURITY.md#security-audit-of-the-engine). Applications that do not trust each other need separate operating system users, containers, or virtual machines.
+**The restricted profile is not a sandbox.** It limits what correct engine code does for a script. It does not contain a script that exploits a defect in the engine or in a C library, and [low-severity defects in its file allowlist are known](../SECURITY.md#security-audit-of-the-engine). Applications that do not trust each other need separate operating system users, containers, or virtual machines.
 
 ## Queue workers
 

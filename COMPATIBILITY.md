@@ -9,10 +9,10 @@ PHPX targets observable behavioral parity with pinned official PHP releases. We 
 | **PHP Version** | PHP `8.5.14` (CLI SAPI, 64-bit integers, NTS) |
 | **Platform** | Linux `x86_64` |
 | **Execution Path** | Independent Rust runtime (zero Zend / `libphp` in execution path) |
-| **PHPX version** | `0.1.0-rc.2` (versioned independently from PHP) |
+| **PHPX version** | `0.1.0-rc.3` (versioned independently from PHP) |
 | **Included** | Command-line scripts. The *Classic Supervised HTTP* service: `phpx serve`, one request at a time per worker process, in the `classic` or `restricted` profile |
 | **Extensions** | Core, ctype, date, filter, hash, json, mbstring, pcre, PDO, pdo_pgsql, pdo_sqlite, Reflection, session, SPL, standard, zlib. Several are partial: see the counts and gaps below |
-| **Status** | Release candidate. Every case of the suites in this repository passes. Not done: the 24-hour soak, a test of the exact binary on a second machine, and fixes for the medium and low findings of the [security audit](SECURITY.md#security-audit-of-the-engine) |
+| **Status** | Release candidate. Every case of the suites in this repository passes. Not done: the 24-hour soak, a test of the exact binary on a second machine, and fixes for the low-severity findings of the [security audit](SECURITY.md#security-audit-of-the-engine) |
 
 **Not included:** other operating systems and architectures, the development server `phpx -S` in production, other databases, ZTS, frameworks, and Composer. They may work, but nobody has verified them.
 
@@ -20,14 +20,14 @@ PHPX targets observable behavioral parity with pinned official PHP releases. We 
 
 | Check | Result | Repeat it with |
 |---|---|---|
-| Rust tests, debug and release | 166 of 166 | `cargo test --workspace --locked` |
+| Rust tests, debug and release | 201 of 201 | `cargo test --workspace --locked` |
 | Recorded-output language tests, included above | 22 fixtures, each identical to PHP 8.5.14 | `cargo test --test language_fixtures` |
 | Differential cases | 20 of 20 | `tools/compat/compare.py` |
 | HTTP and PDO parity, through `phpx -S` and `phpx serve` | 10 of 10 each | `tools/compat/verify_h6_parity.py` |
 | The same suites with each optimization and all together | 7 combinations, all pass | `tools/compat/matrix.py` |
-| Official PHPT corpus | 6,713 of 14,069 pass | `tools/compat/phpt_corpus.py` |
+| Official PHPT corpus | 6,745 of 14,069 pass | `tools/compat/phpt_corpus.py` |
 | Runs without PHP | No `libphp`, no `PATH` | CI, step *Verify PHP-less binary execution* |
-| Soak | Passed: 52,688 requests in 5 minutes, not 24 hours | [Report](reports/h9-soak-5min-rc2.json), [how to run it](docs/SOAK.md) |
+| Soak | Passed: 59,165 requests in 5 minutes, not 24 hours | [Report](reports/h9-soak-5min-rc3.json), [how to run it](docs/SOAK.md) |
 
 ## Consolidated Test Outcome Taxonomy
 
@@ -62,24 +62,24 @@ Results on Linux x86_64, run with the official `run-tests.php`, each engine proc
 
 | Area | PASSED | FAILED | SKIPPED | BORKED | XFAILED | NOT RUN |
 |---|---:|---:|---:|---:|---:|---:|
-| `Zend` | 2539 | 2758 | 142 | 0 | 1 | 0 |
+| `Zend` | 2544 | 2753 | 142 | 0 | 1 | 0 |
 | `ext/bcmath` | 0 | 1 | 169 | 0 | 0 | 0 |
 | `ext/ctype` | 37 | 11 | 1 | 0 | 0 | 0 |
-| `ext/date` | 510 | 179 | 16 | 5 | 0 | 0 |
+| `ext/date` | 511 | 178 | 16 | 5 | 0 | 0 |
 | `ext/filter` | 80 | 46 | 1 | 0 | 3 | 0 |
-| `ext/hash` | 15 | 63 | 8 | 0 | 0 | 0 |
+| `ext/hash` | 16 | 62 | 8 | 0 | 0 | 0 |
 | `ext/json` | 84 | 10 | 3 | 0 | 0 | 0 |
 | `ext/mbstring` | 118 | 200 | 135 | 0 | 0 | 0 |
 | `ext/pcre` | 144 | 13 | 12 | 6 | 0 | 0 |
 | `ext/pdo` | 1 | 6 | 128 | 0 | 0 | 0 |
 | `ext/pdo_sqlite` | 9 | 79 | 7 | 1 | 0 | 1 |
 | `ext/reflection` | 21 | 508 | 15 | 0 | 0 | 0 |
-| `ext/session` | 93 | 182 | 0 | 1 | 1 | 0 |
+| `ext/session` | 94 | 181 | 0 | 1 | 1 | 0 |
 | `ext/spl` | 520 | 273 | 9 | 0 | 1 | 0 |
-| `ext/standard` | 2076 | 1220 | 617 | 38 | 0 | 0 |
+| `ext/standard` | 2099 | 1197 | 617 | 38 | 0 | 0 |
 | `ext/tokenizer` | 0 | 0 | 54 | 0 | 0 | 0 |
-| `tests` | 466 | 374 | 56 | 1 | 1 | 0 |
-| **Total** | **6713** | **5923** | **1373** | **52** | **7** | **1** |
+| `tests` | 467 | 373 | 56 | 1 | 1 | 0 |
+| **Total** | **6745** | **5891** | **1373** | **52** | **7** | **1** |
 
 ### Exclusions
 

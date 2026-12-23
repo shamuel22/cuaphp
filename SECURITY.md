@@ -4,10 +4,10 @@
 
 | Version | Security fixes |
 |---|---|
-| `0.1.0-rc.2` and later release candidates | The latest one only |
-| `0.1.0-rc.1` and earlier versions | No. `0.1.0-rc.1` has four known high-severity defects |
+| `0.1.0-rc.3` and later release candidates | The latest one only |
+| `0.1.0-rc.2` and earlier versions | No. `0.1.0-rc.2` has 43 known medium-severity defects, and `0.1.0-rc.1` also four of high severity |
 
-PHPX `0.1.0-rc.2` is a **release candidate**, not a stable release. It has not run for 24 hours under load, has been measured on one machine only, and no person or company outside the project has audited it. Do not entrust it with production data without your own tests. Its supported profile is stated in [README.md](README.md), and how fixes are made in [docs/SERVICE.md](docs/SERVICE.md#maintenance-policy).
+PHPX `0.1.0-rc.3` is a **release candidate**, not a stable release. It has not run for 24 hours under load, has been measured on one machine only, and no person or company outside the project has audited it. Do not entrust it with production data without your own tests. Its supported profile is stated in [README.md](README.md), and how fixes are made in [docs/SERVICE.md](docs/SERVICE.md#maintenance-policy).
 
 ## Reporting a Vulnerability
 
@@ -36,10 +36,10 @@ After `0.1.0-rc.1`, the whole repository was audited with AI models (Claude Opus
 
 - **Critical:** none found.
 - **High:** four, all fixed in `0.1.0-rc.2` with regression tests. The [changelog](CHANGELOG.md) describes them.
-- **Medium:** 43, all fixed after `0.1.0-rc.2` with regression tests, and not released yet. The [changelog](CHANGELOG.md#unreleased) describes them. **`0.1.0-rc.2` is still vulnerable to them.**
-- **Low:** open. Details are published with each fix.
+- **Medium:** 43, all fixed in `0.1.0-rc.3`.
+- **Low:** a few are fixed, and most are open. Most of them let a request or a script exceed a time or memory budget. Others concern what a script of the restricted profile can learn about, or in one case do to, files outside its allowlist. Details are published with each fix.
 
-Until then, do not expose PHPX to clients you do not trust without limits in front of it, and do not use the restricted profile to separate parties that do not trust each other.
+Until those are closed and PHPX is stable, do not expose it to clients you do not trust without limits in front of it, and do not use the restricted profile to separate parties that do not trust each other.
 
 ## Native Code Audit
 
