@@ -147,9 +147,18 @@ impl Meter {
         );
     }
 
-    /// `set_time_limit()` restarts the CPU timer from zero.
-    pub(crate) fn restart_cpu_limit(&mut self, limit: Option<Duration>) {
-        self.cpu_deadline = limit.map(|d| phpx_os::thread_cpu_time() + d);
+    /// `set_time_limit()` restarts the CPU timer from zero. The run ends after `total` anyway.
+    pub(crate) fn restart_cpu_limit(&mut self, limit: Option<Duration>, total: Option<Duration>) {
+        let end = total.map(|d| self.cpu_base + d);
+        if end.is_some() && self.hit.is_some() {
+            // Shutdown functions have the time that `grant_shutdown_grace` gave them.
+            return;
+        }
+        let deadline = limit.map(|d| phpx_os::thread_cpu_time() + d);
+        self.cpu_deadline = match (deadline, end) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         self.publish_deadlines();
     }
 

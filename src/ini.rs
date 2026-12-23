@@ -128,6 +128,21 @@ impl IniSettings {
         }
     }
 
+    /// Whether a value would lift the time or memory limit above the configured one.
+    pub(crate) fn exceeds_configured_limit(&self, name: &str, value: &str) -> bool {
+        // Limits that stand for none at all.
+        let unlimited = match name {
+            "memory_limit" => |n: i64| n < 0,
+            "max_execution_time" => |n: i64| n <= 0,
+            _ => return false,
+        };
+        let configured = self.configured.get(name).map(String::as_str);
+        let default = directive(name).map(|d| d.1);
+        let max = parse_quantity(configured.or(default).unwrap_or(""));
+        let new = parse_quantity(&normalize(name, value));
+        !unlimited(max) && (unlimited(new) || new > max)
+    }
+
     /// `ini_restore()`.
     pub fn restore(&mut self, name: &str) {
         self.overrides.remove(name);
@@ -150,11 +165,16 @@ impl IniSettings {
 
     /// `max_execution_time`, `None` for unlimited (`0`).
     pub fn max_execution_time(&self) -> Option<Duration> {
-        let n = parse_quantity(self.get("max_execution_time").unwrap_or("0"));
-        u64::try_from(n)
-            .ok()
-            .filter(|n| *n > 0)
-            .map(Duration::from_secs)
+        seconds(self.get("max_execution_time"))
+    }
+
+    /// The same as the operator configured it, whatever the script has set.
+    pub(crate) fn configured_execution_time(&self) -> Option<Duration> {
+        seconds(
+            self.configured
+                .get("max_execution_time")
+                .map(String::as_str),
+        )
     }
 
     /// A directive that holds a number.
@@ -182,6 +202,14 @@ pub enum DisplayErrors {
     /// PHPX default: diagnostics never mix with program output.
     Stderr,
     Stdout,
+}
+
+fn seconds(limit: Option<&str>) -> Option<Duration> {
+    let n = parse_quantity(limit.unwrap_or("0"));
+    u64::try_from(n)
+        .ok()
+        .filter(|n| *n > 0)
+        .map(Duration::from_secs)
 }
 
 /// Whether PHP allows the value.
@@ -252,6 +280,32 @@ mod tests {
         assert_eq!(ini.memory_limit(), None);
         ini.restore("memory_limit");
         assert_eq!(ini.memory_limit(), Some(1 << 30));
+        for (value, exceeds) in [
+            ("1G", false),
+            ("1048576k", false),
+            ("0", false),
+            ("1073741825", true),
+            ("2G", true),
+            ("-1", true),
+            ("-9223372036854775809", false),
+            ("99999999999G", true),
+        ] {
+            let found = ini.exceeds_configured_limit("memory_limit", value);
+            assert_eq!(found, exceeds, "{value}");
+        }
+        assert!(!ini.exceeds_configured_limit("max_execution_time", "0"));
+        assert!(ini.configure("max_execution_time", "5"));
+        for (value, exceeds) in [
+            ("5", false),
+            ("1", false),
+            ("6", true),
+            ("0", true),
+            ("-1", true),
+        ] {
+            let found = ini.exceeds_configured_limit("max_execution_time", value);
+            assert_eq!(found, exceeds, "{value}");
+        }
+        assert!(ini.exceeds_configured_limit("max_execution_time", "off"));
         assert_eq!(ini.get("no.such"), None);
         assert_eq!(ini.set("precision", "17"), None);
         assert!(!ini.configure("open_basedir", "/tmp"));

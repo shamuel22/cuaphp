@@ -595,7 +595,13 @@ impl Vm {
     /// `set_time_limit()` / `ini_set('max_execution_time')`.
     pub(crate) fn update_time_limit(&mut self) {
         self.budget.cpu_time = self.ini.max_execution_time();
-        self.meter.restart_cpu_limit(self.budget.cpu_time);
+        // Otherwise a script could start its time again and again.
+        let total = self
+            .caps
+            .is_restricted()
+            .then(|| self.ini.configured_execution_time())
+            .flatten();
+        self.meter.restart_cpu_limit(self.budget.cpu_time, total);
     }
 
     pub(crate) fn stream_limit(&self) -> usize {

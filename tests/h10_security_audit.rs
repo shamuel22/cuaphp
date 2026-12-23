@@ -597,3 +597,62 @@ fn verify_ca_needs_a_root_certificate() {
     let (out, _) = with_fake_postgres("sslmode=verify-ca", &server, "echo 'connected';");
     assert!(out.contains("verify-ca needs sslrootcert"), "{out}");
 }
+
+/// F-62c525fc7b: what the operator sets is the most a restricted script can have.
+#[test]
+fn restricted_scripts_cannot_lift_their_limits() {
+    let dir = TempDir::new("limits");
+    let script = dir.0.join("limits.php");
+    let run = |profile: &str, code: &str| {
+        fs::write(&script, format!("<?php {code}")).unwrap();
+        let started = std::time::Instant::now();
+        let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+            .args([
+                profile,
+                "-d",
+                "memory_limit=32M",
+                "-d",
+                "max_execution_time=2",
+            ])
+            .args(["-d", "display_errors=1"])
+            .arg(&script)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        (text, started.elapsed())
+    };
+    let (restricted, classic) = ("--profile=restricted", "--profile=classic");
+    let code = "
+        $show = fn () => print(ini_get('memory_limit') . ' ' . ini_get('max_execution_time') . \"\\n\");
+        foreach (['64M', '-1', '16M', '32M', '33M'] as $v) echo json_encode(@ini_set('memory_limit', $v)), ' ';
+        foreach (['3', '0', '-1', '1', '2'] as $v) echo json_encode(@ini_set('max_execution_time', $v)), ' ';
+        echo json_encode([@set_time_limit(0), @set_time_limit(3), set_time_limit(1)]), ' ';
+        $show(); ini_restore('memory_limit'); ini_restore('max_execution_time'); $show();";
+    assert_eq!(
+        run(restricted, code).0,
+        "false false \"32M\" \"16M\" false false false false \"2\" \"1\" [false,false,true] 32M 1\n32M 2\n"
+    );
+    assert_eq!(
+        run(classic, code).0,
+        "\"32M\" \"64M\" \"-1\" \"16M\" \"32M\" \"2\" \"3\" \"0\" \"-1\" \"1\" [true,true,true] 33M 1\n32M 2\n"
+    );
+    let warning = "The restricted profile does not allow raising max_execution_time";
+    assert!(run(restricted, "set_time_limit(0);").0.contains(warning));
+    // Starting the time again does not add to it.
+    for restart in [
+        "set_time_limit(2)",
+        "ini_set('max_execution_time', '2')",
+        "ini_restore('max_execution_time')",
+    ] {
+        let code = format!(
+            "register_shutdown_function(function () {{ {restart}; echo 'bye'; }}); while (true) {restart};"
+        );
+        let (text, time) = run(restricted, &code);
+        assert!(
+            text.contains("Maximum execution time of 2 seconds"),
+            "{text}"
+        );
+        assert!(text.ends_with("bye"), "{text}");
+        assert!(time < Duration::from_secs(15), "{time:?}");
+    }
+}

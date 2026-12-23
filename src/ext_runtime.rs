@@ -207,11 +207,27 @@ fn ini_set(vm: &mut Vm, c: &mut Call) -> NativeResult {
         );
         return Ok(Value::Bool(false));
     }
+    if !may_set_limit(vm, c, &name, &value) {
+        return Ok(Value::Bool(false));
+    }
     let Some(old) = vm.ini.set(&name, &value) else {
         return Ok(Value::Bool(false));
     };
     apply_ini(vm, &name);
     Ok(string(old))
+}
+
+/// In the restricted profile, the time and memory limits of the operator are the most a script can
+/// have. It may set lower ones.
+fn may_set_limit(vm: &mut Vm, c: &mut Call, name: &str, value: &str) -> bool {
+    if !vm.caps.is_restricted() || !vm.ini.exceeds_configured_limit(name, value) {
+        return true;
+    }
+    c.warn(
+        vm,
+        format!("The restricted profile does not allow raising {name}"),
+    );
+    false
 }
 
 /// Make a changed directive take effect.
@@ -244,6 +260,9 @@ fn ini_get_all(vm: &mut Vm, _: &mut Call) -> NativeResult {
 
 fn set_time_limit(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let secs = c.int(0, 0).max(0).to_string();
+    if !may_set_limit(vm, c, "max_execution_time", &secs) {
+        return Ok(Value::Bool(false));
+    }
     let ok = vm.ini.set("max_execution_time", &secs).is_some();
     vm.update_time_limit();
     Ok(Value::Bool(ok))

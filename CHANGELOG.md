@@ -28,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `strip_tags()` leaves `<` and `>` out of the tags it keeps, as PHP does. A tag nested in an allowed one, or in its quotes, used to get through: with `<b>` allowed, `<b <script>…</script>>` kept the script.
 - Numeric strings beyond 64 bits are compared as text if they are the same as floats, as in PHP. `'100000000000000000000' == '100000000000000000001'` used to be true.
 - `header()` refuses to go beyond 256 KiB of response headers, with a warning, and ignores a status outside 100–999. Both used to end the worker.
+- In the restricted profile, `ini_set()` and `set_time_limit()` cannot raise `memory_limit` and `max_execution_time` above what the operator configured, or remove them, and starting the time again does not add to it. **They return false with a warning.** Lower limits are allowed. The classic profile behaves like PHP.
 - The service holds at most 256 MiB of request bodies at a time (`--max-bodies`) and answers 503 beyond that. It keeps one copy of a body that waits for a worker instead of two.
 
 ### Fixed
