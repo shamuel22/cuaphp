@@ -251,3 +251,107 @@ echo "Total: {$cents}\n";
     assert_eq!(host.stdout, b"Total: 25000\n");
     assert!(host.stderr.is_empty());
 }
+
+#[test]
+fn inline_caches_and_property_slots_preserve_php_semantics() {
+    let code = br#"<?php
+namespace IcTest {
+    interface Iface {}
+    class ParentC implements Iface {
+        private string $p = "parent";
+        public int $v = 1;
+        public ?ParentC $peer = null;
+        public int $uninit;
+        public readonly int $ro;
+        public function __construct(int $ro = 10) { $this->ro = $ro; }
+        public function getP(): string { return $this->p; }
+        public function __get(string $k): mixed { return "magic:$k"; }
+        public function __set(string $k, mixed $v): void { echo "set:$k=$v\n"; }
+        public function __toString(): string { return "str"; }
+    }
+    class ChildC extends ParentC {
+        private string $p = "child";
+        public function getChildP(): string { return $this->p; }
+    }
+
+    // 1. Warm up prop_ic on declared slots, then unset() must invoke __get / __set.
+    $o = new ParentC(42);
+    for ($i = 0; $i < 4; $i++) {
+        $o->v = $i;
+        $r = $o->v;
+    }
+    echo "warm:$r\n";
+    unset($o->v);
+    echo "after_unset:", $o->v, "\n";
+    $o->v = 99;
+
+    // 2. Uninitialized typed property must throw Error, NOT invoke __get.
+    try {
+        $_ = $o->uninit;
+        echo "BUG\n";
+    } catch (\Error $e) {
+        echo "uninit_threw\n";
+    }
+
+    // 3. Readonly property must not be bypassed by prop_ic.
+    try {
+        $o->ro = 7;
+        echo "BUG\n";
+    } catch (\Error $e) {
+        echo "ro_threw\n";
+    }
+
+    // 4. Same property read call site in Closure::bind across two class scopes.
+    $c = new ChildC();
+    $reader = fn($x) => $x->p;
+    $asParent = \Closure::bind($reader, null, ParentC::class);
+    $asChild = \Closure::bind($reader, null, ChildC::class);
+    for ($i = 0; $i < 3; $i++) {
+        $a = $asParent($c);
+        $b = $asChild($c);
+    }
+    echo "scopes:$a,$b\n";
+
+    // 5. class_alias + instanceof + implicit Stringable.
+    class_alias(Iface::class, __NAMESPACE__ . '\\IfaceAlias');
+    for ($i = 0; $i < 3; $i++) {
+        $m1 = $c instanceof IfaceAlias;
+        $m2 = $c instanceof \Stringable;
+    }
+    echo "inst:", (int)$m1, ",", (int)$m2, "\n";
+
+    // 6. Namespaced fallback call IC invalidated when namespaced function is declared later.
+    function measure(string $s): int { return strlen($s); }
+    echo "before_shadow:", measure("abc"), ",", measure("abcd"), "\n";
+    eval('namespace IcTest; function strlen(string $s): int { return 999; }');
+    echo "after_shadow:", measure("abc"), "\n";
+
+    // 7. Cyclic objects using slotted properties must be collected by GC without leaking.
+    $n1 = new ParentC();
+    $n2 = new ParentC();
+    $n1->peer = $n2;
+    $n2->peer = $n1;
+    unset($n1, $n2, $o, $c, $reader, $asParent, $asChild);
+    gc_collect_cycles();
+}
+"#;
+    let src = source_from_bytes("ic_slots.php", code.to_vec());
+    let program = compile(&src).unwrap();
+    let mut host = BufferHost::default();
+    let mut vm = Vm::new(ExecutionBudget::default());
+    let out = vm.execute(&program, &mut host).unwrap();
+    assert_eq!(out.exit_code, 0);
+    let expected = concat!(
+        "warm:3\n",
+        "after_unset:magic:v\n",
+        "set:v=99\n",
+        "uninit_threw\n",
+        "ro_threw\n",
+        "scopes:parent,child\n",
+        "inst:1,1\n",
+        "before_shadow:3,4\n",
+        "after_shadow:999\n",
+    );
+    assert_eq!(String::from_utf8_lossy(&host.stdout), expected);
+    assert_eq!(vm.heap().live_objects(), 0, "no leaked objects");
+}

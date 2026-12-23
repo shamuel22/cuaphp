@@ -130,7 +130,7 @@ fn round(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let mode = match c.args.get(2) {
         None | Some(Value::Undefined) => Rounding::HalfUp,
         Some(Value::Object(oid)) => {
-            let case = vm.heap.object(*oid).props.get(b"name").cloned();
+            let case = vm.heap.object(*oid).get_prop(b"name").cloned();
             match case.map(|v| v.to_echo_bytes(&vm.heap)).as_deref() {
                 Some(b"HalfTowardsZero") => Rounding::HalfDown,
                 Some(b"HalfEven") => Rounding::HalfEven,

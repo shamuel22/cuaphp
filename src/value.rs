@@ -299,7 +299,7 @@ impl Value {
             Self::Bytes(b) => b.to_vec(),
             Self::Array(_) => b"Array".to_vec(),
             Self::Closure(_) => b"Closure".to_vec(),
-            Self::Object(id) => heap.object(*id).class_name.clone(),
+            Self::Object(id) => heap.object(*id).class_name.to_vec(),
             Self::Generator(_) => b"Generator".to_vec(),
             Self::WeakRef(_) => b"WeakReference".to_vec(),
             Self::Resource(n) => format!("Resource id #{n}").into_bytes(),
@@ -545,13 +545,13 @@ impl Value {
                 if crate::date::are_intervals(oa, ob) {
                     return false;
                 }
+                let len = oa.prop_len();
                 oa.class_name.eq_ignore_ascii_case(&ob.class_name)
-                    && oa.props.len() == ob.props.len()
+                    && len == ob.prop_len()
                     && heap
-                        .compare_nested(oa.props.len(), || {
-                            oa.props.iter().all(|(k, va)| {
-                                ob.props.get(k).is_some_and(|vb| va.php_eq(vb, heap))
-                            })
+                        .compare_nested(len, || {
+                            oa.iter_props()
+                                .all(|(k, va)| ob.get_prop(k).is_some_and(|vb| va.php_eq(vb, heap)))
                         })
                         .unwrap_or(false)
             }
@@ -642,16 +642,14 @@ impl Value {
                 if !oa.class_name.eq_ignore_ascii_case(&ob.class_name) {
                     return None;
                 }
-                match oa.props.len().cmp(&ob.props.len()) {
+                let len = oa.prop_len();
+                match len.cmp(&ob.prop_len()) {
                     Ordering::Equal => {}
                     other => return Some(other),
                 }
-                heap.compare_nested(oa.props.len(), || {
-                    for name in &oa.prop_order {
-                        let Some(va) = oa.props.get(name) else {
-                            continue;
-                        };
-                        let ord = va.php_cmp(ob.props.get(name)?, heap)?;
+                heap.compare_nested(len, || {
+                    for (name, va) in oa.iter_props() {
+                        let ord = va.php_cmp(ob.get_prop(name)?, heap)?;
                         if ord != Ordering::Equal {
                             return Some(ord);
                         }

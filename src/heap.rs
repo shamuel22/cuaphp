@@ -42,6 +42,14 @@ pub struct GeneratorId {
     pub generation: u32,
 }
 
+/// Compact per-VM class identifier (`ClassId::NONE` means no registered `ClassDef`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClassId(pub u32);
+
+impl ClassId {
+    pub const NONE: Self = Self(u32::MAX);
+}
+
 /// Generational handle to a `WeakReference` pointing to an `ObjectId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WeakRefId {
@@ -778,8 +786,8 @@ pub struct ClosureObject {
     pub func_ref: FuncRef,
     pub captures: Vec<Value>,
     pub bound_this: Option<ObjectId>,
-    pub called_class: Option<Vec<u8>>,
-    pub declaring_class: Option<Vec<u8>>,
+    pub called_class: Option<PhpStr>,
+    pub declaring_class: Option<PhpStr>,
     pub statics: Vec<RefId>,
     /// Set for `strlen(...)` and other callables that are not user functions; `func_ref` is then
     /// meaningless.
@@ -809,7 +817,8 @@ pub struct RuntimePropDef {
     /// Name the property is stored under in an object. Private properties of an ancestor get one
     /// of their own, as subclasses can have a property of the same name.
     pub key: Vec<u8>,
-    pub owner_class: Vec<u8>,
+    pub owner_class: PhpStr,
+    pub owner_class_id: ClassId,
     pub visibility: Visibility,
     pub is_static: bool,
     pub is_readonly: bool,
@@ -825,7 +834,8 @@ pub struct RuntimePropDef {
 #[derive(Debug, Clone)]
 pub struct RuntimeMethodDef {
     pub name: Vec<u8>,
-    pub owner_class: Vec<u8>,
+    pub owner_class: PhpStr,
+    pub owner_class_id: ClassId,
     pub visibility: Visibility,
     pub is_static: bool,
     pub is_abstract: bool,
@@ -844,10 +854,65 @@ pub struct ClassConstant {
     pub thunk: Option<FuncRef>,
 }
 
+/// Shared instance-property layout attached to a [`ClassDef`] and every instance of that class.
+#[derive(Debug)]
+pub struct PropLayout {
+    /// Declared instance properties (`!p.is_static`), in declaration order.
+    pub props: Vec<Rc<RuntimePropDef>>,
+    /// Prebuilt default slots used directly when [`Self::all_scalar_defaults`] is true.
+    pub default_slots: Vec<Option<Value>>,
+    /// True when no instance property default holds a heap handle or lazy thunk.
+    pub all_scalar_defaults: bool,
+    /// Mangled storage key (`p.key`) -> slot index.
+    pub by_key: NameMap<Vec<u8>, usize>,
+    /// Unmangled name -> slot index for plain (non-`\0`-prefixed) declared properties.
+    pub plain_by_name: NameMap<Vec<u8>, usize>,
+    /// Slot indices of ancestor-private properties (`p.key` starts with `\0`).
+    pub ancestor_privates: Vec<usize>,
+}
+
+impl PropLayout {
+    pub fn build(properties: &[Rc<RuntimePropDef>]) -> Self {
+        let mut props = Vec::new();
+        let mut default_slots = Vec::new();
+        let mut all_scalar_defaults = true;
+        let mut by_key = NameMap::default();
+        let mut plain_by_name = NameMap::default();
+        let mut ancestor_privates = Vec::new();
+        for p in properties.iter().filter(|p| !p.is_static) {
+            let slot = props.len();
+            if p.thunk.is_some() || p.default_value.is_heap_handle() {
+                all_scalar_defaults = false;
+            }
+            default_slots.push(if p.thunk.is_none() && !p.default_value.is_heap_handle() {
+                Some(p.default_value.clone())
+            } else {
+                None
+            });
+            by_key.insert(p.key.clone(), slot);
+            if p.key.first() == Some(&0) {
+                ancestor_privates.push(slot);
+            } else {
+                plain_by_name.insert(p.name.clone(), slot);
+            }
+            props.push(Rc::clone(p));
+        }
+        Self {
+            props,
+            default_slots,
+            all_scalar_defaults,
+            by_key,
+            plain_by_name,
+            ancestor_privates,
+        }
+    }
+}
+
 /// Resolved runtime class / interface / trait / enum definition.
 #[derive(Debug, Clone)]
 pub struct ClassDef {
-    pub name: Vec<u8>,
+    pub id: ClassId,
+    pub name: PhpStr,
     pub kind: ClassKind,
     pub is_readonly: bool,
     /// Some property default is an expression evaluated on first use.
@@ -856,6 +921,15 @@ pub struct ClassDef {
     pub is_throwable: bool,
     pub parent: Option<Vec<u8>>,
     pub interfaces: Vec<Vec<u8>>,
+    /// Precomputed `ClassId` set of self, all parents, and all loaded interfaces.
+    pub ancestor_ids: Vec<ClassId>,
+    /// Precomputed sorted normalized lowercase ancestor/interface/implicit names.
+    pub ancestor_keys: Vec<String>,
+    /// Bitmask of implicit interfaces (`1`: Stringable, `2`: UnitEnum, `4`: BackedEnum).
+    pub implicit_mask: u8,
+    /// Non-zero when this `ClassDef` itself is one of those implicit interfaces.
+    pub implicit_self: u8,
+    pub layout: Rc<PropLayout>,
     pub properties: Vec<Rc<RuntimePropDef>>,
     /// Static property name -> shared cell. Subclasses that do not redeclare a static property
     /// alias the *same* cell as their parent; every `ClassDef` owns one count on each cell.
@@ -869,14 +943,191 @@ pub struct ClassDef {
     pub enum_cases: Vec<(Vec<u8>, Option<Value>, ObjectId)>,
 }
 
+/// Lazily allocated undeclared/dynamic property store for an [`ObjectInstance`].
+#[derive(Debug, Clone, Default)]
+pub struct DynamicProps {
+    pub order: Vec<Vec<u8>>,
+    pub map: PropMap,
+}
+
 /// Live PHP object instance stored on the heap.
 #[derive(Debug, Clone)]
 pub struct ObjectInstance {
-    pub class_name: Vec<u8>,
-    /// Ordered property list preserving declaration/insertion order for `var_dump`.
-    pub prop_order: Vec<Vec<u8>>,
-    pub props: PropMap,
+    pub class_id: ClassId,
+    pub class_name: PhpStr,
+    pub layout: Option<Rc<PropLayout>>,
+    /// Declared instance property slots in declaration order.
+    /// - `Some(v)` (`v != Undefined`): initialized property.
+    /// - `Some(Value::Undefined)`: declared typed property, uninitialized (does NOT invoke `__get`).
+    /// - `None`: declared property that was `unset()` (invokes `__get` if defined).
+    pub slots: Vec<Option<Value>>,
+    /// Undeclared/dynamic properties (allocated only when needed).
+    pub dynamic: Option<Box<DynamicProps>>,
     pub destroyed: bool,
+}
+
+impl ObjectInstance {
+    /// Create an object without a declared property layout (e.g. `stdClass`, native objects).
+    pub fn dynamic_only(class_name: impl Into<PhpStr>) -> Self {
+        Self {
+            class_id: ClassId::NONE,
+            class_name: class_name.into(),
+            layout: None,
+            slots: Vec::new(),
+            dynamic: None,
+            destroyed: false,
+        }
+    }
+
+    /// Create an object with initial dynamic properties (used by `stdClass`, casts, enums, PDO).
+    pub fn with_dynamic_props(
+        class_name: impl Into<PhpStr>,
+        order: Vec<Vec<u8>>,
+        map: PropMap,
+    ) -> Self {
+        let dynamic = if map.is_empty() {
+            None
+        } else {
+            Some(Box::new(DynamicProps { order, map }))
+        };
+        Self {
+            class_id: ClassId::NONE,
+            class_name: class_name.into(),
+            layout: None,
+            slots: Vec::new(),
+            dynamic,
+            destroyed: false,
+        }
+    }
+
+    #[inline]
+    pub fn slot(&self, idx: usize) -> Option<&Value> {
+        self.slots.get(idx).and_then(Option::as_ref)
+    }
+
+    #[inline]
+    pub fn set_slot(&mut self, idx: usize, val: Value) -> Option<Value> {
+        self.slots[idx].replace(val)
+    }
+
+    #[inline]
+    pub fn take_slot(&mut self, idx: usize) -> Option<Value> {
+        self.slots[idx].take()
+    }
+
+    #[inline]
+    pub fn get_prop(&self, key: &[u8]) -> Option<&Value> {
+        if let Some(layout) = &self.layout
+            && let Some(&idx) = layout.by_key.get(key)
+        {
+            return self.slots[idx].as_ref();
+        }
+        self.dynamic.as_ref().and_then(|d| d.map.get(key))
+    }
+
+    #[inline]
+    pub fn get_prop_mut(&mut self, key: &[u8]) -> Option<&mut Value> {
+        if let Some(layout) = &self.layout
+            && let Some(&idx) = layout.by_key.get(key)
+        {
+            return self.slots[idx].as_mut();
+        }
+        self.dynamic.as_mut().and_then(|d| d.map.get_mut(key))
+    }
+
+    #[inline]
+    pub fn contains_prop(&self, key: &[u8]) -> bool {
+        self.get_prop(key).is_some()
+    }
+
+    pub fn set_prop(&mut self, key: Vec<u8>, val: Value) -> Option<Value> {
+        if let Some(layout) = &self.layout
+            && let Some(&idx) = layout.by_key.get(&key)
+        {
+            return self.slots[idx].replace(val);
+        }
+        let d = self
+            .dynamic
+            .get_or_insert_with(|| Box::new(DynamicProps::default()));
+        let old = d.map.insert(key.clone(), val);
+        let complete = d.order.len() + 1 == d.map.len();
+        if old.is_none() && (complete || !d.order.contains(&key)) {
+            d.order.push(key);
+        }
+        old
+    }
+
+    pub fn remove_prop(&mut self, key: &[u8]) -> Option<Value> {
+        if let Some(layout) = &self.layout
+            && let Some(&idx) = layout.by_key.get(key)
+        {
+            return self.slots[idx].take();
+        }
+        let d = self.dynamic.as_mut()?;
+        let old = d.map.remove(key);
+        if old.is_some() {
+            d.order.retain(|k| k.as_slice() != key);
+        }
+        old
+    }
+
+    /// Number of currently present properties (including uninitialized typed properties,
+    /// excluding `unset()` properties).
+    pub fn prop_len(&self) -> usize {
+        let declared = self.slots.iter().filter(|s| s.is_some()).count();
+        let dyn_len = self.dynamic.as_ref().map_or(0, |d| d.map.len());
+        declared + dyn_len
+    }
+
+    /// Iterate present `(storage_key, &Value)` pairs in declaration-then-insertion order.
+    pub fn iter_props(&self) -> impl Iterator<Item = (&[u8], &Value)> + '_ {
+        let declared = self.layout.iter().flat_map(move |layout| {
+            layout
+                .props
+                .iter()
+                .zip(self.slots.iter())
+                .filter_map(|(p, slot)| slot.as_ref().map(|v| (p.key.as_slice(), v)))
+        });
+        let dynamic = self.dynamic.iter().flat_map(|d| {
+            d.order
+                .iter()
+                .filter_map(|k| d.map.get(k).map(|v| (k.as_slice(), v)))
+        });
+        declared.chain(dynamic)
+    }
+
+    /// Snapshot of all present property storage keys in declaration-then-insertion order.
+    pub fn prop_keys(&self) -> Vec<Vec<u8>> {
+        self.iter_props().map(|(k, _)| k.to_vec()).collect()
+    }
+
+    /// Iterate present `&Value`s (declared slots then dynamic properties).
+    pub fn iter_prop_values(&self) -> impl Iterator<Item = &Value> + '_ {
+        let declared = self.slots.iter().filter_map(Option::as_ref);
+        let dynamic = self.dynamic.iter().flat_map(|d| d.map.values());
+        declared.chain(dynamic)
+    }
+
+    /// Mutably visit every present property value (used by `clone`).
+    pub fn for_each_prop_value_mut(&mut self, mut f: impl FnMut(&mut Value)) {
+        for v in self.slots.iter_mut().flatten() {
+            f(v);
+        }
+        if let Some(d) = &mut self.dynamic {
+            for v in d.map.values_mut() {
+                f(v);
+            }
+        }
+    }
+
+    /// Consume the object and return all present property values (used when unwinding `json_decode`).
+    pub fn into_prop_values(self) -> Vec<Value> {
+        let mut out: Vec<Value> = self.slots.into_iter().flatten().collect();
+        if let Some(d) = self.dynamic {
+            out.extend(d.map.into_values());
+        }
+        out
+    }
 }
 
 /// Suspended PHP generator state stored on the heap.
@@ -972,8 +1223,8 @@ pub struct GeneratorObject {
     /// Frame state preserved across `yield` / resume.
     pub foreach_stack: Vec<ForeachTarget>,
     pub finally_stack: Vec<PendingAction>,
-    pub called_class: Option<Vec<u8>>,
-    pub declaring_class: Option<Vec<u8>>,
+    pub called_class: Option<PhpStr>,
+    pub declaring_class: Option<PhpStr>,
     pub closure_statics: Vec<RefId>,
     /// Number of `@` operators open inside the generator body at the suspension point.
     pub suppress_extra: u32,
@@ -1024,16 +1275,24 @@ impl ClosureObject {
 impl ObjectInstance {
     /// Append every owned property handle to `out` in declaration order.
     fn collect_children(&self, out: &mut Vec<Value>) {
-        if self.prop_order.len() != self.props.len() {
-            // Order metadata out of sync: ownership is defined by `props` alone.
-            out.extend(self.props.values().filter(|v| v.is_heap_handle()).cloned());
-            return;
-        }
-        for name in &self.prop_order {
-            if let Some(v) = self.props.get(name)
+        for slot in &self.slots {
+            if let Some(v) = slot
                 && v.is_heap_handle()
             {
                 out.push(v.clone());
+            }
+        }
+        if let Some(d) = &self.dynamic {
+            if d.order.len() != d.map.len() {
+                out.extend(d.map.values().filter(|v| v.is_heap_handle()).cloned());
+                return;
+            }
+            for name in &d.order {
+                if let Some(v) = d.map.get(name)
+                    && v.is_heap_handle()
+                {
+                    out.push(v.clone());
+                }
             }
         }
     }

@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use crate::bytecode::ClassKind;
 use crate::heap::{ArrayId, ArrayKey, ObjectId, ObjectInstance, PhpArray, normalize_class_name};
 use crate::native::{Call, Fail, NativeDecl, NativeResult, string};
-use crate::tables::PropMap;
 use crate::value::{Value, format_php_float_repr, given_type_name};
 use crate::vm::Vm;
 
@@ -159,7 +158,7 @@ fn write_object(
     }
     if let Some(def) = &def {
         if def.kind == ClassKind::Enum {
-            let case = vm.heap.object(oid).props.get(b"name").cloned();
+            let case = vm.heap.object(oid).get_prop(b"name").cloned();
             let case = case.map_or_else(Vec::new, |v| v.to_echo_bytes(&vm.heap));
             let name = [&class[..], b":", &case].concat();
             w.out.extend(format!("E:{}:\"", name.len()).into_bytes());
@@ -185,8 +184,10 @@ fn write_object(
     w.held.extend(items.iter().map(|(_, v)| v.clone()));
     // The copy above does not show which values are references.
     let object = vm.heap.object(oid).clone();
-    let present = object.prop_order.iter().filter_map(|k| object.props.get(k));
-    let present = present.filter(|v| !matches!(v, Value::Undefined));
+    let present = object
+        .iter_props()
+        .map(|(_, v)| v)
+        .filter(|v| !matches!(v, Value::Undefined));
     for (item, v) in items.iter_mut().zip(present) {
         item.1 = v.clone();
     }
@@ -354,7 +355,7 @@ impl Reader {
         match place {
             Place::Root => Some(self.root.clone()),
             Place::Element(id, key) => vm.heap.array(*id).get(key).cloned(),
-            Place::Property(oid, key) => vm.heap.object(*oid).props.get(key).cloned(),
+            Place::Property(oid, key) => vm.heap.object(*oid).get_prop(key).cloned(),
         }
     }
 
@@ -363,13 +364,7 @@ impl Reader {
         let old = match place {
             Place::Root => Some(std::mem::replace(&mut self.root, v)),
             Place::Element(id, key) => vm.heap.array_mut(*id).insert(key.clone(), v),
-            Place::Property(oid, key) => {
-                let object = vm.heap.object_mut(*oid);
-                if !object.props.contains_key(key) {
-                    object.prop_order.push(key.clone());
-                }
-                object.props.insert(key.clone(), v)
-            }
+            Place::Property(oid, key) => vm.heap.object_mut(*oid).set_prop(key.clone(), v),
         };
         self.replaced.extend(old);
     }
@@ -742,21 +737,10 @@ fn read_object(
             return Err(c.throw(vm, b"Exception", msg).into());
         }
         None => {
-            let mut object = ObjectInstance {
-                class_name: if plain {
-                    b"stdClass".to_vec()
-                } else {
-                    INCOMPLETE.to_vec()
-                },
-                prop_order: Vec::new(),
-                props: PropMap::new(),
-                destroyed: false,
-            };
+            let mut object =
+                ObjectInstance::dynamic_only(if plain { &b"stdClass"[..] } else { INCOMPLETE });
             if !plain {
-                object.prop_order.push(INCOMPLETE_NAME.to_vec());
-                object
-                    .props
-                    .insert(INCOMPLETE_NAME.to_vec(), string(written.clone()));
+                object.set_prop(INCOMPLETE_NAME.to_vec(), string(written.clone()));
             }
             vm.heap.alloc_object(object)
         }
@@ -787,8 +771,7 @@ fn read_object(
             let v = vm
                 .heap
                 .object(object)
-                .props
-                .get(&key)
+                .get_prop(&key)
                 .cloned()
                 .unwrap_or(Value::Null);
             if vm

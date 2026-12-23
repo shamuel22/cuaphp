@@ -9,13 +9,17 @@ use crate::bytecode::{
     Program, Reg, UnitId,
 };
 use crate::heap::{
-    ArrayKey, ClassDef, ClosureId, ClosureObject, ForeachTarget, GeneratorStatus, NativeCallable,
-    PhpArray, RefId, normalize_class_name,
+    ArrayKey, ClassDef, ClassId, ClosureId, ClosureObject, ForeachTarget, GeneratorStatus,
+    NativeCallable, PhpArray, RefId, normalize_class_name,
 };
 use crate::host::{Diagnostic, Host};
 use crate::stdlib::BuiltinOutcome;
-use crate::value::{Value, given_type_name};
-use crate::vm::{CallFrame, E_WARNING, NewInstance, Resume, Vm};
+use crate::value::{PhpStr, Value, given_type_name};
+use crate::vm::{
+    CALL_IC_BITS, CALL_IC_LEN, CallFrame, CallIcEntry, CallIcTarget, E_WARNING, METHOD_IC_BITS,
+    METHOD_IC_LEN, MethodIcEntry, NewIcEntry, NewInstance, Resume, SMALL_IC_BITS, SMALL_IC_LEN,
+    StaticIcEntry, Vm, ic_index,
+};
 
 type Res<T> = Result<T, Diagnostic>;
 
@@ -23,8 +27,17 @@ type Res<T> = Result<T, Diagnostic>;
 pub(crate) struct At<'a> {
     pub(crate) unit: &'a Program,
     pub(crate) unit_id: UnitId,
+    pub(crate) func_id: FuncId,
+    pub(crate) pc: usize,
     pub(crate) chunk: &'a FunctionChunk,
     pub(crate) line: Option<u32>,
+}
+
+impl At<'_> {
+    #[inline]
+    pub(crate) fn site(&self) -> Option<u64> {
+        crate::vm::ic_site(self.unit_id, self.func_id, self.pc)
+    }
 }
 
 fn lossy(b: &[u8]) -> std::borrow::Cow<'_, str> {
@@ -104,6 +117,7 @@ impl Vm {
                 scratch.cur_pc = f.cur_pc;
                 scratch.called_class = f.called_class.clone();
                 scratch.declaring_class = f.declaring_class.clone();
+                scratch.declaring_class_id = f.declaring_class_id;
                 scratch
             }
             None => CallFrame::new(
@@ -125,17 +139,17 @@ impl Vm {
 
     // --- Functions ---
 
-    /// Function a call site refers to: user-defined, or the name of a built-in one.
-    fn named_target(&self, name: &FnName) -> Result<FuncRef, Vec<u8>> {
+    /// Function a call site refers to: user-defined, or `(lowercase_name, used_fallback)`.
+    fn named_target<'a>(&self, name: &'a FnName) -> Result<FuncRef, (&'a [u8], bool)> {
         if let Some(f) = self.user_function(&name.lower) {
             return Ok(f);
         }
         match &name.fallback {
             Some(global) => match self.user_function(global) {
                 Some(f) => Ok(f),
-                None => Err(global.clone()),
+                None => Err((global.as_slice(), true)),
             },
-            None => Err(name.lower.clone()),
+            None => Err((name.lower.as_slice(), false)),
         }
     }
 
@@ -150,15 +164,73 @@ impl Vm {
     ) -> Res<()> {
         let spec = &at.chunk.call_specs[call_spec as usize];
         let name = &at.chunk.fn_names[name as usize];
+        let site = at.site();
+        if let Some(site_tag) = site
+            && !self.call_ic.is_empty()
+        {
+            let entry = self.call_ic[ic_index(site_tag, CALL_IC_BITS)];
+            if entry.site == site_tag && (!entry.check_epoch || entry.epoch == self.fn_table_epoch)
+            {
+                match entry.target {
+                    CallIcTarget::User(f) => {
+                        return self.call_user(frames, at, Callee::function(f), spec, dst, host);
+                    }
+                    CallIcTarget::Builtin { use_fallback } => {
+                        let builtin = if use_fallback {
+                            name.fallback.as_deref().unwrap_or(&name.lower)
+                        } else {
+                            &name.lower
+                        };
+                        let outcome =
+                            self.invoke_builtin(builtin, spec, frames, host, at.unit_id, at.line)?;
+                        self.drop_arg_temps(frames, spec);
+                        return self.deliver(frames, dst, outcome);
+                    }
+                    CallIcTarget::Empty => {}
+                }
+            }
+        }
         match self.named_target(name) {
-            Ok(f) => self.call_user(frames, at, Callee::function(f), spec, dst, host),
-            Err(builtin) => {
-                if !crate::stdlib::is_builtin_function(&builtin) {
+            Ok(f) => {
+                if let Some(site_tag) = site {
+                    if self.call_ic.is_empty() {
+                        self.call_ic = vec![CallIcEntry::EMPTY; CALL_IC_LEN];
+                    }
+                    // Namespaced fallback to a global user function can be shadowed if a
+                    // namespaced function of the same name is declared later.
+                    let via_fallback =
+                        name.fallback.is_some() && self.user_function(&name.lower).is_none();
+                    let idx = ic_index(site_tag, CALL_IC_BITS);
+                    self.call_ic[idx] = CallIcEntry {
+                        site: site_tag,
+                        epoch: self.fn_table_epoch,
+                        check_epoch: via_fallback,
+                        target: CallIcTarget::User(f),
+                    };
+                }
+                self.call_user(frames, at, Callee::function(f), spec, dst, host)
+            }
+            Err((builtin, used_fallback)) => {
+                if !crate::stdlib::is_builtin_function(builtin) {
                     let msg = format!("Call to undefined function {}()", lossy(&name.display));
                     return Err(self.error(frames, msg));
                 }
+                if let Some(site_tag) = site {
+                    if self.call_ic.is_empty() {
+                        self.call_ic = vec![CallIcEntry::EMPTY; CALL_IC_LEN];
+                    }
+                    let idx = ic_index(site_tag, CALL_IC_BITS);
+                    self.call_ic[idx] = CallIcEntry {
+                        site: site_tag,
+                        epoch: self.fn_table_epoch,
+                        check_epoch: used_fallback,
+                        target: CallIcTarget::Builtin {
+                            use_fallback: used_fallback,
+                        },
+                    };
+                }
                 let outcome =
-                    self.invoke_builtin(&builtin, spec, frames, host, at.unit_id, at.line)?;
+                    self.invoke_builtin(builtin, spec, frames, host, at.unit_id, at.line)?;
                 self.drop_arg_temps(frames, spec);
                 self.deliver(frames, dst, outcome)
             }
@@ -293,13 +365,57 @@ impl Vm {
         spec: &CallSpec,
         host: &mut dyn Host,
     ) -> Res<()> {
-        let (_, class) = self.class_target(frames, at, class)?;
-        if normalize_class_name(&class) == "closure" {
+        let site = at.site();
+        let cacheable = self.trial.is_none()
+            && matches!(class, NameRef::Const(cid) if !is_relative(super::unit_bytes(at.unit, cid)));
+        if cacheable
+            && let Some(site_tag) = site
+            && !self.new_ic.is_empty()
+        {
+            let scope_id = frames
+                .last()
+                .map_or(ClassId::NONE, |f| f.declaring_class_id);
+            let idx = ic_index(site_tag, SMALL_IC_BITS);
+            if self.new_ic[idx].site == site_tag
+                && self.new_ic[idx].scope_id == scope_id
+                && let Some(cdef) = self.new_ic[idx].cdef.clone()
+            {
+                let ctor = self.new_ic[idx].ctor.clone();
+                if cdef.has_thunks {
+                    self.resolve_class_thunks(frames, &cdef, host)?;
+                }
+                let oid = self.allocate_instance(&cdef);
+                if cdef.is_throwable {
+                    self.locate_throwable(frames, oid);
+                }
+                let Some(ctor) = ctor else {
+                    self.drop_arg_temps(frames, spec);
+                    self.write_temp(frames, dst, Value::Object(oid));
+                    return Ok(());
+                };
+                let callee = Callee {
+                    new_instance: Some(NewInstance {
+                        oid,
+                        is_clone: false,
+                    }),
+                    ..Callee::method(&ctor, Some(oid), cdef.name.clone())
+                };
+                return self.call_user(frames, at, callee, spec, dst, host);
+            }
+        }
+        let (_, class_bytes) = self.class_target(frames, at, class)?;
+        if normalize_class_name(&class_bytes) == "closure" {
             return Err(self.error(frames, "Instantiation of class Closure is not allowed"));
         }
         let builtin = self.traced(frames, None, |vm, frames| {
-            let made =
-                vm.try_construct_builtin_object(&class, spec, frames, host, at.unit_id, at.line)?;
+            let made = vm.try_construct_builtin_object(
+                &class_bytes,
+                spec,
+                frames,
+                host,
+                at.unit_id,
+                at.line,
+            )?;
             if let Some(BuiltinOutcome::Throw(exc)) = &made {
                 vm.locate_throwable(frames, *exc);
             }
@@ -308,10 +424,10 @@ impl Vm {
         if let Some(outcome) = builtin {
             return self.deliver(frames, dst, outcome);
         }
-        if !self.ensure_class_loaded(frames, &class, host)? {
-            return Err(self.class_not_found(frames, &class));
+        if !self.ensure_class_loaded(frames, &class_bytes, host)? {
+            return Err(self.class_not_found(frames, &class_bytes));
         }
-        let cdef = Rc::clone(&self.classes[&normalize_class_name(&class)]);
+        let cdef = Rc::clone(&self.classes[&normalize_class_name(&class_bytes)]);
         if let Some(what) = uninstantiable_kind(cdef.kind) {
             let msg = format!("Cannot instantiate {what} {}", lossy(&cdef.name));
             return Err(self.error(frames, msg));
@@ -319,10 +435,26 @@ impl Vm {
         self.resolve_class_thunks(frames, &cdef, host)?;
         let ctor = cdef.methods.get(b"__construct".as_slice()).cloned();
         if let Some(m) = &ctor
-            && !self.can_access(frames, &m.owner_class, m.visibility)
+            && !self.can_access_member(frames, m.owner_class_id, &m.owner_class, m.visibility)
         {
             let msg = self.inaccessible_method_message(frames, m, &cdef.name, b"__construct");
             return Err(self.error(frames, msg));
+        }
+        if cacheable
+            && let Some(site_tag) = site
+            && let Some(frame) = frames.last()
+            && (frame.declaring_class.is_none() || frame.declaring_class_id != ClassId::NONE)
+        {
+            if self.new_ic.is_empty() {
+                self.new_ic = vec![NewIcEntry::EMPTY; SMALL_IC_LEN];
+            }
+            let idx = ic_index(site_tag, SMALL_IC_BITS);
+            self.new_ic[idx] = NewIcEntry {
+                site: site_tag,
+                scope_id: frame.declaring_class_id,
+                cdef: Some(Rc::clone(&cdef)),
+                ctor: ctor.clone(),
+            };
         }
         let oid = self.allocate_instance(&cdef);
         if cdef.is_throwable {
@@ -407,13 +539,13 @@ impl Vm {
         }
         let mut copy = self.heap.object(oid).clone();
         copy.destroyed = false;
-        for v in copy.props.values_mut() {
+        copy.for_each_prop_value_mut(|v| {
             // References shared with something else stay shared.
             match v {
                 Value::Ref(rid) if self.heap.ref_refcount(*rid) > 1 => self.heap.retain_ref(*rid),
                 _ => *v = self.heap.clone_deref(v),
             }
-        }
+        });
         let new_oid = self.heap.alloc_object(copy);
         self.heap.release_object(oid);
         let Some(m) = hook else {
@@ -491,9 +623,39 @@ impl Vm {
         spec: &CallSpec,
         host: &mut dyn Host,
     ) -> Res<()> {
+        let site = at.site();
+        if let (NameRef::Const(_), Some(site_tag)) = (method, site)
+            && !self.method_ic.is_empty()
+            && let Some(frame) = frames.last()
+            && let Value::Object(oid) = self.heap.deref_value(&frame.regs[obj.0 as usize])
+        {
+            let oid = *oid;
+            let scope_id = frame.declaring_class_id;
+            let inst = self.heap.object(oid);
+            let class_id = inst.class_id;
+            let idx = ic_index(site_tag, METHOD_IC_BITS);
+            let entry = &self.method_ic[idx];
+            if entry.site == site_tag
+                && entry.class_id == class_id
+                && entry.scope_id == scope_id
+                && let Some(m) = &entry.method
+            {
+                let m = Rc::clone(m);
+                let class = inst.class_name.clone();
+                let this_obj = (!m.is_static).then_some(oid);
+                let callee = Callee::method(&m, this_obj, class);
+                self.heap.retain_object(oid);
+                let res = self.call_user(frames, at, callee, spec, dst, host);
+                self.heap.release_object(oid);
+                return res;
+            }
+        }
         let mname = self.method_name(frames, at, method)?;
         let obj = self.read_deref(frames, obj);
-        let res = self.call_method(frames, at, dst, &obj, mname, spec, host);
+        let cache_site = matches!(method, NameRef::Const(_))
+            .then_some(site)
+            .flatten();
+        let res = self.call_method(frames, at, dst, &obj, mname, spec, cache_site, host);
         self.heap.release_value(&obj);
         res
     }
@@ -525,6 +687,7 @@ impl Vm {
         obj: &Value,
         mname: Vec<u8>,
         spec: &CallSpec,
+        cache_site: Option<u64>,
         host: &mut dyn Host,
     ) -> Res<()> {
         let mlower = mname.to_ascii_lowercase();
@@ -559,9 +722,16 @@ impl Vm {
                 return Err(self.error(frames, msg));
             }
         };
-        let class = self.heap.object(oid).class_name.clone();
-        let ckey = normalize_class_name(&class);
-        let found = self.find_method(&ckey, &mlower);
+        let (class_id, class) = {
+            let inst = self.heap.object(oid);
+            (inst.class_id, inst.class_name.clone())
+        };
+        let cdef = if class_id != ClassId::NONE {
+            Some(Rc::clone(&self.classes_by_id[class_id.0 as usize]))
+        } else {
+            self.class_def(&class).cloned()
+        };
+        let found = cdef.as_ref().and_then(|c| c.methods.get(&mlower).cloned());
         if found.is_none() {
             let builtin = self.traced(frames, None, |vm, frames| {
                 let done = vm.try_call_builtin_object_method(
@@ -578,23 +748,58 @@ impl Vm {
         }
         // A private method of the calling class is meant even if a subclass has one of that name.
         let scope = frames.last().and_then(|f| f.declaring_class.clone());
+        let scope_id = frames
+            .last()
+            .map_or(ClassId::NONE, |f| f.declaring_class_id);
         let own_private = scope
-            .filter(|s| !s.eq_ignore_ascii_case(&class) && self.class_is_instance_of(&class, s))
+            .filter(|s| {
+                if class_id != ClassId::NONE && scope_id != ClassId::NONE {
+                    class_id != scope_id && self.class_is_instance_of_id(class_id, scope_id)
+                } else {
+                    !s.eq_ignore_ascii_case(&class) && self.class_is_instance_of(&class, s)
+                }
+            })
             .and_then(|s| {
-                let m = self.find_method(&normalize_class_name(&s), &mlower)?;
+                let m = if scope_id != ClassId::NONE {
+                    self.classes_by_id[scope_id.0 as usize]
+                        .methods
+                        .get(&mlower)
+                        .cloned()?
+                } else {
+                    self.find_method(&normalize_class_name(&s), &mlower)?
+                };
                 let private = m.visibility == crate::bytecode::Visibility::Private;
                 (private && m.owner_class.eq_ignore_ascii_case(&s)).then_some(m)
             });
         let found = own_private.or(found);
         if let Some(m) = &found
-            && self.can_access(frames, &m.owner_class, m.visibility)
+            && self.can_access_member(frames, m.owner_class_id, &m.owner_class, m.visibility)
         {
+            if let Some(site_tag) = cache_site
+                && class_id != ClassId::NONE
+                && let Some(frame) = frames.last()
+                && (frame.declaring_class.is_none() || frame.declaring_class_id != ClassId::NONE)
+            {
+                if self.method_ic.is_empty() {
+                    self.method_ic = vec![MethodIcEntry::EMPTY; METHOD_IC_LEN];
+                }
+                let idx = ic_index(site_tag, METHOD_IC_BITS);
+                self.method_ic[idx] = MethodIcEntry {
+                    site: site_tag,
+                    class_id,
+                    scope_id: frame.declaring_class_id,
+                    method: Some(Rc::clone(m)),
+                };
+            }
             let this_obj = (!m.is_static).then_some(oid);
             let callee = Callee::method(m, this_obj, class);
             return self.call_user(frames, at, callee, spec, dst, host);
         }
-        if let Some(m) = self.find_method(&ckey, b"__call") {
-            let callee = Callee::method(&m, Some(oid), class);
+        if let Some(m) = cdef
+            .as_ref()
+            .and_then(|c| c.methods.get(b"__call".as_slice()))
+        {
+            let callee = Callee::method(m, Some(oid), class);
             return self.call_magic_method(frames, at, dst, callee, mname, spec, host);
         }
         Err(match &found {
@@ -617,10 +822,45 @@ impl Vm {
         spec: &CallSpec,
         host: &mut dyn Host,
     ) -> Res<()> {
+        let site = at.site();
+        let const_site = match (class, method, site) {
+            (NameRef::Const(_), NameRef::Const(_), Some(s)) => Some(s),
+            _ => None,
+        };
+        if let Some(site_tag) = const_site
+            && !self.static_ic.is_empty()
+        {
+            let scope_id = frames
+                .last()
+                .map_or(ClassId::NONE, |f| f.declaring_class_id);
+            let idx = ic_index(site_tag, SMALL_IC_BITS);
+            if self.static_ic[idx].site == site_tag
+                && self.static_ic[idx].scope_id == scope_id
+                && let Some(m) = self.static_ic[idx].method.clone()
+            {
+                let called = if self.static_ic[idx].is_relative {
+                    frames
+                        .last()
+                        .and_then(|f| f.called_class.clone())
+                        .or_else(|| self.static_ic[idx].class_name.clone())
+                        .unwrap_or_else(PhpStr::empty)
+                } else {
+                    self.static_ic[idx]
+                        .class_name
+                        .clone()
+                        .unwrap_or_else(PhpStr::empty)
+                };
+                let callee = Callee::method(&m, None, called);
+                return self.call_user(frames, at, callee, spec, dst, host);
+            }
+        }
         let mname = self.method_name(frames, at, method)?;
         let mlower = mname.to_ascii_lowercase();
-        let (raw, class) = self.class_target(frames, at, class)?;
-        match (normalize_class_name(&class).as_str(), mlower.as_slice()) {
+        let (raw, class_bytes) = self.class_target(frames, at, class)?;
+        match (
+            normalize_class_name(&class_bytes).as_str(),
+            mlower.as_slice(),
+        ) {
             ("weakreference", b"create") => {
                 let arg = spec
                     .args
@@ -645,14 +885,14 @@ impl Vm {
             _ => {}
         }
         let this = self.current_this_object(frames);
-        if !self.ensure_class_loaded(frames, &class, host)? {
-            return Err(if is_builtin_class(&class) {
-                self.undefined_method(frames, &class, &mname)
+        if !self.ensure_class_loaded(frames, &class_bytes, host)? {
+            return Err(if is_builtin_class(&class_bytes) {
+                self.undefined_method(frames, &class_bytes, &mname)
             } else {
-                self.class_not_found(frames, &class)
+                self.class_not_found(frames, &class_bytes)
             });
         }
-        let ckey = normalize_class_name(&class);
+        let ckey = normalize_class_name(&class_bytes);
         let cdef = Rc::clone(&self.classes[&ckey]);
         if cdef.kind == ClassKind::Enum
             && let Some(v) = self.call_enum_static(frames, &cdef, &mlower, spec)?
@@ -660,19 +900,25 @@ impl Vm {
             self.write_temp(frames, dst, v);
             return Ok(());
         }
-        let called = if is_relative(&raw) {
+        let rel = is_relative(&raw);
+        let called = if rel {
             frames.last().and_then(|f| f.called_class.clone())
         } else {
             None
         }
         .unwrap_or_else(|| cdef.name.clone());
-        let found = self.find_method(&ckey, &mlower);
+        let found = cdef.methods.get(&mlower).cloned();
         // `$this` flows into `parent::m()`, `self::m()` and `Ancestor::m()` calls.
         let this = this.filter(|oid| {
-            self.class_is_instance_of(&self.heap.object(*oid).class_name, &cdef.name)
+            let inst = self.heap.object(*oid);
+            if inst.class_id != ClassId::NONE {
+                self.class_is_instance_of_id(inst.class_id, cdef.id)
+            } else {
+                self.class_is_instance_of(&inst.class_name, &cdef.name)
+            }
         });
         if let Some(m) = &found
-            && self.can_access(frames, &m.owner_class, m.visibility)
+            && self.can_access_member(frames, m.owner_class_id, &m.owner_class, m.visibility)
         {
             if m.is_abstract {
                 let msg = format!(
@@ -689,6 +935,26 @@ impl Vm {
                     lossy(&m.name)
                 );
                 return Err(self.error(frames, msg));
+            }
+            // Cache static method calls for constant non-`static::` class targets (`A::m()`,
+            // `self::m()`, `parent::m()`). `static::m()` depends on late-static `called_class`.
+            if let Some(site_tag) = const_site
+                && m.is_static
+                && !raw.eq_ignore_ascii_case(b"static")
+                && let Some(frame) = frames.last()
+                && (frame.declaring_class.is_none() || frame.declaring_class_id != ClassId::NONE)
+            {
+                if self.static_ic.is_empty() {
+                    self.static_ic = vec![StaticIcEntry::EMPTY; SMALL_IC_LEN];
+                }
+                let idx = ic_index(site_tag, SMALL_IC_BITS);
+                self.static_ic[idx] = StaticIcEntry {
+                    site: site_tag,
+                    scope_id: frame.declaring_class_id,
+                    class_name: Some(cdef.name.clone()),
+                    is_relative: rel,
+                    method: Some(Rc::clone(m)),
+                };
             }
             let this = this.filter(|_| !m.is_static);
             let scope = match this {
@@ -821,8 +1087,8 @@ impl Vm {
                 let name = &at.chunk.fn_names[n as usize];
                 let target = match self.named_target(name) {
                     Ok(f) => ResolvedCallable::User(Callee::function(f)),
-                    Err(builtin) if crate::stdlib::is_builtin_function(&builtin) => {
-                        ResolvedCallable::Builtin(builtin)
+                    Err((builtin, _)) if crate::stdlib::is_builtin_function(builtin) => {
+                        ResolvedCallable::Builtin(builtin.to_vec())
                     }
                     Err(_) => {
                         let msg = format!("Call to undefined function {}()", lossy(&name.display));
@@ -983,7 +1249,7 @@ impl Vm {
         if let Some(oid) = new_this {
             self.heap.retain_object(oid);
             // Bound closures always have a scope.
-            declaring.get_or_insert_with(|| b"Closure".to_vec());
+            declaring.get_or_insert_with(|| PhpStr::from_slice(b"Closure"));
         }
         copy.bound_this = new_this;
         copy.called_class = match new_this {
@@ -1118,7 +1384,7 @@ impl Vm {
         Ok(match callee {
             CalleeRef::Named(n) => match self.named_target(&at.chunk.fn_names[n as usize]) {
                 Ok(f) => self.param_by_ref(f, index),
-                Err(name) => builtin(&name),
+                Err((name, _)) => builtin(name),
             },
             CalleeRef::Value(r) => {
                 let v = self.read_deref(frames, r);
@@ -1174,9 +1440,12 @@ impl Vm {
         class: Option<&[u8]>,
         host: &mut dyn Host,
     ) -> Res<Value> {
+        let class_str = class.map(PhpStr::from_slice);
+        let class_id = class.map_or(ClassId::NONE, |c| self.class_id_of(c));
         let callee = Callee {
-            called_class: class.map(<[u8]>::to_vec),
-            declaring_class: class.map(<[u8]>::to_vec),
+            called_class: class_str.clone(),
+            declaring_class: class_str,
+            declaring_class_id: class_id,
             ..Callee::function(thunk)
         };
         self.invoke_callee(frames, callee, Vec::new(), host)

@@ -897,7 +897,9 @@ impl Vm {
             heap: self.heap.duplicate()?,
             units: self.units.clone(),
             fn_table: self.fn_table.clone(),
+            fn_table_epoch: self.fn_table_epoch,
             classes: self.classes.clone(),
+            classes_by_id: self.classes_by_id.clone(),
             autoloaders: self.autoloaders.clone(),
             constants: self.constants.clone(),
             superglobals: self.superglobals.clone(),
@@ -967,6 +969,12 @@ impl Vm {
             fatal_trace: None,
             threw: false,
             main_depth: None,
+            prop_ic: Vec::new(),
+            method_ic: Vec::new(),
+            static_ic: Vec::new(),
+            call_ic: Vec::new(),
+            new_ic: Vec::new(),
+            instof_ic: Vec::new(),
         })
     }
 

@@ -166,14 +166,11 @@ impl Vm {
     /// Record where a throwable was created, unless that is known.
     pub(crate) fn locate_throwable(&mut self, frames: &[CallFrame], oid: ObjectId) {
         let key = self.throwable_key(oid, b"trace");
-        if !matches!(
-            self.heap.object(oid).props.get(&key),
-            Some(Value::Undefined)
-        ) {
+        if !matches!(self.heap.object(oid).get_prop(&key), Some(Value::Undefined)) {
             return;
         }
         if matches!(
-            self.heap.object(oid).props.get(b"file".as_slice()),
+            self.heap.object(oid).get_prop(b"file"),
             Some(Value::Undefined)
         ) {
             let (unit, line) = self.current_site(frames);
@@ -232,7 +229,7 @@ impl Vm {
         });
         let args = args.collect();
         let entry = TraceEntry {
-            class: target.declaring_class.clone(),
+            class: target.declaring_class.as_ref().map(|s| s.to_vec()),
             is_static: target.this_obj.is_none(),
             args: Some(args),
             ..TraceEntry::function(plain_name(name).to_vec())
@@ -408,7 +405,7 @@ impl Vm {
         }
         args.extend(frame.extra_args.iter().map(|v| (None, self.copy(v))));
         TraceEntry {
-            class: frame.declaring_class.clone(),
+            class: frame.declaring_class.as_ref().map(|s| s.to_vec()),
             is_static: this.is_none(),
             object: this.map(|v| self.copy(&v)),
             args: Some(args),
@@ -619,7 +616,7 @@ impl Vm {
                     && self
                         .class_def(class.as_bytes())
                         .is_some_and(|c| c.kind == ClassKind::Enum)
-                    && let Some(name) = self.heap.object(*oid).props.get(b"name".as_slice())
+                    && let Some(name) = self.heap.object(*oid).get_prop(b"name")
                 {
                     let name = name.to_echo_bytes(&self.heap);
                     return [class.as_bytes(), b"::", &name].concat();
@@ -648,9 +645,9 @@ impl Vm {
             return ("Throwable".to_string(), String::new(), None, 0);
         };
         let obj = self.heap.object(*oid);
-        let prop = |name: &[u8]| obj.props.get(name).map(|v| v.to_echo_bytes(&self.heap));
+        let prop = |name: &[u8]| obj.get_prop(name).map(|v| v.to_echo_bytes(&self.heap));
         let file = prop(b"file").filter(|f| !f.is_empty());
-        let line = obj.props.get(b"line".as_slice());
+        let line = obj.get_prop(b"line");
         (
             text(&obj.class_name),
             text(&prop(b"message").unwrap_or_default()),
@@ -669,7 +666,7 @@ impl Vm {
             }
             chain.push(oid);
             let key = self.throwable_key(oid, b"previous");
-            let Some(prev) = self.heap.object(oid).props.get(&key) else {
+            let Some(prev) = self.heap.object(oid).get_prop(&key) else {
                 break;
             };
             cur = self.heap.deref_value(prev);
@@ -681,8 +678,7 @@ impl Vm {
     fn throwable_message_len(&self, oid: ObjectId) -> usize {
         self.heap
             .object(oid)
-            .props
-            .get(b"message".as_slice())
+            .get_prop(b"message")
             .map_or(0, |v| match self.heap.deref_value(v) {
                 Value::Bytes(b) => b.len(),
                 _ => 64,
@@ -713,8 +709,7 @@ impl Vm {
             let trace = self
                 .heap
                 .object(oid)
-                .props
-                .get(&trace_key)
+                .get_prop(&trace_key)
                 .map_or_else(|| b"#0 {main}".to_vec(), |t| self.trace_string(t));
             let trace_str = String::from_utf8_lossy(&trace);
             let prefix = if idx == 0 { "" } else { "\n\nNext " };
@@ -771,8 +766,7 @@ impl Vm {
             let trace = self
                 .heap
                 .object(oid)
-                .props
-                .get(&trace_key)
+                .get_prop(&trace_key)
                 .map_or_else(|| b"#0 {main}".to_vec(), |t| self.trace_string(t));
             let trace_str = String::from_utf8_lossy(&trace);
             let prefix = if idx == 0 { "" } else { "\n\nNext " };

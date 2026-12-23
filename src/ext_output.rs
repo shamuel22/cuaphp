@@ -105,7 +105,7 @@ fn ob_start(vm: &mut Vm, c: &mut Call) -> NativeResult {
             Value::Array(id) => {
                 let part = |i| vm.heap.array(*id).get(&ArrayKey::Int(i));
                 let class = match part(0).map(|v| vm.heap.deref_value(v)) {
-                    Some(Value::Object(oid)) => vm.heap.object(*oid).class_name.clone(),
+                    Some(Value::Object(oid)) => vm.heap.object(*oid).class_name.to_vec(),
                     Some(v) => v.to_echo_bytes(&vm.heap),
                     None => Vec::new(),
                 };

@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use crate::bytecode::{ClassKind, FetchMode, NameRef, Program, Reg, TypeHint, Visibility};
 use crate::heap::{
-    ArrayId, ArrayKey, ObjectId, PhpArray, RefId, RuntimePropDef, normalize_class_name,
+    ArrayId, ArrayKey, ClassId, ObjectId, PhpArray, RefId, RuntimePropDef, normalize_class_name,
 };
 use crate::host::{Diagnostic, Host};
 use crate::stdlib::BuiltinOutcome;
@@ -16,7 +16,8 @@ use crate::value::{
     Number, Value, given_type_name, parse_strict_numeric_string, type_hint_display,
 };
 use crate::vm::{
-    CallFrame, E_DEPRECATED, E_NOTICE, E_WARNING, PhpError, Vm, unit_bytes, visibility_name,
+    CallFrame, E_DEPRECATED, E_NOTICE, E_WARNING, PROP_IC_BITS, PROP_IC_LEN, PhpError, PropIcEntry,
+    PropWriteKind, Vm, ic_index, unit_bytes, visibility_name,
 };
 
 /// Where a value is stored. Array and object handles are kept alive by what contains them.
@@ -25,7 +26,9 @@ pub(crate) enum Loc {
     Slot(Reg),
     Ref(RefId),
     Elem(ArrayId, ArrayKey),
-    /// Object and the key the property is stored under.
+    /// Declared property slot on an object (zero key allocation).
+    PropSlot(ObjectId, usize),
+    /// Dynamic/undeclared object property key.
     Prop(ObjectId, Vec<u8>),
     /// Result of a call, kept in `ElemPath::held`. Writing to it has no lasting effect.
     Temp(usize),
@@ -47,7 +50,7 @@ enum Container {
 
 /// What a property name means in the current scope.
 enum PropLookup {
-    Declared(Rc<RuntimePropDef>),
+    Declared(usize, Rc<RuntimePropDef>),
     Denied(Rc<RuntimePropDef>),
     /// Dynamic, or missing.
     Undeclared,
@@ -480,10 +483,16 @@ impl Vm {
             Loc::Slot(r) => &frames.last().expect("active frame").regs[r.0 as usize],
             Loc::Ref(rid) => self.heap.ref_val(*rid),
             Loc::Elem(id, k) => self.heap.array(*id).get(k).unwrap_or(&Value::Undefined),
-            Loc::Prop(oid, k) => {
-                let props = &self.heap.object(*oid).props;
-                props.get(k).unwrap_or(&Value::Undefined)
-            }
+            Loc::PropSlot(oid, slot) => self
+                .heap
+                .object(*oid)
+                .slot(*slot)
+                .unwrap_or(&Value::Undefined),
+            Loc::Prop(oid, k) => self
+                .heap
+                .object(*oid)
+                .get_prop(k)
+                .unwrap_or(&Value::Undefined),
             Loc::Temp(i) => &held[*i],
         }
     }
@@ -520,16 +529,16 @@ impl Vm {
                 .array_mut(*id)
                 .insert(k.clone(), val)
                 .unwrap_or(Value::Undefined),
-            Loc::Prop(oid, k) => {
-                let inst = self.heap.object_mut(*oid);
-                let old = inst.props.insert(k.clone(), val);
-                // Every property is in `prop_order`, so equal lengths rule out a stale entry.
-                let complete = inst.prop_order.len() + 1 == inst.props.len();
-                if old.is_none() && (complete || !inst.prop_order.contains(k)) {
-                    inst.prop_order.push(k.clone());
-                }
-                old.unwrap_or(Value::Undefined)
-            }
+            Loc::PropSlot(oid, slot) => self
+                .heap
+                .object_mut(*oid)
+                .set_slot(*slot, val)
+                .unwrap_or(Value::Undefined),
+            Loc::Prop(oid, k) => self
+                .heap
+                .object_mut(*oid)
+                .set_prop(k.clone(), val)
+                .unwrap_or(Value::Undefined),
             Loc::Temp(i) => std::mem::replace(&mut held[*i], val),
         }
     }
@@ -1084,32 +1093,226 @@ impl Vm {
     // --- Properties ---
 
     fn lookup_prop(&self, frames: &[CallFrame], oid: ObjectId, name: &[u8]) -> PropLookup {
-        let class = &self.heap.object(oid).class_name;
-        let Some(cdef) = self.class_def(class) else {
+        let inst = self.heap.object(oid);
+        let Some(layout) = &inst.layout else {
             return PropLookup::Undeclared;
         };
-        let scope = frames.last().and_then(|f| f.declaring_class.as_deref());
-        let mut plain = None;
-        for p in cdef.properties.iter().filter(|p| !p.is_static) {
-            if p.name != name {
-                continue;
-            }
-            if p.key.first() == Some(&0) {
-                // Private to an ancestor: exists only for the ancestor's own code.
-                if scope.is_some_and(|s| s.eq_ignore_ascii_case(&p.owner_class)) {
-                    return PropLookup::Declared(Rc::clone(p));
+        if !layout.ancestor_privates.is_empty()
+            && let Some(scope) = frames.last().and_then(|f| f.declaring_class.as_deref())
+        {
+            let scope_id = frames
+                .last()
+                .map_or(ClassId::NONE, |f| f.declaring_class_id);
+            for &slot in &layout.ancestor_privates {
+                let p = &layout.props[slot];
+                if p.name == name
+                    && ((scope_id != ClassId::NONE && scope_id == p.owner_class_id)
+                        || scope.eq_ignore_ascii_case(&p.owner_class))
+                {
+                    return PropLookup::Declared(slot, Rc::clone(p));
                 }
-                continue;
             }
-            plain = Some(p);
         }
-        match plain {
-            Some(p) if self.can_access(frames, &p.owner_class, p.visibility) => {
-                PropLookup::Declared(Rc::clone(p))
+        let Some(&slot) = layout.plain_by_name.get(name) else {
+            return PropLookup::Undeclared;
+        };
+        let p = &layout.props[slot];
+        if self.can_access_member(frames, p.owner_class_id, &p.owner_class, p.visibility) {
+            PropLookup::Declared(slot, Rc::clone(p))
+        } else {
+            PropLookup::Denied(Rc::clone(p))
+        }
+    }
+
+    fn prop_write_kind(def: &RuntimePropDef) -> PropWriteKind {
+        if def.is_readonly || def.set_visibility.is_some() {
+            return PropWriteKind::Slow;
+        }
+        match &def.type_hint {
+            None => PropWriteKind::Untyped,
+            Some(TypeHint::Int) => PropWriteKind::Int,
+            Some(TypeHint::Float) => PropWriteKind::Float,
+            Some(TypeHint::Bool) => PropWriteKind::Bool,
+            Some(TypeHint::String) => PropWriteKind::String,
+            Some(_) => PropWriteKind::Slow,
+        }
+    }
+
+    fn record_prop_ic(
+        &mut self,
+        site: Option<u64>,
+        frames: &[CallFrame],
+        class_id: ClassId,
+        slot: usize,
+        def: &RuntimePropDef,
+    ) {
+        let Some(site) = site else {
+            return;
+        };
+        if class_id == ClassId::NONE {
+            return;
+        }
+        let Some(frame) = frames.last() else {
+            return;
+        };
+        if frame.declaring_class.is_some() && frame.declaring_class_id == ClassId::NONE {
+            return;
+        }
+        if self.prop_ic.is_empty() {
+            self.prop_ic = vec![PropIcEntry::EMPTY; PROP_IC_LEN];
+        }
+        let idx = ic_index(site, PROP_IC_BITS);
+        self.prop_ic[idx] = PropIcEntry {
+            site,
+            class_id,
+            scope_id: frame.declaring_class_id,
+            slot: slot as u32,
+            write_kind: Self::prop_write_kind(def),
+        };
+    }
+
+    /// Inline-cached `PropGet` for constant property names.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn op_prop_get(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        unit: &Program,
+        site: Option<u64>,
+        dst: Reg,
+        obj_reg: Reg,
+        prop: NameRef,
+        quiet: bool,
+        host: &mut dyn Host,
+    ) -> Res<()> {
+        if let (NameRef::Const(cid), Some(site_tag)) = (prop, site) {
+            if !self.prop_ic.is_empty()
+                && let Some(frame) = frames.last()
+                && let Value::Object(oid) = self.heap.deref_value(&frame.regs[obj_reg.0 as usize])
+            {
+                let oid = *oid;
+                let scope_id = frame.declaring_class_id;
+                let entry = self.prop_ic[ic_index(site_tag, PROP_IC_BITS)];
+                if entry.site == site_tag && entry.scope_id == scope_id {
+                    let inst = self.heap.object(oid);
+                    if inst.class_id == entry.class_id
+                        && let Some(v) = inst.slot(entry.slot as usize)
+                        && !matches!(v, Value::Undefined)
+                    {
+                        let out = match v {
+                            Value::Ref(rid) => {
+                                let r = Value::Ref(*rid);
+                                let v = self.heap.clone_deref(&r);
+                                if matches!(v, Value::Undefined) {
+                                    None
+                                } else {
+                                    Some(v)
+                                }
+                            }
+                            v if !v.is_heap_handle() => Some(v.clone()),
+                            v => {
+                                let cloned = v.clone();
+                                self.heap.retain_value(&cloned);
+                                Some(cloned)
+                            }
+                        };
+                        if let Some(out) = out {
+                            self.write_temp(frames, dst, out);
+                            return Ok(());
+                        }
+                    }
+                }
             }
-            Some(p) => PropLookup::Denied(Rc::clone(p)),
-            None => PropLookup::Undeclared,
+            let name = unit_bytes(unit, cid);
+            let obj = self.read_deref(frames, obj_reg);
+            let res = self.read_property_with_ic(frames, host, &obj, name, quiet, Some(site_tag));
+            self.heap.release_value(&obj);
+            self.write_temp(frames, dst, res?);
+            return Ok(());
         }
+        let name = self.name_bytes(frames, unit, prop, host)?;
+        let obj = self.read_deref(frames, obj_reg);
+        let res = self.read_property(frames, host, &obj, &name, quiet);
+        self.heap.release_value(&obj);
+        self.write_temp(frames, dst, res?);
+        Ok(())
+    }
+
+    /// Inline-cached `PropSet` for constant property names.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn op_prop_set(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        unit: &Program,
+        site: Option<u64>,
+        dst: Reg,
+        obj_reg: Reg,
+        prop: NameRef,
+        val_reg: Reg,
+        host: &mut dyn Host,
+    ) -> Res<()> {
+        if let (NameRef::Const(cid), Some(site_tag)) = (prop, site) {
+            if !self.prop_ic.is_empty()
+                && let Some(frame) = frames.last()
+                && let Value::Object(oid) = self.heap.deref_value(&frame.regs[obj_reg.0 as usize])
+            {
+                let oid = *oid;
+                let scope_id = frame.declaring_class_id;
+                let entry = self.prop_ic[ic_index(site_tag, PROP_IC_BITS)];
+                if entry.site == site_tag
+                    && entry.scope_id == scope_id
+                    && entry.write_kind != PropWriteKind::Slow
+                {
+                    let inst = self.heap.object(oid);
+                    if inst.class_id == entry.class_id
+                        && matches!(
+                            inst.slot(entry.slot as usize),
+                            Some(v) if !matches!(v, Value::Ref(_))
+                        )
+                    {
+                        let val_peek = self.heap.deref_value(&frame.regs[val_reg.0 as usize]);
+                        let type_ok = match entry.write_kind {
+                            PropWriteKind::Untyped => true,
+                            PropWriteKind::Int => matches!(val_peek, Value::Int(_)),
+                            PropWriteKind::Float => matches!(val_peek, Value::Float(_)),
+                            PropWriteKind::Bool => matches!(val_peek, Value::Bool(_)),
+                            PropWriteKind::String => matches!(val_peek, Value::Bytes(_)),
+                            PropWriteKind::Slow => false,
+                        };
+                        if type_ok {
+                            let val = self.take_temp(frames, val_reg);
+                            if val.is_heap_handle() {
+                                self.heap.retain_value(&val);
+                            }
+                            let old = self
+                                .heap
+                                .object_mut(oid)
+                                .set_slot(entry.slot as usize, val.clone());
+                            if let Some(old) = old
+                                && old.is_heap_handle()
+                            {
+                                self.heap.release_value(&old);
+                            }
+                            self.write_temp(frames, dst, val);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            let name = unit_bytes(unit, cid);
+            let obj = self.read_deref(frames, obj_reg);
+            let val = self.take_temp(frames, val_reg);
+            let res = self.assign_property_with_ic(frames, host, &obj, name, val, Some(site_tag));
+            self.heap.release_value(&obj);
+            self.write_temp(frames, dst, res?);
+            return Ok(());
+        }
+        let name = self.name_bytes(frames, unit, prop, host)?;
+        let obj = self.read_deref(frames, obj_reg);
+        let val = self.take_temp(frames, val_reg);
+        let res = self.assign_property(frames, host, &obj, &name, val);
+        self.heap.release_value(&obj);
+        self.write_temp(frames, dst, res?);
+        Ok(())
     }
 
     /// Call `__get()` and the like, unless this very access already runs inside such a call.
@@ -1171,6 +1374,18 @@ impl Vm {
         name: &[u8],
         quiet: bool,
     ) -> Res<Value> {
+        self.read_property_with_ic(frames, host, obj, name, quiet, None)
+    }
+
+    fn read_property_with_ic(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
+        obj: &Value,
+        name: &[u8],
+        quiet: bool,
+        ic_site: Option<u64>,
+    ) -> Res<Value> {
         let oid = match obj {
             Value::Object(oid) => *oid,
             Value::Closure(_) if !quiet => {
@@ -1195,14 +1410,17 @@ impl Vm {
         };
         self.check_prop_name(frames, name)?;
         let found = self.lookup_prop(frames, oid, name);
-        let key = match &found {
-            PropLookup::Declared(p) => &p.key,
-            _ => name,
-        };
         let mut unset = true;
-        if !matches!(found, PropLookup::Denied(_))
-            && let Some(v) = self.heap.object(oid).props.get(key).cloned()
-        {
+        let stored = match &found {
+            PropLookup::Declared(slot, def) => {
+                let class_id = self.heap.object(oid).class_id;
+                self.record_prop_ic(ic_site, frames, class_id, *slot, def);
+                self.heap.object(oid).slot(*slot).cloned()
+            }
+            PropLookup::Undeclared => self.heap.object(oid).get_prop(name).cloned(),
+            PropLookup::Denied(_) => None,
+        };
+        if let Some(v) = stored {
             match self.heap.clone_deref(&v) {
                 Value::Undefined => unset = false,
                 v => return Ok(v),
@@ -1230,7 +1448,7 @@ impl Vm {
         }
         match found {
             PropLookup::Denied(def) => Err(self.denied(frames, oid, &def)),
-            PropLookup::Declared(def) if def.type_hint.is_some() => {
+            PropLookup::Declared(_, def) if def.type_hint.is_some() => {
                 let msg = format!(
                     "Typed property {}::${} must not be accessed before initialization",
                     lossy(&def.owner_class),
@@ -1261,13 +1479,12 @@ impl Vm {
         };
         if name.first() != Some(&0) {
             let found = self.lookup_prop(frames, oid, name);
-            let key = match &found {
-                PropLookup::Declared(p) => &p.key,
-                _ => name,
+            let stored = match &found {
+                PropLookup::Declared(slot, _) => self.heap.object(oid).slot(*slot),
+                PropLookup::Undeclared => self.heap.object(oid).get_prop(name),
+                PropLookup::Denied(_) => None,
             };
-            if !matches!(found, PropLookup::Denied(_))
-                && let Some(v) = self.heap.object(oid).props.get(key)
-            {
+            if let Some(v) = stored {
                 let v = self.heap.deref_value(v);
                 return Ok(if non_empty {
                     v.to_bool(&self.heap)
@@ -1315,6 +1532,7 @@ impl Vm {
         &mut self,
         frames: &[CallFrame],
         oid: ObjectId,
+        slot: usize,
         def: &RuntimePropDef,
         verb: &str,
     ) -> Res<()> {
@@ -1322,8 +1540,7 @@ impl Vm {
             let initialized = self
                 .heap
                 .object(oid)
-                .props
-                .get(&def.key)
+                .slot(slot)
                 .is_some_and(|v| !matches!(self.heap.deref_value(v), Value::Undefined));
             if initialized && !self.is_cloning(frames, oid) {
                 let class = lossy(&def.owner_class);
@@ -1337,7 +1554,7 @@ impl Vm {
             None if def.is_readonly => Visibility::Protected,
             None => return Ok(()),
         };
-        if self.can_access(frames, &def.owner_class, set) {
+        if self.can_access_member(frames, def.owner_class_id, &def.owner_class, set) {
             return Ok(());
         }
         let class = lossy(&def.owner_class);
@@ -1443,7 +1660,19 @@ impl Vm {
         name: &[u8],
         val: Value,
     ) -> Res<Value> {
-        let res = self.prepare_assign(frames, host, obj, name, &val);
+        self.assign_property_with_ic(frames, host, obj, name, val, None)
+    }
+
+    fn assign_property_with_ic(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        host: &mut dyn Host,
+        obj: &Value,
+        name: &[u8],
+        val: Value,
+        ic_site: Option<u64>,
+    ) -> Res<Value> {
+        let res = self.prepare_assign(frames, host, obj, name, &val, ic_site);
         let target = match res {
             Ok(t) => t,
             Err(diag) => {
@@ -1451,22 +1680,22 @@ impl Vm {
                 return Err(diag);
             }
         };
-        let Some((oid, def)) = target else {
+        let Some((oid, declared)) = target else {
             return Ok(val);
         };
-        let (key, val) = match def {
-            Some(def) => {
+        let (loc, val) = match declared {
+            Some((slot, def)) => {
                 let val = self.coerce_property(frames, &def, val)?;
-                (def.key.clone(), val)
+                (Loc::PropSlot(oid, slot), val)
             }
-            None => (name.to_vec(), val),
+            None => (Loc::Prop(oid, name.to_vec()), val),
         };
         if let Err(diag) = self.reserve_copy(frames, &val) {
             self.heap.release_value(&val);
             return Err(diag);
         }
         self.heap.retain_value(&val);
-        self.put(frames, &mut [], Loc::Prop(oid, key), val.clone());
+        self.put(frames, &mut [], loc, val.clone());
         Ok(val)
     }
 
@@ -1479,17 +1708,18 @@ impl Vm {
         obj: &Value,
         name: &[u8],
         val: &Value,
-    ) -> Res<Option<(ObjectId, Option<Rc<RuntimePropDef>>)>> {
+        ic_site: Option<u64>,
+    ) -> Res<Option<(ObjectId, Option<(usize, Rc<RuntimePropDef>)>)>> {
         let Value::Object(oid) = *obj else {
             return Err(self.not_an_object(frames, obj, "assign", name));
         };
         self.check_prop_name(frames, name)?;
         let found = self.lookup_prop(frames, oid, name);
-        let key = match &found {
-            PropLookup::Declared(p) => &p.key,
-            _ => name,
+        let exists = match &found {
+            PropLookup::Declared(slot, _) => self.heap.object(oid).slot(*slot).is_some(),
+            PropLookup::Undeclared => self.heap.object(oid).contains_prop(name),
+            PropLookup::Denied(_) => false,
         };
-        let exists = self.heap.object(oid).props.contains_key(key);
         if matches!(found, PropLookup::Denied(_)) || !exists {
             let handled = self.call_magic(frames, host, oid, Magic::Set, name, Some(val))?;
             if let Some(v) = handled {
@@ -1499,9 +1729,11 @@ impl Vm {
         }
         match found {
             PropLookup::Denied(def) => Err(self.denied(frames, oid, &def)),
-            PropLookup::Declared(def) => {
-                self.check_writable(frames, oid, &def, "modify")?;
-                Ok(Some((oid, Some(def))))
+            PropLookup::Declared(slot, def) => {
+                self.check_writable(frames, oid, slot, &def, "modify")?;
+                let class_id = self.heap.object(oid).class_id;
+                self.record_prop_ic(ic_site, frames, class_id, slot, &def);
+                Ok(Some((oid, Some((slot, def)))))
             }
             PropLookup::Undeclared => {
                 if exists {
@@ -1564,7 +1796,7 @@ impl Vm {
         };
         let class = normalize_class_name(&self.heap.object(oid).class_name);
         let creates = matches!(self.lookup_prop(frames, oid, name), PropLookup::Undeclared)
-            && !self.heap.object(oid).props.contains_key(name)
+            && !self.heap.object(oid).contains_prop(name)
             && self.find_method(&class, b"__get").is_none();
         if creates {
             self.check_dynamic(frames, host, oid, name)?;
@@ -1576,7 +1808,7 @@ impl Vm {
             return Ok(out);
         }
         // An integer property cannot hold the float that leaving the integer range produces.
-        if let (Value::Float(_), PropLookup::Declared(def)) =
+        if let (Value::Float(_), PropLookup::Declared(_, def)) =
             (&new, self.lookup_prop(frames, oid, name))
             && def.type_hint == Some(TypeHint::Int)
         {
@@ -1626,12 +1858,12 @@ impl Vm {
             return self.check_prop_name(frames, name);
         }
         let found = self.lookup_prop(frames, oid, name);
-        let key = match &found {
-            PropLookup::Declared(p) => p.key.clone(),
-            _ => name.to_vec(),
+        let exists = match &found {
+            PropLookup::Declared(slot, _) => self.heap.object(oid).slot(*slot).is_some(),
+            PropLookup::Undeclared => self.heap.object(oid).contains_prop(name),
+            PropLookup::Denied(_) => false,
         };
-        if matches!(found, PropLookup::Denied(_)) || !self.heap.object(oid).props.contains_key(&key)
-        {
+        if matches!(found, PropLookup::Denied(_)) || !exists {
             if let Some(v) = self.call_magic(frames, host, oid, Magic::Unset, name, None)? {
                 self.heap.release_value(&v);
                 return Ok(());
@@ -1642,14 +1874,16 @@ impl Vm {
             };
         }
         match &found {
-            PropLookup::Declared(def) => self.check_writable(frames, oid, def, "unset")?,
+            PropLookup::Declared(slot, def) => {
+                self.check_writable(frames, oid, *slot, def, "unset")?
+            }
             _ => self.check_enum_case(frames, oid, name)?,
         }
-        let inst = self.heap.object_mut(oid);
-        if let Some(old) = inst.props.remove(&key) {
-            if !matches!(found, PropLookup::Declared(_)) {
-                inst.prop_order.retain(|k| *k != key);
-            }
+        let old = match &found {
+            PropLookup::Declared(slot, _) => self.heap.object_mut(oid).take_slot(*slot),
+            _ => self.heap.object_mut(oid).remove_prop(name),
+        };
+        if let Some(old) = old {
             self.heap.release_value(&old);
         }
         Ok(())
@@ -1669,11 +1903,11 @@ impl Vm {
         };
         self.check_prop_name(frames, name)?;
         let found = self.lookup_prop(frames, oid, name);
-        let key = match &found {
-            PropLookup::Declared(p) => p.key.clone(),
-            _ => name.to_vec(),
+        let cur = match &found {
+            PropLookup::Declared(slot, _) => self.heap.object(oid).slot(*slot).cloned(),
+            PropLookup::Undeclared => self.heap.object(oid).get_prop(name).cloned(),
+            PropLookup::Denied(_) => None,
         };
-        let cur = self.heap.object(oid).props.get(&key).cloned();
         if matches!(found, PropLookup::Denied(_)) || cur.is_none() {
             if let Some(v) = self.call_magic(frames, host, oid, Magic::Get, name, None)? {
                 if !v.is_heap_handle() || matches!(v, Value::Array(_)) {
@@ -1694,12 +1928,12 @@ impl Vm {
         let is_object = cur
             .as_ref()
             .is_some_and(|v| v.is_heap_handle() && !matches!(v, Value::Array(_)));
-        match &found {
-            PropLookup::Declared(def) => {
+        let loc = match &found {
+            PropLookup::Declared(slot, def) => {
                 let restricted = def.is_readonly || def.set_visibility.is_some();
-                let writable = def
-                    .set_visibility
-                    .is_none_or(|v| self.can_access(frames, &def.owner_class, v));
+                let writable = def.set_visibility.is_none_or(|v| {
+                    self.can_access_member(frames, def.owner_class_id, &def.owner_class, v)
+                });
                 if restricted && is_object && into_array {
                     let v = cur.expect("an object");
                     self.heap.retain_value(&v);
@@ -1747,12 +1981,18 @@ impl Vm {
                         return Err(self.error(frames, msg));
                     }
                 }
+                Loc::PropSlot(oid, *slot)
             }
-            _ if cur.is_none() => self.check_dynamic(frames, host, oid, name)?,
-            _ if !is_object => self.check_enum_case(frames, oid, name)?,
-            _ => {}
-        }
-        Ok(Ok(Loc::Prop(oid, key)))
+            _ => {
+                if cur.is_none() {
+                    self.check_dynamic(frames, host, oid, name)?;
+                } else if !is_object {
+                    self.check_enum_case(frames, oid, name)?;
+                }
+                Loc::Prop(oid, name.to_vec())
+            }
+        };
+        Ok(Ok(loc))
     }
 
     /// Run a path operation that starts at a property.

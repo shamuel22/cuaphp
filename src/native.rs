@@ -616,7 +616,7 @@ impl Vm {
                 };
                 let (class, object) = match first {
                     Value::Bytes(b) => (b.to_vec(), false),
-                    Value::Object(oid) => (self.heap.object(*oid).class_name.clone(), true),
+                    Value::Object(oid) => (self.heap.object(*oid).class_name.to_vec(), true),
                     _ => {
                         return "first array member is not a valid class name or object"
                             .to_string();

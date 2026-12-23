@@ -20,10 +20,10 @@ use crate::bytecode::{
 use crate::capability::Capabilities;
 use crate::codecache::{CodeCache, FileId};
 use crate::heap::{
-    ArrayId, ArrayKey, ClassConstant, ClassDef, ClosureId, ClosureObject, FinalizeEvent,
+    ArrayId, ArrayKey, ClassConstant, ClassDef, ClassId, ClosureId, ClosureObject, FinalizeEvent,
     ForeachTarget, GeneratorId, GeneratorObject, GeneratorStatus, Heap, NativeCallable,
-    NativeHandle, ObjectId, ObjectInstance, PendingAction, PhpArray, RefId, RuntimeAttribute,
-    RuntimeMethodDef, RuntimePropDef, normalize_class_name,
+    NativeHandle, ObjectId, ObjectInstance, PendingAction, PhpArray, PropLayout, RefId,
+    RuntimeAttribute, RuntimeMethodDef, RuntimePropDef, normalize_class_name,
 };
 use crate::host::{Diagnostic, DiagnosticKind, Host};
 use crate::http::HttpContext;
@@ -126,6 +126,151 @@ impl Cells {
     }
 }
 
+pub(crate) const PROP_IC_BITS: u32 = 9;
+pub(crate) const PROP_IC_LEN: usize = 1 << PROP_IC_BITS;
+pub(crate) const METHOD_IC_BITS: u32 = 9;
+pub(crate) const METHOD_IC_LEN: usize = 1 << METHOD_IC_BITS;
+pub(crate) const CALL_IC_BITS: u32 = 9;
+pub(crate) const CALL_IC_LEN: usize = 1 << CALL_IC_BITS;
+pub(crate) const SMALL_IC_BITS: u32 = 8;
+pub(crate) const SMALL_IC_LEN: usize = 1 << SMALL_IC_BITS;
+
+const IMPLICIT_STRINGABLE: u8 = 1;
+const IMPLICIT_UNIT_ENUM: u8 = 2;
+const IMPLICIT_BACKED_ENUM: u8 = 4;
+
+#[inline]
+pub(crate) fn ic_site(unit: UnitId, func: FuncId, pc: usize) -> Option<u64> {
+    if unit.0 >= (1 << 20) || func.0 >= (1 << 20) || pc >= (1 << 24) {
+        return None;
+    }
+    Some(((unit.0 as u64) << 44) | ((func.0 as u64) << 24) | (pc as u64))
+}
+
+#[inline]
+pub(crate) fn ic_index(site: u64, bits: u32) -> usize {
+    ((site ^ (site >> 16)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - bits)) as usize
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PropWriteKind {
+    Untyped,
+    Int,
+    Float,
+    Bool,
+    String,
+    Slow,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PropIcEntry {
+    pub(crate) site: u64,
+    pub(crate) class_id: ClassId,
+    pub(crate) scope_id: ClassId,
+    pub(crate) slot: u32,
+    pub(crate) write_kind: PropWriteKind,
+}
+
+impl PropIcEntry {
+    pub(crate) const EMPTY: Self = Self {
+        site: u64::MAX,
+        class_id: ClassId::NONE,
+        scope_id: ClassId::NONE,
+        slot: 0,
+        write_kind: PropWriteKind::Slow,
+    };
+}
+
+#[derive(Clone)]
+pub(crate) struct MethodIcEntry {
+    pub(crate) site: u64,
+    pub(crate) class_id: ClassId,
+    pub(crate) scope_id: ClassId,
+    pub(crate) method: Option<Rc<RuntimeMethodDef>>,
+}
+
+impl MethodIcEntry {
+    pub(crate) const EMPTY: Self = Self {
+        site: u64::MAX,
+        class_id: ClassId::NONE,
+        scope_id: ClassId::NONE,
+        method: None,
+    };
+}
+
+#[derive(Clone)]
+pub(crate) struct StaticIcEntry {
+    pub(crate) site: u64,
+    pub(crate) scope_id: ClassId,
+    pub(crate) class_name: Option<PhpStr>,
+    pub(crate) is_relative: bool,
+    pub(crate) method: Option<Rc<RuntimeMethodDef>>,
+}
+
+impl StaticIcEntry {
+    pub(crate) const EMPTY: Self = Self {
+        site: u64::MAX,
+        scope_id: ClassId::NONE,
+        class_name: None,
+        is_relative: false,
+        method: None,
+    };
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CallIcTarget {
+    Empty,
+    User(FuncRef),
+    Builtin { use_fallback: bool },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CallIcEntry {
+    pub(crate) site: u64,
+    pub(crate) epoch: u32,
+    pub(crate) check_epoch: bool,
+    pub(crate) target: CallIcTarget,
+}
+
+impl CallIcEntry {
+    pub(crate) const EMPTY: Self = Self {
+        site: u64::MAX,
+        epoch: 0,
+        check_epoch: false,
+        target: CallIcTarget::Empty,
+    };
+}
+
+#[derive(Clone)]
+pub(crate) struct NewIcEntry {
+    pub(crate) site: u64,
+    pub(crate) scope_id: ClassId,
+    pub(crate) cdef: Option<Rc<ClassDef>>,
+    pub(crate) ctor: Option<Rc<RuntimeMethodDef>>,
+}
+
+impl NewIcEntry {
+    pub(crate) const EMPTY: Self = Self {
+        site: u64::MAX,
+        scope_id: ClassId::NONE,
+        cdef: None,
+        ctor: None,
+    };
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct InstOfIcEntry {
+    pub(crate) site: u64,
+    pub(crate) target_id: ClassId,
+}
+
+impl InstOfIcEntry {
+    pub(crate) const EMPTY: Self = Self {
+        site: u64::MAX,
+        target_id: ClassId::NONE,
+    };
+}
+
 #[derive(Debug)]
 pub(crate) struct CallFrame {
     pub(crate) func_ref: FuncRef,
@@ -137,8 +282,9 @@ pub(crate) struct CallFrame {
     /// When true, store frame return value in `Vm::nested_return` instead of a caller register.
     pub(crate) capture_nested_return: bool,
     /// Class scope of the currently executing method (for visibility, `self`, `parent`, `static`).
-    pub(crate) called_class: Option<Vec<u8>>,
-    pub(crate) declaring_class: Option<Vec<u8>>,
+    pub(crate) called_class: Option<PhpStr>,
+    pub(crate) declaring_class: Option<PhpStr>,
+    pub(crate) declaring_class_id: ClassId,
     /// When running a generator step, points to the active `GeneratorId`.
     pub(crate) active_generator: Option<GeneratorId>,
     /// When returning from a constructor, return the newly created object handle.
@@ -176,6 +322,7 @@ impl CallFrame {
             capture_nested_return: false,
             called_class: None,
             declaring_class: None,
+            declaring_class_id: ClassId::NONE,
             active_generator: None,
             ctor_return_obj: None,
             is_include: false,
@@ -207,8 +354,9 @@ pub(crate) struct Callee {
     func_ref: FuncRef,
     closure: Option<ClosureId>,
     this_obj: Option<ObjectId>,
-    called_class: Option<Vec<u8>>,
-    declaring_class: Option<Vec<u8>>,
+    called_class: Option<PhpStr>,
+    declaring_class: Option<PhpStr>,
+    declaring_class_id: ClassId,
     new_instance: Option<NewInstance>,
 }
 
@@ -220,15 +368,17 @@ impl Callee {
             this_obj: None,
             called_class: None,
             declaring_class: None,
+            declaring_class_id: ClassId::NONE,
             new_instance: None,
         }
     }
 
-    fn method(m: &RuntimeMethodDef, this_obj: Option<ObjectId>, called_class: Vec<u8>) -> Self {
+    fn method(m: &RuntimeMethodDef, this_obj: Option<ObjectId>, called_class: PhpStr) -> Self {
         Self {
             this_obj,
             called_class: Some(called_class),
             declaring_class: Some(m.owner_class.clone()),
+            declaring_class_id: m.owner_class_id,
             ..Self::function(m.func_ref)
         }
     }
@@ -267,7 +417,10 @@ pub struct Vm {
     pub(crate) heap: Heap,
     pub(crate) units: Vec<Arc<Program>>,
     pub(crate) fn_table: NameMap<Vec<u8>, FuncRef>,
+    /// Incremented whenever a new user function is declared; guards namespaced-fallback call ICs.
+    pub(crate) fn_table_epoch: u32,
     pub(crate) classes: NameMap<String, Rc<ClassDef>>,
+    pub(crate) classes_by_id: Vec<Rc<ClassDef>>,
     pub(crate) autoloaders: Vec<Value>,
     pub(crate) constants: NameMap<Vec<u8>, Value>,
     pub(crate) superglobals: HashMap<Vec<u8>, RefId>,
@@ -294,7 +447,7 @@ pub struct Vm {
     /// Values parked by native code while user code runs, kept visible to the cycle collector.
     pub(crate) native_roots: Vec<Value>,
     /// `static $var` cells of plain functions and methods: `(function, declaring class, index)`.
-    fn_statics: HashMap<(FuncRef, Option<Vec<u8>>, u32), RefId>,
+    fn_statics: HashMap<(FuncRef, Option<PhpStr>, u32), RefId>,
     /// Array constants materialized once per constant-pool entry (shared copy-on-write).
     const_arrays: NameMap<(usize, u32), ArrayId>,
     /// String literals materialized once per `(unit_id, const_id)` as shared `PhpStr`.
@@ -352,6 +505,13 @@ pub struct Vm {
     threw: bool,
     /// Stack trace to print below a fatal error.
     fatal_trace: Option<Vec<u8>>,
+    /// Per-VM inline caches (lazily allocated, strictly bounded, never shared across requests).
+    pub(crate) prop_ic: Vec<PropIcEntry>,
+    pub(crate) method_ic: Vec<MethodIcEntry>,
+    pub(crate) static_ic: Vec<StaticIcEntry>,
+    pub(crate) call_ic: Vec<CallIcEntry>,
+    pub(crate) new_ic: Vec<NewIcEntry>,
+    pub(crate) instof_ic: Vec<InstOfIcEntry>,
 }
 
 /// Both operands of the running instruction, if they are plain integers.
@@ -389,7 +549,9 @@ impl Vm {
             heap,
             units: Vec::new(),
             fn_table: NameMap::default(),
+            fn_table_epoch: 0,
             classes: NameMap::default(),
+            classes_by_id: Vec::new(),
             autoloaders: Vec::new(),
             constants,
             superglobals,
@@ -452,6 +614,12 @@ impl Vm {
             fatal_trace: None,
             threw: false,
             main_depth: None,
+            prop_ic: Vec::new(),
+            method_ic: Vec::new(),
+            static_ic: Vec::new(),
+            call_ic: Vec::new(),
+            new_ic: Vec::new(),
+            instof_ic: Vec::new(),
         }
     }
 
@@ -1032,6 +1200,7 @@ impl Vm {
             return Err(Diagnostic::runtime_error(msg, path, Some(chunk.line)));
         }
         self.fn_table.insert(lower, func);
+        self.fn_table_epoch = self.fn_table_epoch.wrapping_add(1);
         Ok(())
     }
 
@@ -1597,6 +1766,8 @@ impl Vm {
             let at = At {
                 unit: &unit,
                 unit_id,
+                func_id: func_ref.func,
+                pc: instr_pc,
                 chunk,
                 line,
             };
@@ -2941,11 +3112,7 @@ impl Vm {
                     prop,
                     quiet,
                 } => {
-                    let name = self.name_bytes(frames, &unit, prop, host)?;
-                    let obj = self.read_deref(frames, obj);
-                    let res = self.read_property(frames, host, &obj, &name, quiet);
-                    self.heap.release_value(&obj);
-                    self.write_temp(frames, dst, res?);
+                    self.op_prop_get(frames, &unit, at.site(), dst, obj, prop, quiet, host)?;
                 }
                 Instruction::PropSet {
                     dst,
@@ -2953,12 +3120,7 @@ impl Vm {
                     prop,
                     val,
                 } => {
-                    let name = self.name_bytes(frames, &unit, prop, host)?;
-                    let obj = self.read_deref(frames, obj);
-                    let val = self.take_temp(frames, val);
-                    let res = self.assign_property(frames, host, &obj, &name, val);
-                    self.heap.release_value(&obj);
-                    self.write_temp(frames, dst, res?);
+                    self.op_prop_set(frames, &unit, at.site(), dst, obj, prop, val, host)?;
                 }
                 Instruction::PropPathAssign {
                     dst,
@@ -3120,6 +3282,66 @@ impl Vm {
                     obj,
                     class_name,
                 } => {
+                    let site = at.site();
+                    if let (NameRef::Const(cid), Some(site_tag)) = (class_name, site) {
+                        let mut hit = None;
+                        if !self.instof_ic.is_empty() {
+                            let entry = self.instof_ic[ic_index(site_tag, SMALL_IC_BITS)];
+                            if entry.site == site_tag && entry.target_id != ClassId::NONE {
+                                hit = Some(entry.target_id);
+                            }
+                        }
+                        if let Some(target_id) = hit {
+                            let peek = self
+                                .heap
+                                .deref_value(&frames.last().unwrap().regs[obj.0 as usize]);
+                            match peek {
+                                Value::Object(oid) => {
+                                    let actual_id = self.heap.object(*oid).class_id;
+                                    if actual_id != ClassId::NONE {
+                                        let matches =
+                                            self.class_is_instance_of_id(actual_id, target_id);
+                                        self.write_temp(frames, dst, Value::Bool(matches));
+                                        continue;
+                                    }
+                                }
+                                v if !v.is_heap_handle() || matches!(v, Value::Array(_)) => {
+                                    self.write_temp(frames, dst, Value::Bool(false));
+                                    continue;
+                                }
+                                _ => {}
+                            }
+                        } else {
+                            let raw = unit_bytes(&unit, cid);
+                            if !raw.eq_ignore_ascii_case(b"self")
+                                && !raw.eq_ignore_ascii_case(b"static")
+                                && !raw.eq_ignore_ascii_case(b"parent")
+                                && let Some(target_def) = self.class_def(raw)
+                            {
+                                let target_id = target_def.id;
+                                if self.instof_ic.is_empty() {
+                                    self.instof_ic = vec![InstOfIcEntry::EMPTY; SMALL_IC_LEN];
+                                }
+                                let idx = ic_index(site_tag, SMALL_IC_BITS);
+                                self.instof_ic[idx] = InstOfIcEntry {
+                                    site: site_tag,
+                                    target_id,
+                                };
+                                let peek = self
+                                    .heap
+                                    .deref_value(&frames.last().unwrap().regs[obj.0 as usize]);
+                                if let Value::Object(oid) = peek {
+                                    let actual_id = self.heap.object(*oid).class_id;
+                                    if actual_id != ClassId::NONE {
+                                        let matches =
+                                            self.class_is_instance_of_id(actual_id, target_id);
+                                        self.write_temp(frames, dst, Value::Bool(matches));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let class = self.class_operand(frames, &unit, class_name)?;
                     let class = self.resolve_runtime_class_keyword(frames, &class);
                     let val = self.read_deref(frames, obj);
@@ -3780,6 +4002,10 @@ impl Vm {
         frame.closure_statics = std::mem::take(&mut g.closure_statics);
         frame.called_class = g.called_class.take();
         frame.declaring_class = g.declaring_class.take();
+        frame.declaring_class_id = frame
+            .declaring_class
+            .as_deref()
+            .map_or(ClassId::NONE, |c| self.class_id_of(c));
         frame
     }
 
@@ -4035,6 +4261,8 @@ impl Vm {
         }
 
         let source_path = unit.source_path.clone();
+        let class_id = ClassId(self.classes_by_id.len() as u32);
+        let class_name_str = PhpStr::from_slice(&bp.name);
         let mut properties: Vec<Rc<RuntimePropDef>> = Vec::new();
         let mut static_props: NameMap<Vec<u8>, RefId> = NameMap::default();
         let mut constants: NameMap<Vec<u8>, ClassConstant> = NameMap::default();
@@ -4042,6 +4270,7 @@ impl Vm {
         let mut interfaces = bp.interfaces.clone();
 
         // 1. Inherit from parent class.
+        let mut parent_def: Option<Rc<ClassDef>> = None;
         if let Some(parent_name) = &bp.parent
             && let Some(pdef) = self.class_def(parent_name).cloned()
         {
@@ -4080,6 +4309,7 @@ impl Vm {
                 constants.insert(name.clone(), c.clone());
             }
             methods.extend(pdef.methods.iter().map(|(k, m)| (k.clone(), Rc::clone(m))));
+            parent_def = Some(pdef);
         }
 
         // Flatten the interface graph and inherit interface constants.
@@ -4139,7 +4369,8 @@ impl Vm {
             };
             for p in &tdef.properties {
                 let owned = RuntimePropDef {
-                    owner_class: bp.name.clone(),
+                    owner_class: class_name_str.clone(),
+                    owner_class_id: class_id,
                     default_value: self.own_default(&p.default_value, p.thunk.is_some()),
                     ..(**p).clone()
                 };
@@ -4180,7 +4411,8 @@ impl Vm {
                         Some(name) => {
                             let copy = RuntimeMethodDef {
                                 name: name.clone(),
-                                owner_class: bp.name.clone(),
+                                owner_class: class_name_str.clone(),
+                                owner_class_id: class_id,
                                 visibility: vis.unwrap_or(m.visibility),
                                 ..(**m).clone()
                             };
@@ -4212,9 +4444,10 @@ impl Vm {
                     );
                     return Err(Diagnostic::runtime_error(msg, source_path, line));
                 }
-                from_traits.push((k.clone(), tdef.name.clone()));
+                from_traits.push((k.clone(), tdef.name.to_vec()));
                 let owned = RuntimeMethodDef {
-                    owner_class: bp.name.clone(),
+                    owner_class: class_name_str.clone(),
+                    owner_class_id: class_id,
                     visibility,
                     ..(**m).clone()
                 };
@@ -4237,7 +4470,8 @@ impl Vm {
             let def = RuntimePropDef {
                 name: p.name.clone(),
                 key: p.name.clone(),
-                owner_class: bp.name.clone(),
+                owner_class: class_name_str.clone(),
+                owner_class_id: class_id,
                 visibility: p.visibility,
                 set_visibility: p.set_visibility,
                 thunk,
@@ -4285,7 +4519,8 @@ impl Vm {
                 mkey,
                 Rc::new(RuntimeMethodDef {
                     name: m.name.clone(),
-                    owner_class: bp.name.clone(),
+                    owner_class: class_name_str.clone(),
+                    owner_class_id: class_id,
                     visibility: m.visibility,
                     is_static: m.is_static,
                     is_abstract: m.is_abstract,
@@ -4319,12 +4554,10 @@ impl Vm {
                     prop_order.push(b"value".to_vec());
                     props.insert(b"value".to_vec(), bv.clone());
                 }
-                let oid = self.heap.alloc_object(ObjectInstance {
-                    class_name: bp.name.clone(),
-                    prop_order,
-                    props,
-                    destroyed: false,
-                });
+                let mut inst =
+                    ObjectInstance::with_dynamic_props(class_name_str.clone(), prop_order, props);
+                inst.class_id = class_id;
+                let oid = self.heap.alloc_object(inst);
                 // Retain once for `constants` entry (`Enum::CaseName`) and keep base rc for `enum_cases`.
                 self.heap.retain_object(oid);
                 let case = ClassConstant {
@@ -4390,38 +4623,107 @@ impl Vm {
             .iter()
             .any(|i| normalize_class_name(i) == "throwable");
         let has_thunks = properties.iter().any(|p| p.thunk.is_some());
-        self.declared_classes.insert((unit_id, class_idx));
         let key = normalize_class_name(&bp.name);
-        self.classes.insert(
-            key.clone(),
-            Rc::new(ClassDef {
-                name: bp.name.clone(),
-                kind: bp.kind,
-                is_readonly: bp.is_readonly,
-                has_thunks,
-                is_throwable,
-                parent: bp.parent.clone(),
-                interfaces,
-                properties,
-                static_props,
-                constants,
-                methods,
-                attributes,
-                enum_backing: bp.enum_backing.clone(),
-                enum_cases,
-            }),
-        );
+        let mut ancestor_ids: Vec<ClassId> = vec![class_id];
+        let mut ancestor_keys: Vec<String> = vec![key.clone()];
+        let add_key = |keys: &mut Vec<String>, k: &str| {
+            if !keys.iter().any(|e| e == k) {
+                keys.push(k.to_string());
+            }
+            for &b in builtin_class_ancestors(k) {
+                if !keys.iter().any(|e| e == b) {
+                    keys.push(b.to_string());
+                }
+            }
+        };
+        add_key(&mut ancestor_keys, &key);
+        let mut implicit_mask = 0u8;
+        if let Some(pdef) = &parent_def {
+            for &aid in &pdef.ancestor_ids {
+                if !ancestor_ids.contains(&aid) {
+                    ancestor_ids.push(aid);
+                }
+            }
+            for ak in &pdef.ancestor_keys {
+                if !ancestor_keys.iter().any(|e| e == ak) {
+                    ancestor_keys.push(ak.clone());
+                }
+            }
+            implicit_mask |= pdef.implicit_mask;
+        } else if let Some(parent_name) = &bp.parent {
+            add_key(&mut ancestor_keys, &normalize_class_name(parent_name));
+        }
+        for iface in &interfaces {
+            if let Some(idef) = self.class_def(iface) {
+                for &aid in &idef.ancestor_ids {
+                    if !ancestor_ids.contains(&aid) {
+                        ancestor_ids.push(aid);
+                    }
+                }
+                for ak in &idef.ancestor_keys {
+                    if !ancestor_keys.iter().any(|e| e == ak) {
+                        ancestor_keys.push(ak.clone());
+                    }
+                }
+            } else {
+                add_key(&mut ancestor_keys, &normalize_class_name(iface));
+            }
+        }
+        if methods.contains_key(b"__tostring".as_slice()) {
+            implicit_mask |= IMPLICIT_STRINGABLE;
+            add_key(&mut ancestor_keys, "stringable");
+        }
+        if bp.kind == ClassKind::Enum {
+            implicit_mask |= IMPLICIT_UNIT_ENUM;
+            add_key(&mut ancestor_keys, "unitenum");
+            if bp.enum_backing.is_some() {
+                implicit_mask |= IMPLICIT_BACKED_ENUM;
+                add_key(&mut ancestor_keys, "backedenum");
+            }
+        }
+        ancestor_keys.sort_unstable();
+        let implicit_self = match key.as_str() {
+            "stringable" => IMPLICIT_STRINGABLE,
+            "unitenum" => IMPLICIT_UNIT_ENUM,
+            "backedenum" => IMPLICIT_BACKED_ENUM,
+            _ => 0,
+        };
+        let layout = Rc::new(PropLayout::build(&properties));
+        self.declared_classes.insert((unit_id, class_idx));
+        let cdef = Rc::new(ClassDef {
+            id: class_id,
+            name: class_name_str,
+            kind: bp.kind,
+            is_readonly: bp.is_readonly,
+            has_thunks,
+            is_throwable,
+            parent: bp.parent.clone(),
+            interfaces,
+            ancestor_ids,
+            ancestor_keys,
+            implicit_mask,
+            implicit_self,
+            layout,
+            properties,
+            static_props,
+            constants,
+            methods,
+            attributes,
+            enum_backing: bp.enum_backing.clone(),
+            enum_cases,
+        });
+        self.classes_by_id.push(Rc::clone(&cdef));
+        self.classes.insert(key.clone(), cdef);
         // Values of enum cases may refer to constants of the enum itself.
         for (idx, thunk) in case_thunks {
             let v = self.eval_thunk(frames, thunk, Some(&bp.name), host)?;
             let mut cdef = (*self.classes[&key]).clone();
             let case = &mut cdef.enum_cases[idx];
             case.1 = Some(v.clone());
-            self.heap
-                .object_mut(case.2)
-                .props
-                .insert(b"value".to_vec(), v);
-            self.classes.insert(key.clone(), Rc::new(cdef));
+            self.heap.object_mut(case.2).set_prop(b"value".to_vec(), v);
+            let cdef = Rc::new(cdef);
+            self.classes_by_id[class_id.0 as usize] = Rc::clone(&cdef);
+            self.classes.insert(key.clone(), cdef);
         }
         Ok(())
     }
@@ -4642,12 +4944,17 @@ impl Vm {
         let (target, mname) = match self.heap.deref_value(callee).clone() {
             Value::Closure(cid) => {
                 let c = self.heap.closure(cid);
+                let declaring_class_id = c
+                    .declaring_class
+                    .as_deref()
+                    .map_or(ClassId::NONE, |d| self.class_id_of(d));
                 let callee = Callee {
                     func_ref: c.func_ref,
                     closure: Some(cid),
                     this_obj: c.bound_this,
                     called_class: c.called_class.clone(),
                     declaring_class: c.declaring_class.clone(),
+                    declaring_class_id,
                     new_instance: None,
                 };
                 return Ok(Ok(match &c.native {
@@ -4706,7 +5013,10 @@ impl Vm {
                         String::from_utf8_lossy(&resolved)
                     )));
                 }
-                (None, resolved)
+                let canonical = self
+                    .class_def(&resolved)
+                    .map_or_else(|| PhpStr::new(resolved), |c| c.name.clone());
+                (None, canonical)
             }
             _ => return Ok(Err("Array callback must have exactly two elements".into())),
         };
@@ -4910,17 +5220,21 @@ impl Vm {
 
     /// Allocate an instance with default property values, without running its constructor.
     pub(crate) fn allocate_instance(&mut self, cdef: &ClassDef) -> ObjectId {
-        let mut prop_order = Vec::with_capacity(cdef.properties.len());
-        let mut props = crate::tables::PropMap::with_capacity(cdef.properties.len());
-        for p in cdef.properties.iter().filter(|p| !p.is_static) {
-            let v = self.heap.clone_deref(&p.default_value);
-            prop_order.push(p.key.clone());
-            props.insert(p.key.clone(), v);
-        }
+        let slots = if cdef.layout.all_scalar_defaults {
+            cdef.layout.default_slots.clone()
+        } else {
+            let mut s = Vec::with_capacity(cdef.layout.props.len());
+            for p in &cdef.layout.props {
+                s.push(Some(self.heap.clone_deref(&p.default_value)));
+            }
+            s
+        };
         self.heap.alloc_object(ObjectInstance {
+            class_id: cdef.id,
             class_name: cdef.name.clone(),
-            prop_order,
-            props,
+            layout: Some(Rc::clone(&cdef.layout)),
+            slots,
+            dynamic: None,
             destroyed: false,
         })
     }
@@ -4991,11 +5305,11 @@ impl Vm {
         frames: &mut Vec<CallFrame>,
         method: Rc<RuntimeMethodDef>,
         oid: Option<ObjectId>,
-        called_class: Vec<u8>,
+        called_class: impl Into<PhpStr>,
         args: Vec<Value>,
         host: &mut dyn Host,
     ) -> Result<Value, Diagnostic> {
-        let callee = Callee::method(&method, oid, called_class);
+        let callee = Callee::method(&method, oid, called_class.into());
         self.invoke_callee(frames, callee, args, host)
     }
 
@@ -5009,13 +5323,13 @@ impl Vm {
         if raw.eq_ignore_ascii_case(b"self") {
             return frames
                 .last()
-                .and_then(|f| f.declaring_class.clone())
+                .and_then(|f| f.declaring_class.as_ref().map(|s| s.to_vec()))
                 .unwrap_or_else(|| raw.to_vec());
         }
         if raw.eq_ignore_ascii_case(b"static") {
             return frames
                 .last()
-                .and_then(|f| f.called_class.clone())
+                .and_then(|f| f.called_class.as_ref().map(|s| s.to_vec()))
                 .unwrap_or_else(|| raw.to_vec());
         }
         if raw.eq_ignore_ascii_case(b"parent")
@@ -5045,6 +5359,65 @@ impl Vm {
     /// Look up a method by normalized class name and lowercase method name.
     pub(crate) fn find_method(&self, ckey: &str, mlower: &[u8]) -> Option<Rc<RuntimeMethodDef>> {
         self.classes.get(ckey)?.methods.get(mlower).cloned()
+    }
+
+    #[inline]
+    pub(crate) fn class_id_of(&self, name: &[u8]) -> ClassId {
+        self.class_def(name).map_or(ClassId::NONE, |c| c.id)
+    }
+
+    #[inline]
+    pub(crate) fn class_is_instance_of_id(&self, actual: ClassId, target: ClassId) -> bool {
+        if actual == target {
+            return true;
+        }
+        let actual_def = &self.classes_by_id[actual.0 as usize];
+        if actual_def.ancestor_ids.contains(&target) {
+            return true;
+        }
+        let target_def = &self.classes_by_id[target.0 as usize];
+        (actual_def.implicit_mask & target_def.implicit_self) != 0
+    }
+
+    #[inline]
+    pub(crate) fn can_access_member(
+        &self,
+        frames: &[CallFrame],
+        owner_id: ClassId,
+        owner_class: &[u8],
+        vis: Visibility,
+    ) -> bool {
+        match vis {
+            Visibility::Public => true,
+            Visibility::Private => {
+                let Some(f) = frames.last() else {
+                    return false;
+                };
+                if owner_id != ClassId::NONE && f.declaring_class_id != ClassId::NONE {
+                    f.declaring_class_id == owner_id
+                } else {
+                    f.declaring_class
+                        .as_deref()
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(owner_class))
+                }
+            }
+            Visibility::Protected => {
+                let Some(f) = frames.last() else {
+                    return false;
+                };
+                if owner_id != ClassId::NONE && f.declaring_class_id != ClassId::NONE {
+                    let cur = f.declaring_class_id;
+                    cur == owner_id
+                        || self.class_is_instance_of_id(cur, owner_id)
+                        || self.class_is_instance_of_id(owner_id, cur)
+                } else {
+                    f.declaring_class.as_deref().is_some_and(|cur| {
+                        self.class_is_instance_of(cur, owner_class)
+                            || self.class_is_instance_of(owner_class, cur)
+                    })
+                }
+            }
+        }
     }
 
     pub(crate) fn can_access(
@@ -5244,36 +5617,30 @@ impl Vm {
         if actual.eq_ignore_ascii_case(target) {
             return true;
         }
-        let target_key = self.canonical_class_key(target);
-        let mut cur_key = self.canonical_class_key(actual);
-        let mut guard = 0;
-        loop {
-            if cur_key == target_key || builtin_class_ancestors(&cur_key).contains(&&*target_key) {
-                return true;
+        if let Some(actual_def) = self.class_def(actual) {
+            if let Some(target_def) = self.class_def(target) {
+                return actual_def.id == target_def.id
+                    || actual_def.ancestor_ids.contains(&target_def.id)
+                    || (actual_def.implicit_mask & target_def.implicit_self) != 0;
             }
-            let Some(cdef) = self.classes.get(&cur_key) else {
-                return false;
-            };
-            // Interfaces are flattened at declaration, except built-in ones.
-            let implements = cdef.interfaces.iter().any(|i| {
-                let ikey = self.canonical_class_key(i);
-                ikey == target_key || builtin_class_ancestors(&ikey).contains(&&*target_key)
-            });
-            let implicit = match target_key.as_str() {
-                "stringable" => cdef.methods.contains_key(b"__tostring".as_slice()),
-                "unitenum" => cdef.kind == ClassKind::Enum,
-                "backedenum" => cdef.kind == ClassKind::Enum && cdef.enum_backing.is_some(),
-                _ => false,
-            };
-            if implements || implicit {
-                return true;
+            let target_clean = target.strip_prefix(b"\\").unwrap_or(target);
+            let mut lower = [0u8; 96];
+            if let Some(buf) = lower.get_mut(..target_clean.len()) {
+                buf.copy_from_slice(target_clean);
+                buf.make_ascii_lowercase();
+                if let Ok(key) = std::str::from_utf8(buf) {
+                    return actual_def
+                        .ancestor_keys
+                        .binary_search_by(|k| k.as_str().cmp(key))
+                        .is_ok();
+                }
             }
-            guard += 1;
-            match &cdef.parent {
-                Some(p) if guard <= 256 => cur_key = self.canonical_class_key(p),
-                _ => return false,
-            }
+            let key = normalize_class_name(target_clean);
+            return actual_def.ancestor_keys.binary_search(&key).is_ok();
         }
+        let target_key = self.canonical_class_key(target);
+        let cur_key = self.canonical_class_key(actual);
+        cur_key == target_key || builtin_class_ancestors(&cur_key).contains(&&*target_key)
     }
 
     /// `value instanceof class`, resolving `self` / `static` / `parent` against the given scope.
@@ -5406,21 +5773,13 @@ impl Vm {
     /// Store an owned value into an object property, creating it if needed.
     pub(crate) fn store_property(&mut self, oid: ObjectId, name: Vec<u8>, val: Value) {
         let inst = self.heap.object_mut(oid);
-        match inst.props.get(&name) {
-            Some(Value::Ref(rid)) => {
-                let rid = *rid;
-                self.heap.set_ref_val(rid, val);
-            }
-            Some(_) => {
-                let old = inst.props.insert(name, val);
-                if let Some(old) = old {
-                    self.heap.release_value(&old);
-                }
-            }
-            None => {
-                inst.prop_order.push(name.clone());
-                inst.props.insert(name, val);
-            }
+        if let Some(Value::Ref(rid)) = inst.get_prop(&name) {
+            let rid = *rid;
+            self.heap.set_ref_val(rid, val);
+            return;
+        }
+        if let Some(old) = inst.set_prop(name, val) {
+            self.heap.release_value(&old);
         }
     }
 
@@ -5650,17 +6009,14 @@ impl Vm {
                     // Iterate the properties visible from the current scope.
                     let snap = self.heap.object(oid).clone();
                     let mut arr = PhpArray::new();
-                    for k in &snap.prop_order {
+                    for (k, v) in snap.iter_props() {
                         let def = self.find_prop_def(&ckey, k);
                         let visible = def
                             .as_ref()
                             .is_none_or(|p| self.can_access(frames, &p.owner_class, p.visibility));
-                        if let Some(v) = snap.props.get(k)
-                            && visible
-                            && !matches!(v, Value::Undefined)
-                        {
+                        if visible && !matches!(v, Value::Undefined) {
                             let cv = self.heap.clone_deref(v);
-                            let name = def.map_or_else(|| k.clone(), |d| d.name.clone());
+                            let name = def.map_or_else(|| k.to_vec(), |d| d.name.clone());
                             arr.insert(ArrayKey::from_value(&Value::bytes(name)), cv);
                         }
                     }
@@ -5740,6 +6096,9 @@ impl Vm {
         let caller_this = self.current_this_object(frames);
         let caller_called = frames.last().and_then(|f| f.called_class.clone());
         let caller_declaring = frames.last().and_then(|f| f.declaring_class.clone());
+        let caller_declaring_id = frames
+            .last()
+            .map_or(ClassId::NONE, |f| f.declaring_class_id);
         for (vname, inc_slot) in &new_chunk.var_slots {
             if vname == b"this" {
                 if let Some(oid) = caller_this {
@@ -5767,6 +6126,7 @@ impl Vm {
         frame.shares_scope = true;
         frame.called_class = caller_called;
         frame.declaring_class = caller_declaring;
+        frame.declaring_class_id = caller_declaring_id;
         self.push_frame(frames, frame);
         Ok(())
     }
@@ -5972,27 +6332,30 @@ impl Vm {
         let class = self.class_def(&object.class_name).cloned();
         let mut arr = PhpArray::new();
         let view = self.date_view(oid);
-        for key in &object.prop_order {
+        for (key, value) in object.iter_props() {
             if view.is_some() && crate::date::is_state(&object, key) {
                 continue;
             }
-            let Some(value) = object.props.get(key) else {
-                continue;
-            };
             if matches!(value, Value::Undefined) {
                 continue;
             }
             let def = class
                 .as_ref()
-                .and_then(|c| c.properties.iter().find(|p| p.key == *key));
+                .and_then(|c| c.properties.iter().find(|p| p.key == key));
             let owner: Option<&[u8]> = match def {
                 Some(d) if d.visibility == Visibility::Private => Some(&d.owner_class),
                 Some(d) if d.visibility == Visibility::Protected => Some(b"*"),
                 _ => None,
             };
             let name = match owner {
-                Some(owner) => [b"\0", owner, b"\0", &def.map_or(key, |d| &d.name)[..]].concat(),
-                None => key.clone(),
+                Some(owner) => [
+                    b"\0".as_slice(),
+                    owner,
+                    b"\0",
+                    def.map_or(key, |d| &d.name[..]),
+                ]
+                .concat(),
+                None => key.to_vec(),
             };
             let value = self.heap.clone_deref(value);
             arr.insert(ArrayKey::from_value(&Value::bytes(name)), value);
@@ -6018,12 +6381,12 @@ impl Vm {
     pub(crate) fn property_references(&mut self, frames: &[CallFrame], oid: ObjectId) -> Value {
         let ckey = normalize_class_name(&self.heap.object(oid).class_name);
         let mut arr = PhpArray::new();
-        for key in self.heap.object(oid).prop_order.clone() {
+        for key in self.heap.object(oid).prop_keys() {
             let def = self.find_prop_def(&ckey, &key);
             let visible = def
                 .as_ref()
                 .is_none_or(|p| self.can_access(frames, &p.owner_class, p.visibility));
-            let cur = self.heap.object(oid).props.get(&key).cloned();
+            let cur = self.heap.object(oid).get_prop(&key).cloned();
             let rid = match cur {
                 _ if !visible => continue,
                 None | Some(Value::Undefined) => continue,
@@ -6032,8 +6395,7 @@ impl Vm {
                     let rid = self.heap.alloc_ref(v);
                     self.heap
                         .object_mut(oid)
-                        .props
-                        .insert(key.clone(), Value::Ref(rid));
+                        .set_prop(key.clone(), Value::Ref(rid));
                     rid
                 }
             };
@@ -6251,8 +6613,7 @@ impl Vm {
     pub(crate) fn object_copy_bytes(&self, oid: ObjectId) -> usize {
         self.heap
             .object(oid)
-            .props
-            .len()
+            .prop_len()
             .saturating_mul(crate::budget::ELEMENT)
     }
 
@@ -7078,6 +7439,7 @@ impl Vm {
         let mut frame = CallFrame::new(target.func_ref, regs);
         frame.called_class = target.called_class;
         frame.declaring_class = target.declaring_class;
+        frame.declaring_class_id = target.declaring_class_id;
         frame.ctor_return_obj = target.new_instance;
         frame.closure_statics = closure_statics;
         frame.passed = passed;
@@ -7121,7 +7483,7 @@ impl Vm {
                 self.locate_throwable(frames, *oid);
                 self.heap.object(*oid).class_name.clone()
             }
-            _ => b"Throwable".to_vec(),
+            _ => PhpStr::from_slice(b"Throwable"),
         };
         let mut pc = throw_pc as u32;
         // Whether nothing but the script itself is running.

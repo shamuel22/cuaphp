@@ -500,11 +500,9 @@ fn plain_properties(
 ) -> Vec<(Vec<u8>, Value)> {
     let object = heap.object(oid);
     let props: Vec<_> = object
-        .prop_order
-        .iter()
-        .filter(|k| shown(k))
-        .filter_map(|k| Some((k.clone(), object.props.get(k)?.clone())))
-        .filter(|(_, v)| !matches!(v, Value::Undefined))
+        .iter_props()
+        .filter(|(k, v)| shown(k) && !matches!(v, Value::Undefined))
+        .map(|(k, v)| (k.to_vec(), v.clone()))
         .collect();
     props
         .into_iter()
@@ -580,7 +578,7 @@ impl Source for Script<'_, '_, '_> {
             };
         }
         if def.kind == ClassKind::Enum {
-            let backing = self.vm.heap.object(oid).props.get(b"value".as_slice());
+            let backing = self.vm.heap.object(oid).get_prop(b"value");
             return match backing.cloned() {
                 Some(v) if def.enum_backing.is_some() => {
                     Ok(Open::Value(self.vm.heap.clone_deref(&v)))
@@ -609,10 +607,11 @@ impl Source for Script<'_, '_, '_> {
         let view = self.vm.date_view(oid);
         let object = self.vm.heap.object(oid);
         let hidden: Vec<Vec<u8>> = match &view {
-            Some(_) => {
-                let state = |k: &&Vec<u8>| crate::date::is_state(object, k);
-                object.prop_order.iter().filter(state).cloned().collect()
-            }
+            Some(_) => object
+                .iter_props()
+                .filter(|(k, _)| crate::date::is_state(object, k))
+                .map(|(k, _)| k.to_vec())
+                .collect(),
             None => Vec::new(),
         };
         let name = normalize_class_name(&self.vm.heap.object(oid).class_name);
@@ -676,7 +675,7 @@ fn decode(
                 let entries = arr.iter();
                 entries.map(|(_, v)| v.clone()).collect()
             }
-            Node::Object(object, _) => object.props.into_values().collect(),
+            Node::Object(object, _) => object.into_prop_values(),
         };
         for v in children {
             heap.release_value(&v);
@@ -739,12 +738,7 @@ impl Decoder<'_> {
                     } else if self.has(OBJECT_AS_ARRAY) {
                         Node::Map(PhpArray::new(), Vec::new())
                     } else {
-                        let object = ObjectInstance {
-                            class_name: b"stdClass".to_vec(),
-                            prop_order: Vec::new(),
-                            props: crate::tables::PropMap::new(),
-                            destroyed: false,
-                        };
+                        let object = ObjectInstance::dynamic_only(&b"stdClass"[..]);
                         Node::Object(object, Vec::new())
                     };
                     nodes.push(node);
@@ -778,10 +772,7 @@ impl Decoder<'_> {
                     }
                     Node::Object(object, name) => {
                         let name = std::mem::take(name);
-                        if !object.props.contains_key(&name) {
-                            object.prop_order.push(name.clone());
-                        }
-                        object.props.insert(name, value)
+                        object.set_prop(name, value)
                     }
                 };
                 let list = matches!(node, Node::List(_));
@@ -984,7 +975,7 @@ fn fail(vm: &mut Vm, c: &Call, code: i64, flags: i64, instead: Value) -> NativeR
     let fail = c.throw(vm, b"JsonException", message(code));
     if let Fail::Throw(exc) = &fail {
         let object = vm.heap.object_mut(*exc);
-        object.props.insert(b"code".to_vec(), Value::Int(code));
+        object.set_prop(b"code".to_vec(), Value::Int(code));
     }
     Err(fail)
 }
@@ -1087,6 +1078,6 @@ impl Vm {
                 && p.visibility == Visibility::Private
                 && matches!(p.owner_class.as_slice(), b"ArrayObject" | b"ArrayIterator")
         })?;
-        object.props.get(&storage.key).cloned()
+        object.get_prop(&storage.key).cloned()
     }
 }

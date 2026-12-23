@@ -30,7 +30,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
     ("get_parent_class(object|string $object_or_class = UNKNOWN)", get_parent_class),
     ("get_called_class()", |vm, c| {
         match c.frames.last().and_then(|f| f.called_class.clone()) {
-            Some(name) => Ok(string(name)),
+            Some(name) => Ok(Value::Bytes(name)),
             None => Err(c.throw(vm, b"Error", "get_called_class() must be called from within a class")),
         }
     }),
@@ -99,7 +99,7 @@ fn instance_of(vm: &Vm, v: &Value, class: &[u8]) -> bool {
 /// Class an "object or class name" argument refers to.
 fn class_of(vm: &mut Vm, c: &mut Call, autoload: bool) -> Result<Option<Vec<u8>>, Fail> {
     Ok(match &c.args[0] {
-        Value::Object(oid) => Some(vm.heap.object(*oid).class_name.clone()),
+        Value::Object(oid) => Some(vm.heap.object(*oid).class_name.to_vec()),
         Value::Closure(_) => Some(b"Closure".to_vec()),
         Value::Generator(_) => Some(b"Generator".to_vec()),
         Value::Bytes(name) => {
@@ -108,7 +108,7 @@ fn class_of(vm: &mut Vm, c: &mut Call, autoload: bool) -> Result<Option<Vec<u8>>
                 vm.ensure_class_loaded(c.frames, &name, c.host)?;
             }
             match vm.class_def(&name) {
-                Some(d) => Some(d.name.clone()),
+                Some(d) => Some(d.name.to_vec()),
                 None => crate::vm::is_builtin_class(&name).then_some(name),
             }
         }
@@ -138,7 +138,7 @@ fn is_callable(vm: &mut Vm, c: &mut Call) -> NativeResult {
                 let arr = vm.heap.array(*id);
                 let at = |i| arr.get(&ArrayKey::Int(i)).map(|v| vm.heap.deref_value(v));
                 let class = match at(0) {
-                    Some(Value::Object(oid)) => vm.heap.object(*oid).class_name.clone(),
+                    Some(Value::Object(oid)) => vm.heap.object(*oid).class_name.to_vec(),
                     Some(v) => v.to_echo_bytes(&vm.heap),
                     None => Vec::new(),
                 };
@@ -196,24 +196,20 @@ fn get_object_vars(vm: &mut Vm, c: &mut Call) -> NativeResult {
         [(name, _), ..] if name == b"from_string" => v,
         _ => Vec::new(),
     });
-    for key in &object.prop_order {
+    for (key, v) in object.iter_props() {
         if view.is_some() && crate::date::is_state(&object, key) {
             continue;
         }
-        let Some(v) = object
-            .props
-            .get(key)
-            .filter(|v| !matches!(v, Value::Undefined))
-        else {
+        if matches!(v, Value::Undefined) {
             continue;
-        };
+        }
         let def = class
             .as_ref()
-            .and_then(|d| d.properties.iter().find(|p| p.key == *key));
+            .and_then(|d| d.properties.iter().find(|p| p.key == key));
         let name = match def {
             Some(d) if !vm.can_access(c.frames, &d.owner_class, d.visibility) => continue,
             Some(d) => d.name.clone(),
-            None => key.clone(),
+            None => key.to_vec(),
         };
         let v = crate::ext_array::keep(vm, v);
         out.insert(ArrayKey::from_value(&Value::bytes(name)), v);
@@ -292,11 +288,13 @@ fn get_parent_class(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let name = if c.has(0) {
         class_of(vm, c, true)?
     } else {
-        c.frames.last().and_then(|f| f.declaring_class.clone())
+        c.frames
+            .last()
+            .and_then(|f| f.declaring_class.as_ref().map(|s| s.to_vec()))
     };
     let parent = name.and_then(|n| vm.class_def(&n)?.parent.clone());
     Ok(match parent {
-        Some(p) => string(vm.class_def(&p).map_or(p, |d| d.name.clone())),
+        Some(p) => string(vm.class_def(&p).map_or(p, |d| d.name.to_vec())),
         None => Value::Bool(false),
     })
 }
@@ -352,7 +350,7 @@ fn interfaces(
         vm.ensure_class_loaded(c.frames, i, c.host)?;
         let i = vm
             .class_def(i)
-            .map_or_else(|| i.clone(), |d| d.name.clone());
+            .map_or_else(|| i.clone(), |d| d.name.to_vec());
         add(&i);
         named.push(i);
     }
@@ -387,7 +385,7 @@ fn relatives(vm: &mut Vm, c: &mut Call, what: Relation) -> NativeResult {
             let mut at = vm.class_def(&name).cloned();
             while let Some(parent) = at.and_then(|d| d.parent.clone()) {
                 at = vm.class_def(&parent).cloned();
-                found.push(at.as_ref().map_or(parent, |d| d.name.clone()));
+                found.push(at.as_ref().map_or(parent, |d| d.name.to_vec()));
             }
         }
         Relation::Interfaces => {
@@ -484,7 +482,7 @@ fn property_exists(vm: &mut Vm, c: &mut Call) -> NativeResult {
         })
     });
     let dynamic = match c.args[0] {
-        Value::Object(oid) => vm.heap.object(oid).props.contains_key(name),
+        Value::Object(oid) => vm.heap.object(oid).contains_prop(name),
         _ => false,
     };
     Ok(Value::Bool(declared || dynamic))

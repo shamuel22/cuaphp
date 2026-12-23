@@ -496,12 +496,9 @@ impl Vm {
         }
 
         let conn_id = self.pdo.add_conn(conn);
-        let oid = self.heap.alloc_object(ObjectInstance {
-            class_name: b"PDO".to_vec(),
-            prop_order: Vec::new(),
-            props: crate::tables::PropMap::new(),
-            destroyed: false,
-        });
+        let oid = self
+            .heap
+            .alloc_object(ObjectInstance::dynamic_only(&b"PDO"[..]));
         self.heap
             .attach_native(oid, NativeHandle::PdoConnection(conn_id));
         BuiltinOutcome::Value(Value::Object(oid))
@@ -1063,12 +1060,11 @@ impl Vm {
                         prop_order.push(name);
                     }
                 }
-                Value::Object(self.heap.alloc_object(ObjectInstance {
-                    class_name: b"stdClass".to_vec(),
+                Value::Object(self.heap.alloc_object(ObjectInstance::with_dynamic_props(
+                    &b"stdClass"[..],
                     prop_order,
                     props,
-                    destroyed: false,
-                }))
+                )))
             }
             _ => Value::Array(self.heap.alloc_array(build_php_row(cols, row, mode))),
         }
@@ -1138,12 +1134,11 @@ impl Vm {
             fetch_mode,
             last_result,
         });
-        let oid = self.heap.alloc_object(ObjectInstance {
-            class_name: b"PDOStatement".to_vec(),
-            prop_order: vec![b"queryString".to_vec()],
+        let oid = self.heap.alloc_object(ObjectInstance::with_dynamic_props(
+            &b"PDOStatement"[..],
+            vec![b"queryString".to_vec()],
             props,
-            destroyed: false,
-        });
+        ));
         self.heap
             .attach_native(oid, NativeHandle::PdoStatement(stmt_id));
         Value::Object(oid)

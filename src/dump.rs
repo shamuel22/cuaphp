@@ -132,8 +132,8 @@ impl Dumper<'_> {
         if cdef.kind != ClassKind::Enum {
             return None;
         }
-        let name = obj.props.get(b"name".as_slice())?;
-        Some((obj.class_name.clone(), name.to_echo_bytes(&self.vm.heap)))
+        let name = obj.get_prop(b"name")?;
+        Some((obj.class_name.to_vec(), name.to_echo_bytes(&self.vm.heap)))
     }
 
     fn props(&self, val: &Value) -> Vec<PropView> {
@@ -156,17 +156,14 @@ impl Dumper<'_> {
                 }
                 let obj = heap.object(*oid);
                 let cdef = self.vm.classes.get(&normalize_class_name(&obj.class_name));
-                let mut out = Vec::with_capacity(obj.prop_order.len());
+                let mut out = Vec::with_capacity(obj.prop_len());
                 let view = self.vm.date_view(*oid);
-                for name in &obj.prop_order {
+                for (name, v) in obj.iter_props() {
                     if view.is_some() && crate::date::is_state(obj, name) {
                         continue;
                     }
-                    let Some(v) = obj.props.get(name) else {
-                        continue;
-                    };
                     let def = cdef
-                        .and_then(|c| c.properties.iter().find(|p| p.key == *name && !p.is_static));
+                        .and_then(|c| c.properties.iter().find(|p| p.key == name && !p.is_static));
                     let value = match (v, def) {
                         (Value::Undefined, Some(d)) => match &d.type_hint {
                             Some(h) => PropValue::Uninitialized(type_hint_display(h)),
@@ -176,9 +173,9 @@ impl Dumper<'_> {
                         (v, _) => PropValue::Set(v.clone()),
                     };
                     out.push(PropView {
-                        name: def.map_or(name, |d| &d.name).clone(),
+                        name: def.map_or_else(|| name.to_vec(), |d| d.name.clone()),
                         index: false,
-                        owner: def.map(|d| (d.visibility, d.owner_class.clone())),
+                        owner: def.map(|d| (d.visibility, d.owner_class.to_vec())),
                         value,
                     });
                 }
@@ -688,7 +685,7 @@ fn collect_debug_info(
                     };
                     found.insert(oid, info);
                 } else {
-                    let props = vm.heap.object(oid).props.values();
+                    let props = vm.heap.object(oid).iter_prop_values();
                     work.extend(props.filter(|v| v.is_heap_handle()).cloned());
                 }
             }

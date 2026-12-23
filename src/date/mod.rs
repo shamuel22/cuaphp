@@ -697,8 +697,8 @@ fn forward(vm: &mut Vm, c: &mut Call) -> NativeResult {
 /// The properties PHP shows for a date object instead of its private state. The date classes
 /// all keep their state in properties with these names.
 pub(crate) fn view(object: &ObjectInstance) -> Option<Vec<(Vec<u8>, Value)>> {
-    if let Some(Value::Bool(true)) = object.props.get(b"from_string".as_slice()) {
-        let text = object.props.get(b"date_string".as_slice())?.clone();
+    if let Some(Value::Bool(true)) = object.get_prop(b"from_string") {
+        let text = object.get_prop(b"date_string")?.clone();
         return Some(vec![
             (b"from_string".to_vec(), Value::Bool(true)),
             (b"date_string".to_vec(), text),
@@ -721,10 +721,10 @@ pub(crate) fn view(object: &ObjectInstance) -> Option<Vec<(Vec<u8>, Value)>> {
 
 /// A private member of a date class. In objects of subclasses, its name contains the class.
 fn member<'a>(object: &'a ObjectInstance, name: &str) -> Option<&'a Value> {
-    object.props.get(name.as_bytes()).or_else(|| {
+    object.get_prop(name.as_bytes()).or_else(|| {
         ["DateTimeImmutable", "DateTime", "DateTimeZone"]
             .iter()
-            .find_map(|class| object.props.get(format!("\0{class}\0{name}").as_bytes()))
+            .find_map(|class| object.get_prop(format!("\0{class}\0{name}").as_bytes()))
     })
 }
 
@@ -761,7 +761,7 @@ pub(crate) fn instant(object: &ObjectInstance) -> Option<(i64, i64)> {
 /// Whether two objects are intervals, which PHP refuses to compare.
 pub(crate) fn are_intervals(a: &ObjectInstance, b: &ObjectInstance) -> bool {
     let is_interval = |o: &ObjectInstance| {
-        let has = |name: &[u8]| o.props.contains_key(name);
+        let has = |name: &[u8]| o.contains_prop(name);
         has(b"from_string") && has(b"invert") && has(b"days")
     };
     is_interval(a) && is_interval(b)

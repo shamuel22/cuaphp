@@ -85,7 +85,7 @@ impl Vm {
         names
             .map(|n| {
                 self.class_def(n)
-                    .map_or_else(|| n.clone(), |d| d.name.clone())
+                    .map_or_else(|| n.clone(), |d| d.name.to_vec())
             })
             .collect()
     }
@@ -99,7 +99,7 @@ impl Vm {
                 let own = self.units[unit.0].source_path.is_some();
                 let bp = &self.units[unit.0].classes[*at as usize];
                 let def = self.class_def(&bp.name).filter(|d| wanted(d.kind))?;
-                Some((own, unit.0, *at, def.name.clone()))
+                Some((own, unit.0, *at, def.name.to_vec()))
             })
             .collect();
         found.sort_unstable();
@@ -116,7 +116,7 @@ impl Vm {
         let (class, object, method) = match self.heap.deref_value(val).clone() {
             Value::Closure(_) => return Ok(true),
             Value::Object(oid) => {
-                let class = self.heap.object(oid).class_name.clone();
+                let class = self.heap.object(oid).class_name.to_vec();
                 (class, Some(oid), b"__invoke".to_vec())
             }
             Value::Bytes(name) => match name.windows(2).position(|w| w == b"::") {
@@ -139,7 +139,7 @@ impl Vm {
                 };
                 match (part(0), part(1)) {
                     (Some(Value::Object(oid)), Some(Value::Bytes(m))) => (
-                        self.heap.object(oid).class_name.clone(),
+                        self.heap.object(oid).class_name.to_vec(),
                         Some(oid),
                         m.into_vec(),
                     ),
@@ -151,12 +151,14 @@ impl Vm {
             }
             _ => return Ok(false),
         };
-        let own = |f: &CallFrame| f.declaring_class.clone();
+        let own = |f: &CallFrame| f.declaring_class.as_ref().map(|s| s.to_vec());
         let scope = frames.last().and_then(own);
         let mut resolve = |vm: &mut Self, class: &[u8]| -> Result<Option<Vec<u8>>, Diagnostic> {
             Ok(match class.to_ascii_lowercase().as_slice() {
                 b"self" => scope.clone(),
-                b"static" => frames.last().and_then(|f| f.called_class.clone()),
+                b"static" => frames
+                    .last()
+                    .and_then(|f| f.called_class.as_ref().map(|s| s.to_vec())),
                 b"parent" => scope.as_ref().and_then(|s| vm.class_def(s)?.parent.clone()),
                 _ => {
                     vm.ensure_class_loaded(frames, class, host)?;
@@ -241,12 +243,11 @@ impl Vm {
                 props.insert(b"scalar".to_vec(), other);
             }
         }
-        Value::Object(self.heap.alloc_object(ObjectInstance {
-            class_name: b"stdClass".to_vec(),
+        Value::Object(self.heap.alloc_object(ObjectInstance::with_dynamic_props(
+            &b"stdClass"[..],
             prop_order,
             props,
-            destroyed: false,
-        }))
+        )))
     }
 
     /// `$a ** $b` of numbers.

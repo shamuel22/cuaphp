@@ -38,12 +38,9 @@ impl Vm {
                 Ok(Some(out))
             }
             "stdclass" => {
-                let oid = self.heap.alloc_object(ObjectInstance {
-                    class_name: b"stdClass".to_vec(),
-                    prop_order: Vec::new(),
-                    props: crate::tables::PropMap::new(),
-                    destroyed: false,
-                });
+                let oid = self
+                    .heap
+                    .alloc_object(ObjectInstance::dynamic_only(&b"stdClass"[..]));
                 Ok(Some(BuiltinOutcome::Value(Value::Object(oid))))
             }
             "reflectionclass" => {
@@ -58,7 +55,7 @@ impl Vm {
                 };
                 let arg = self.read_deref(frames, first.reg);
                 let target_name = match &arg {
-                    Value::Object(oid) => self.heap.object(*oid).class_name.clone(),
+                    Value::Object(oid) => self.heap.object(*oid).class_name.to_vec(),
                     Value::Bytes(b) => b.strip_prefix(b"\\").unwrap_or(b).to_vec(),
                     _ => {
                         self.heap.release_value(&arg);
@@ -88,15 +85,14 @@ impl Vm {
                 let canonical = self
                     .classes
                     .get(&normalize_class_name(&target_name))
-                    .map_or(target_name, |c| c.name.clone());
+                    .map_or(target_name, |c| c.name.to_vec());
                 let mut props = crate::tables::PropMap::new();
                 props.insert(b"__class".to_vec(), Value::bytes(canonical));
-                let oid = self.heap.alloc_object(ObjectInstance {
-                    class_name: b"ReflectionClass".to_vec(),
-                    prop_order: vec![b"__class".to_vec()],
+                let oid = self.heap.alloc_object(ObjectInstance::with_dynamic_props(
+                    &b"ReflectionClass"[..],
+                    vec![b"__class".to_vec()],
                     props,
-                    destroyed: false,
-                });
+                ));
                 Ok(Some(BuiltinOutcome::Value(Value::Object(oid))))
             }
             _ => Ok(None),
@@ -184,12 +180,11 @@ impl Vm {
         let mut props = crate::tables::PropMap::new();
         props.insert(b"__class".to_vec(), Value::bytes(class_name));
         props.insert(b"__method".to_vec(), Value::bytes(method_name));
-        let oid = self.heap.alloc_object(ObjectInstance {
-            class_name: b"ReflectionMethod".to_vec(),
-            prop_order: vec![b"__class".to_vec(), b"__method".to_vec()],
+        let oid = self.heap.alloc_object(ObjectInstance::with_dynamic_props(
+            &b"ReflectionMethod"[..],
+            vec![b"__class".to_vec(), b"__method".to_vec()],
             props,
-            destroyed: false,
-        });
+        ));
         Value::Object(oid)
     }
 
@@ -197,12 +192,11 @@ impl Vm {
         let mut props = crate::tables::PropMap::new();
         props.insert(b"__class".to_vec(), Value::bytes(class_name));
         props.insert(b"__prop".to_vec(), Value::bytes(prop_name));
-        let oid = self.heap.alloc_object(ObjectInstance {
-            class_name: b"ReflectionProperty".to_vec(),
-            prop_order: vec![b"__class".to_vec(), b"__prop".to_vec()],
+        let oid = self.heap.alloc_object(ObjectInstance::with_dynamic_props(
+            &b"ReflectionProperty"[..],
+            vec![b"__class".to_vec(), b"__prop".to_vec()],
             props,
-            destroyed: false,
-        });
+        ));
         Value::Object(oid)
     }
 
@@ -216,16 +210,15 @@ impl Vm {
         props.insert(b"__class".to_vec(), Value::bytes(class_name));
         props.insert(b"__method".to_vec(), Value::bytes(method_name));
         props.insert(b"__index".to_vec(), Value::Int(index));
-        let oid = self.heap.alloc_object(ObjectInstance {
-            class_name: b"ReflectionParameter".to_vec(),
-            prop_order: vec![
+        let oid = self.heap.alloc_object(ObjectInstance::with_dynamic_props(
+            &b"ReflectionParameter"[..],
+            vec![
                 b"__class".to_vec(),
                 b"__method".to_vec(),
                 b"__index".to_vec(),
             ],
             props,
-            destroyed: false,
-        });
+        ));
         Value::Object(oid)
     }
 
@@ -278,16 +271,15 @@ impl Vm {
         props.insert(b"__name".to_vec(), Value::bytes(name));
         props.insert(b"__builtin".to_vec(), Value::Bool(is_builtin));
         props.insert(b"__nullable".to_vec(), Value::Bool(nullable));
-        let oid = self.heap.alloc_object(ObjectInstance {
-            class_name: b"ReflectionNamedType".to_vec(),
-            prop_order: vec![
+        let oid = self.heap.alloc_object(ObjectInstance::with_dynamic_props(
+            &b"ReflectionNamedType"[..],
+            vec![
                 b"__name".to_vec(),
                 b"__builtin".to_vec(),
                 b"__nullable".to_vec(),
             ],
             props,
-            destroyed: false,
-        });
+        ));
         Value::Object(oid)
     }
 
@@ -327,12 +319,11 @@ impl Vm {
             let mut props = crate::tables::PropMap::new();
             props.insert(b"__name".to_vec(), Value::bytes(a.name.clone()));
             props.insert(b"__args".to_vec(), Value::Array(arg_id));
-            let oid = self.heap.alloc_object(ObjectInstance {
-                class_name: b"ReflectionAttribute".to_vec(),
-                prop_order: vec![b"__name".to_vec(), b"__args".to_vec()],
+            let oid = self.heap.alloc_object(ObjectInstance::with_dynamic_props(
+                &b"ReflectionAttribute"[..],
+                vec![b"__name".to_vec(), b"__args".to_vec()],
                 props,
-                destroyed: false,
-            });
+            ));
             arr.push(Value::Object(oid));
         }
         Ok(Value::Array(self.heap.alloc_array(arr)))
@@ -349,7 +340,7 @@ impl Vm {
         unit_id: UnitId,
         line: Option<u32>,
     ) -> Result<BuiltinOutcome, Diagnostic> {
-        let target = match self.heap.object(oid).props.get(b"__class".as_slice()) {
+        let target = match self.heap.object(oid).get_prop(b"__class") {
             Some(Value::Bytes(b)) => b.clone(),
             _ => return Ok(BuiltinOutcome::Value(Value::Null)),
         };
@@ -358,7 +349,7 @@ impl Vm {
             return Ok(BuiltinOutcome::Value(Value::Null));
         };
         match mlower {
-            b"getname" => Ok(BuiltinOutcome::Value(Value::bytes(cdef.name.clone()))),
+            b"getname" => Ok(BuiltinOutcome::Value(Value::Bytes(cdef.name.clone()))),
             b"isinstantiable" => {
                 let concrete = matches!(cdef.kind, ClassKind::Class | ClassKind::FinalClass);
                 let public_ctor = cdef
@@ -383,7 +374,7 @@ impl Vm {
             b"getconstructor" => {
                 if cdef.methods.contains_key(b"__construct".as_slice()) {
                     Ok(BuiltinOutcome::Value(self.make_reflection_method_obj(
-                        cdef.name.clone(),
+                        cdef.name.to_vec(),
                         b"__construct".to_vec(),
                     )))
                 } else {
@@ -402,7 +393,7 @@ impl Vm {
                     )
                 });
                 for m in methods {
-                    arr.push(self.make_reflection_method_obj(cdef.name.clone(), m.name.clone()));
+                    arr.push(self.make_reflection_method_obj(cdef.name.to_vec(), m.name.clone()));
                 }
                 Ok(BuiltinOutcome::Value(Value::Array(
                     self.heap.alloc_array(arr),
@@ -419,7 +410,7 @@ impl Vm {
                 let ml: Vec<u8> = mname.iter().map(u8::to_ascii_lowercase).collect();
                 if let Some(m) = cdef.methods.get(&ml) {
                     Ok(BuiltinOutcome::Value(self.make_reflection_method_obj(
-                        cdef.name.clone(),
+                        cdef.name.to_vec(),
                         m.name.clone(),
                     )))
                 } else {
@@ -438,7 +429,7 @@ impl Vm {
             b"getproperties" => {
                 let mut arr = PhpArray::new();
                 for p in &cdef.properties {
-                    arr.push(self.make_reflection_prop_obj(cdef.name.clone(), p.name.clone()));
+                    arr.push(self.make_reflection_prop_obj(cdef.name.to_vec(), p.name.clone()));
                 }
                 Ok(BuiltinOutcome::Value(Value::Array(
                     self.heap.alloc_array(arr),
@@ -454,7 +445,7 @@ impl Vm {
                     .unwrap_or_default();
                 if cdef.properties.iter().any(|p| p.name == pname) {
                     Ok(BuiltinOutcome::Value(
-                        self.make_reflection_prop_obj(cdef.name.clone(), pname),
+                        self.make_reflection_prop_obj(cdef.name.to_vec(), pname),
                     ))
                 } else {
                     Ok(BuiltinOutcome::Throw(self.alloc_exc(
@@ -532,12 +523,12 @@ impl Vm {
         _line: Option<u32>,
     ) -> Result<BuiltinOutcome, Diagnostic> {
         let (target_class, method_name) = {
-            let props = &self.heap.object(oid).props;
-            let c = match props.get(b"__class".as_slice()) {
+            let obj = self.heap.object(oid);
+            let c = match obj.get_prop(b"__class") {
                 Some(Value::Bytes(b)) => b.to_vec(),
                 _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
-            let m = match props.get(b"__method".as_slice()) {
+            let m = match obj.get_prop(b"__method") {
                 Some(Value::Bytes(b)) => b.to_vec(),
                 _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
@@ -666,16 +657,16 @@ impl Vm {
         host: &mut dyn Host,
     ) -> Result<BuiltinOutcome, Diagnostic> {
         let (target_class, method_name, idx) = {
-            let props = &self.heap.object(oid).props;
-            let c = match props.get(b"__class".as_slice()) {
+            let obj = self.heap.object(oid);
+            let c = match obj.get_prop(b"__class") {
                 Some(Value::Bytes(b)) => b.clone(),
                 _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
-            let m = match props.get(b"__method".as_slice()) {
+            let m = match obj.get_prop(b"__method") {
                 Some(Value::Bytes(b)) => b.clone(),
                 _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
-            let i = match props.get(b"__index".as_slice()) {
+            let i = match obj.get_prop(b"__index") {
                 Some(Value::Int(n)) => *n as usize,
                 _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
@@ -746,12 +737,12 @@ impl Vm {
         host: &mut dyn Host,
     ) -> Result<BuiltinOutcome, Diagnostic> {
         let (target_class, prop_name) = {
-            let props = &self.heap.object(oid).props;
-            let c = match props.get(b"__class".as_slice()) {
+            let obj = self.heap.object(oid);
+            let c = match obj.get_prop(b"__class") {
                 Some(Value::Bytes(b)) => b.to_vec(),
                 _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
-            let p = match props.get(b"__prop".as_slice()) {
+            let p = match obj.get_prop(b"__prop") {
                 Some(Value::Bytes(b)) => b.to_vec(),
                 _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
@@ -802,8 +793,7 @@ impl Vm {
                         let val = self
                             .heap
                             .object(target_oid)
-                            .props
-                            .get(&prop_name)
+                            .get_prop(&prop_name)
                             .cloned()
                             .map_or(Value::Null, |v| self.heap.clone_deref(&v));
                         self.heap.release_object(target_oid);
@@ -845,18 +835,18 @@ impl Vm {
     }
 
     fn call_reflection_type_method(&self, oid: ObjectId, mlower: &[u8]) -> BuiltinOutcome {
-        let props = &self.heap.object(oid).props;
+        let obj = self.heap.object(oid);
         let value = match mlower {
-            b"getname" | b"__tostring" => props
-                .get(b"__name".as_slice())
+            b"getname" | b"__tostring" => obj
+                .get_prop(b"__name")
                 .cloned()
                 .unwrap_or_else(|| Value::bytes(Vec::new())),
-            b"isbuiltin" => props
-                .get(b"__builtin".as_slice())
+            b"isbuiltin" => obj
+                .get_prop(b"__builtin")
                 .cloned()
                 .unwrap_or(Value::Bool(false)),
-            b"allowsnull" => props
-                .get(b"__nullable".as_slice())
+            b"allowsnull" => obj
+                .get_prop(b"__nullable")
                 .cloned()
                 .unwrap_or(Value::Bool(false)),
             _ => return BuiltinOutcome::Undefined,
@@ -874,12 +864,12 @@ impl Vm {
         line: Option<u32>,
     ) -> Result<BuiltinOutcome, Diagnostic> {
         let (aname, args_arr) = {
-            let props = &self.heap.object(oid).props;
-            let n = match props.get(b"__name".as_slice()) {
+            let obj = self.heap.object(oid);
+            let n = match obj.get_prop(b"__name") {
                 Some(Value::Bytes(b)) => b.clone(),
                 _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
-            let a = match props.get(b"__args".as_slice()) {
+            let a = match obj.get_prop(b"__args") {
                 Some(Value::Array(id)) => *id,
                 _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
