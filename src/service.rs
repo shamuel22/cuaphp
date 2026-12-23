@@ -122,7 +122,7 @@ struct PoolState {
     /// Workers that exist: idle, busy, or starting.
     total: usize,
     /// Requests waiting for a worker, first come first served.
-    waiting: VecDeque<u64>,
+    waiting: VecDeque<(u64, Arc<Condvar>)>,
     next_ticket: u64,
     generation: u64,
     env: RequestEnv,
@@ -301,7 +301,9 @@ impl Service {
         match retire {
             None => {
                 st.idle.push(worker);
-                self.changed.notify_all();
+                if let Some((_, cv)) = st.waiting.front() {
+                    cv.notify_one();
+                }
             }
             Some(reason) => {
                 drop(st);
@@ -315,17 +317,27 @@ impl Service {
     fn acquire(&self, client: &TcpStream) -> Result<Worker, Refused> {
         let deadline = Instant::now() + self.config.queue_timeout;
         let mut st = self.lock();
+        if st.stopping {
+            return Err(Refused::Stopping);
+        }
+        if st.waiting.is_empty() && !st.idle.is_empty() {
+            if client_gone(client) {
+                return Err(Refused::ClientGone);
+            }
+            return Ok(st.idle.pop().expect("idle worker"));
+        }
         if st.idle.is_empty() && st.waiting.len() >= self.config.queue {
             return Err(Refused::QueueFull);
         }
         let ticket = st.next_ticket;
         st.next_ticket += 1;
-        st.waiting.push_back(ticket);
+        let mine = Arc::new(Condvar::new());
+        st.waiting.push_back((ticket, Arc::clone(&mine)));
         let outcome = loop {
             if st.stopping {
                 break Err(Refused::Stopping);
             }
-            if st.waiting.front() == Some(&ticket) && !st.idle.is_empty() {
+            if st.waiting.front().is_some_and(|w| w.0 == ticket) && !st.idle.is_empty() {
                 // Checked last, when the request is about to start.
                 if client_gone(client) {
                     break Err(Refused::ClientGone);
@@ -337,8 +349,7 @@ impl Service {
                 break Err(Refused::QueueTimeout);
             }
             let wait = (deadline - now).min(Duration::from_millis(500));
-            let (guard, timeout) = self
-                .changed
+            let (guard, timeout) = mine
                 .wait_timeout(st, wait)
                 .unwrap_or_else(|e| e.into_inner());
             st = guard;
@@ -346,8 +357,12 @@ impl Service {
                 break Err(Refused::ClientGone);
             }
         };
-        st.waiting.retain(|t| *t != ticket);
-        self.changed.notify_all();
+        st.waiting.retain(|w| w.0 != ticket);
+        if !st.idle.is_empty()
+            && let Some((_, cv)) = st.waiting.front()
+        {
+            cv.notify_one();
+        }
         outcome
     }
 
@@ -608,6 +623,9 @@ impl Service {
             let mut st = self.lock();
             st.stopping = true;
             self.changed.notify_all();
+            for (_, cv) in &st.waiting {
+                cv.notify_one();
+            }
             std::mem::take(&mut st.idle)
         };
         for w in idle {
