@@ -246,6 +246,122 @@ impl PhpArray {
         Some(val)
     }
 
+    fn renumber_and_reindex(&mut self) {
+        let mut next = 0i64;
+        let mut list = true;
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            if let Some((k, _)) = e {
+                if matches!(k, ArrayKey::Int(_)) {
+                    *k = ArrayKey::Int(next);
+                    if next as usize != i {
+                        list = false;
+                    }
+                    next += 1;
+                } else {
+                    list = false;
+                }
+            }
+        }
+        self.next_int_key = next;
+        self.index = if list {
+            KeyIndex::List
+        } else if self.entries.len() <= SCAN_LIMIT {
+            KeyIndex::Scan
+        } else {
+            KeyIndex::Hash(
+                self.entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, e)| e.as_ref().map(|(k, _)| (k.clone(), i)))
+                    .collect(),
+            )
+        };
+    }
+
+    /// Remove and return the first live element, renumbering integer keys from 0 and resetting the
+    /// internal cursor. Returns `None` without modifying the array when empty.
+    pub fn shift(&mut self) -> Option<Value> {
+        if self.len == 0 {
+            return None;
+        }
+        let at = self.entries.iter().position(Option::is_some)?;
+        let (_, val) = self.entries[at].take()?;
+        self.len -= 1;
+        self.cursor = 0;
+        if matches!(self.index, KeyIndex::List) && at == 0 && self.len + 1 == self.entries.len() {
+            self.entries.remove(0);
+            for (i, e) in self.entries.iter_mut().enumerate() {
+                if let Some((k, _)) = e {
+                    *k = ArrayKey::Int(i as i64);
+                }
+            }
+            self.next_int_key = self.len as i64;
+        } else {
+            self.entries.retain(Option::is_some);
+            self.renumber_and_reindex();
+        }
+        Some(val)
+    }
+
+    /// Prepend `prefix` values in place, renumbering integer keys from 0 and resetting the cursor.
+    pub fn unshift(&mut self, prefix: Vec<Value>) {
+        if self.len != self.entries.len() {
+            self.entries.retain(Option::is_some);
+        }
+        self.cursor = 0;
+        if !prefix.is_empty() {
+            self.entries.splice(
+                0..0,
+                prefix.into_iter().map(|v| Some((ArrayKey::Int(0), v))),
+            );
+            self.len = self.entries.len();
+        }
+        if matches!(self.index, KeyIndex::List) {
+            for (i, e) in self.entries.iter_mut().enumerate() {
+                if let Some((k, _)) = e {
+                    *k = ArrayKey::Int(i as i64);
+                }
+            }
+            self.next_int_key = self.len as i64;
+        } else {
+            self.renumber_and_reindex();
+        }
+    }
+
+    /// Replace live entries in `start..end` with `replacement` in place, renumbering integer keys
+    /// from 0 and resetting the cursor. Returns the removed `(key, value)` pairs in order.
+    pub fn splice_in_place(
+        &mut self,
+        start: usize,
+        end: usize,
+        replacement: Vec<Value>,
+    ) -> Vec<(ArrayKey, Value)> {
+        if self.len != self.entries.len() {
+            self.entries.retain(Option::is_some);
+        }
+        let removed: Vec<(ArrayKey, Value)> = self
+            .entries
+            .splice(
+                start..end,
+                replacement.into_iter().map(|v| Some((ArrayKey::Int(0), v))),
+            )
+            .flatten()
+            .collect();
+        self.len = self.entries.len();
+        self.cursor = 0;
+        if matches!(self.index, KeyIndex::List) {
+            for (i, e) in self.entries.iter_mut().enumerate() {
+                if let Some((k, _)) = e {
+                    *k = ArrayKey::Int(i as i64);
+                }
+            }
+            self.next_int_key = self.len as i64;
+        } else {
+            self.renumber_and_reindex();
+        }
+        removed
+    }
+
     /// Element the internal pointer is at.
     pub fn current(&self) -> Option<&(ArrayKey, Value)> {
         self.entries.get(self.cursor..)?.iter().flatten().next()

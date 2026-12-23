@@ -533,30 +533,36 @@ fn array_multisort(vm: &mut Vm, c: &mut Call) -> NativeResult {
 // --- Taking apart and putting together ---
 
 fn array_shift(vm: &mut Vm, c: &mut Call) -> NativeResult {
-    let items = arg_entries(vm, c, 0);
-    let Some((first, rest)) = items.split_first() else {
+    if array_arg(c, 0).is_none_or(|id| vm.heap.array(id).is_empty()) {
+        return Ok(Value::Null);
+    }
+    let id = c.own_array(vm, 0)?;
+    let Some(raw) = vm.heap.array_mut(id).shift() else {
         return Ok(Value::Null);
     };
-    let first = vm.heap.clone_deref(&first.1);
-    let mut out = PhpArray::new();
-    push_all(vm, &mut out, rest);
-    let out = array_value(vm, out);
-    c.assign(vm, 0, out);
-    Ok(first)
+    let v = match raw {
+        Value::Ref(_) => {
+            let v = vm.heap.clone_deref(&raw);
+            vm.heap.release_value(&raw);
+            v
+        }
+        other => other,
+    };
+    Ok(v)
 }
 
 fn array_unshift(vm: &mut Vm, c: &mut Call) -> NativeResult {
-    let items = arg_entries(vm, c, 0);
-    let mut out = PhpArray::new();
-    for v in &c.args[1..] {
-        vm.heap.retain_value(v);
-        out.push(v.clone());
+    let add = c.args.len().saturating_sub(1);
+    if add > 0 {
+        vm.reserve_memory(c.frames, add.saturating_mul(ELEMENT))?;
     }
-    push_all(vm, &mut out, &items);
-    let n = out.len() as i64;
-    let out = array_value(vm, out);
-    c.assign(vm, 0, out);
-    Ok(Value::Int(n))
+    let id = c.own_array(vm, 0)?;
+    let mut prefix = Vec::with_capacity(add);
+    for arg in &mut c.args[1..] {
+        prefix.push(std::mem::replace(arg, Value::Null));
+    }
+    vm.heap.array_mut(id).unshift(prefix);
+    Ok(Value::Int(vm.heap.array(id).len() as i64))
 }
 
 /// Bounds of the part of `len` elements that an offset and a length select.
@@ -576,31 +582,57 @@ pub(crate) fn part(len: usize, offset: i64, length: Option<i64>) -> (usize, usiz
 }
 
 fn array_splice(vm: &mut Vm, c: &mut Call) -> NativeResult {
-    let items = arg_entries(vm, c, 0);
+    let len = array_arg(c, 0).map_or(0, |id| vm.heap.array(id).len());
     let length = c.given(2).then(|| c.int(2, 0));
-    let (start, end) = part(items.len(), c.int(1, 0), length);
-    let mut removed = PhpArray::new();
-    push_all(vm, &mut removed, &items[start..end]);
-    let mut out = PhpArray::new();
-    push_all(vm, &mut out, &items[..start]);
+    let (start, end) = part(len, c.int(1, 0), length);
+    let removed_bytes = (end - start).saturating_mul(ELEMENT);
+    let rep_bytes = match c.args.get(3) {
+        Some(Value::Array(rid)) => vm.array_copy_bytes(*rid),
+        _ => 0,
+    };
+    let need = removed_bytes.saturating_add(rep_bytes);
+    if need > 0 {
+        vm.reserve_memory(c.frames, need)?;
+    }
+    let id = c.own_array(vm, 0)?;
+    let mut replacement = Vec::new();
     if c.has(3) {
         match c.args[3] {
-            Value::Array(id) => {
-                for (_, v) in entries(vm, id) {
-                    let v = keep(vm, &v);
-                    out.push(v);
+            Value::Array(rid) => {
+                let items = entries(vm, rid);
+                replacement.reserve(items.len());
+                for (_, v) in items {
+                    replacement.push(keep(vm, &v));
                 }
             }
             Value::Null => {}
-            ref v => {
-                let v = v.clone();
-                out.push(vm.heap.clone_deref(&v));
+            _ => {
+                let raw = std::mem::replace(&mut c.args[3], Value::Null);
+                let v = match raw {
+                    Value::Ref(_) => {
+                        let v = vm.heap.clone_deref(&raw);
+                        vm.heap.release_value(&raw);
+                        v
+                    }
+                    other => other,
+                };
+                replacement.push(v);
             }
         }
     }
-    push_all(vm, &mut out, &items[end..]);
-    let out = array_value(vm, out);
-    c.assign(vm, 0, out);
+    let drained = vm.heap.array_mut(id).splice_in_place(start, end, replacement);
+    let mut removed = PhpArray::new();
+    for (k, v) in drained {
+        let v = match v {
+            Value::Ref(rid) if vm.heap.ref_refcount(rid) == 1 => {
+                let inner = vm.heap.take_ref_val(rid);
+                vm.heap.release_ref(rid);
+                inner
+            }
+            other => other,
+        };
+        add_renumbered(&mut removed, k, v);
+    }
     Ok(array_value(vm, removed))
 }
 

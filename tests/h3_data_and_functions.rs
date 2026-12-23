@@ -162,3 +162,66 @@ echo $acc, "\n";
     assert_eq!(vm.heap().live_arrays(), 0, "all temporary arrays reclaimed");
     assert_eq!(vm.heap().live_refs(), 0, "all temporary refs reclaimed");
 }
+
+#[test]
+fn in_place_array_shift_unshift_and_splice_match_php_edge_cases() {
+    let code = br#"<?php
+// Empty array preserves next_int_key on shift, resets on unshift/splice.
+$a = [5 => "x"]; unset($a[5]);
+var_dump(array_shift($a)); $a[] = "y"; echo implode(",", array_keys($a)), "\n";
+$a = [5 => "x"]; unset($a[5]);
+echo array_unshift($a), ":"; $a[] = "y"; echo implode(",", array_keys($a)), "\n";
+$a = [5 => "x"]; unset($a[5]);
+echo count(array_splice($a, 0, 0)), ":"; $a[] = "y"; echo implode(",", array_keys($a)), "\n";
+
+// Mixed int/string keys, cursor reset, and negative keys after draining to zero int keys.
+$a = [5 => "a", "k" => "b", 10 => "c"]; next($a);
+echo key($a), ":", array_shift($a), ":", key($a), ":"; $a[] = "d";
+echo implode(",", array_keys($a)), "=", implode(",", $a), "\n";
+$a = [5 => "a"]; array_shift($a); $a[-5] = "x"; $a[] = "y";
+echo implode(",", array_keys($a)), "\n";
+
+// Unshift with gaps and self-argument.
+$a = [0 => "a", 1 => "b", 2 => "c"]; unset($a[1]); next($a);
+echo array_unshift($a, "p", "q"), ":", key($a), ":", implode(",", $a), "\n";
+$a = [1, 2]; array_unshift($a, $a);
+echo count($a), ":", count($a[0]), ":", $a[1], ",", $a[2], "\n";
+
+// Splice with references, gaps, and self-argument.
+$x = 10; $y = 20;
+$a = [2 => &$x, "s" => &$y, 9 => "z"];
+unset($a[9]); $a[15] = "w";
+$rem = array_splice($a, 0, 2, ["r1", "r2"]);
+$x = 99; $y = 88;
+echo $rem[0], ",", $rem["s"], "|", implode(",", $a), "\n";
+$a = [1, 2, 3]; $rem = array_splice($a, 1, 1, $a);
+echo implode(",", $rem), "|", implode(",", $a), "\n";
+
+// Copy-on-write during foreach by value.
+$a = [10, 20, 30, 40]; $b = $a; $out = [];
+foreach ($a as $k => $v) { $out[] = "$k:$v"; if ($k === 1) array_shift($a); }
+echo implode(",", $out), "|", implode(",", $a), "|", implode(",", $b), "\n";
+unset($a, $b, $rem, $out, $x, $y);
+"#;
+    let src = source_from_bytes("array_in_place.php", code.to_vec());
+    let program = compile(&src).unwrap();
+    let mut host = BufferHost::default();
+    let mut vm = Vm::new(ExecutionBudget::default());
+    let out = vm.execute(&program, &mut host).unwrap();
+    assert_eq!(out.exit_code, 0);
+    let expected = concat!(
+        "NULL\n6\n",
+        "0:0\n",
+        "0:0\n",
+        "k:a:k:k,0,1=b,c,d\n",
+        "-5,0\n",
+        "4:0:p,q,a,c\n",
+        "3:2:1,2\n",
+        "99,88|r1,r2,w\n",
+        "2|1,1,2,3,3\n",
+        "0:10,1:20,2:30,3:40|20,30,40|10,20,30,40\n",
+    );
+    assert_eq!(String::from_utf8_lossy(&host.stdout), expected);
+    assert_eq!(vm.heap().live_arrays(), 0, "no leaked arrays");
+    assert_eq!(vm.heap().live_refs(), 0, "no leaked refs");
+}
