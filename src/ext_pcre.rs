@@ -603,7 +603,7 @@ fn preg_replace_callback_array(vm: &mut Vm, c: &mut Call) -> NativeResult {
     vm.last_pcre_error = 0;
     let steps: Vec<_> = callbacks
         .iter()
-        .map(|(pattern, callback)| (pattern.clone(), Replacement::Callback(callback, flags)))
+        .map(|(pattern, callback)| (pattern.to_vec(), Replacement::Callback(callback, flags)))
         .collect();
     let mut count = 0;
     let out = replace_in_subjects(vm, c, 1, false, &steps, &mut count)?;

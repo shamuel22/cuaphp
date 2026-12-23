@@ -50,7 +50,7 @@ impl DbValue {
             Value::Bool(b) => Self::Bool(*b),
             Value::Int(n) => Self::Int(*n),
             Value::Float(f) => Self::Float(*f),
-            Value::Bytes(b) => Self::Bytes(b.clone()),
+            Value::Bytes(b) => Self::Bytes(b.to_vec()),
             other => Self::Bytes(other.to_echo_bytes(heap)),
         }
     }
@@ -61,7 +61,7 @@ impl DbValue {
             Self::Bool(b) => Value::Bool(*b),
             Self::Int(n) => Value::Int(*n),
             Self::Float(f) => Value::Float(*f),
-            Self::Bytes(b) => Value::Bytes(b.clone()),
+            Self::Bytes(b) => Value::bytes(b.clone()),
         }
     }
 
@@ -439,7 +439,7 @@ impl Vm {
             b"FETCH_KEY_PAIR" => Some(Value::Int(PDO_FETCH_KEY_PAIR)),
             b"ATTR_DEFAULT_FETCH_MODE" => Some(Value::Int(PDO_ATTR_DEFAULT_FETCH_MODE)),
             b"ATTR_DRIVER_NAME" => Some(Value::Int(PDO_ATTR_DRIVER_NAME)),
-            b"ERR_NONE" => Some(Value::Bytes(b"00000".to_vec())),
+            b"ERR_NONE" => Some(Value::bytes(b"00000".to_vec())),
             b"ATTR_ERRMODE" => Some(Value::Int(PDO_ATTR_ERRMODE)),
             b"ERRMODE_SILENT" => Some(Value::Int(PDO_ERRMODE_SILENT)),
             b"ERRMODE_WARNING" => Some(Value::Int(PDO_ERRMODE_WARNING)),
@@ -605,7 +605,7 @@ impl Vm {
                 let known = self.pdo.connections.get(&conn_id).and_then(|c| match attr {
                     PDO_ATTR_ERRMODE => Some(Value::Int(c.errmode)),
                     PDO_ATTR_DEFAULT_FETCH_MODE => Some(Value::Int(c.default_fetch)),
-                    PDO_ATTR_DRIVER_NAME => Some(Value::Bytes(
+                    PDO_ATTR_DRIVER_NAME => Some(Value::bytes(
                         if c.backend.is_postgres() {
                             b"pgsql".as_slice()
                         } else {
@@ -690,7 +690,7 @@ impl Vm {
                 match self.pdo_run(&call_as("lastInsertId"), host, |c| {
                     c.last_insert_id(seq.as_deref())
                 }) {
-                    Ok(id) => BuiltinOutcome::Value(Value::Bytes(id.into_bytes())),
+                    Ok(id) => BuiltinOutcome::Value(Value::bytes(id.into_bytes())),
                     Err(out) => out,
                 }
             }
@@ -704,7 +704,7 @@ impl Vm {
             b"quote" => {
                 let raw = self.pdo_arg_string(spec, frames, 0);
                 match self.pdo_run(&call_as("quote"), host, |c| Ok(c.quote(&raw))) {
-                    Ok(quoted) => BuiltinOutcome::Value(Value::Bytes(quoted.into_bytes())),
+                    Ok(quoted) => BuiltinOutcome::Value(Value::bytes(quoted.into_bytes())),
                     Err(out) => out,
                 }
             }
@@ -1118,7 +1118,7 @@ impl Vm {
         let mut props = crate::tables::PropMap::new();
         props.insert(
             b"queryString".to_vec(),
-            Value::Bytes(sql.clone().into_bytes()),
+            Value::bytes(sql.clone().into_bytes()),
         );
         let last_result = result.is_some().then_some(Ok(()));
         let result = result.unwrap_or(QueryRows {
@@ -1153,7 +1153,7 @@ impl Vm {
         let eid = self.alloc_exc(b"PDOException", err.message.clone(), unit_id, line);
         let code = match err.sqlstate.as_str() {
             "0" => Value::Int(0),
-            state => Value::Bytes(state.as_bytes().to_vec()),
+            state => Value::bytes(state.as_bytes().to_vec()),
         };
         self.store_property(eid, b"code".to_vec(), code);
         BuiltinOutcome::Throw(eid)
@@ -1410,8 +1410,8 @@ fn set_conn_attribute(
 fn error_code(last: Option<&Result<(), DbError>>) -> Value {
     match last {
         None => Value::Null,
-        Some(Ok(())) => Value::Bytes(b"00000".to_vec()),
-        Some(Err(e)) => Value::Bytes(e.sqlstate.clone().into_bytes()),
+        Some(Ok(())) => Value::bytes(b"00000".to_vec()),
+        Some(Err(e)) => Value::bytes(e.sqlstate.clone().into_bytes()),
     }
 }
 
@@ -1422,9 +1422,9 @@ fn error_info(last: Option<&Result<(), DbError>>) -> PhpArray {
         Some(Err(e)) => (e.sqlstate.as_str(), e.driver.as_ref()),
     };
     let mut info = PhpArray::new();
-    info.push(Value::Bytes(code.as_bytes().to_vec()));
+    info.push(Value::bytes(code.as_bytes().to_vec()));
     info.push(driver.map_or(Value::Null, |(n, _)| Value::Int(*n)));
-    info.push(driver.map_or(Value::Null, |(_, m)| Value::Bytes(m.clone().into_bytes())));
+    info.push(driver.map_or(Value::Null, |(_, m)| Value::bytes(m.clone().into_bytes())));
     info
 }
 
@@ -1435,7 +1435,7 @@ fn build_php_row(cols: &[String], row: &[DbValue], mode: i64) -> PhpArray {
         match mode {
             PDO_FETCH_ASSOC => {
                 if let Some(cname) = cols.get(i) {
-                    arr.insert(ArrayKey::Bytes(cname.as_bytes().to_vec()), php_val);
+                    arr.insert(ArrayKey::bytes(cname.as_bytes().to_vec()), php_val);
                 }
             }
             PDO_FETCH_NUM => {
@@ -1443,7 +1443,7 @@ fn build_php_row(cols: &[String], row: &[DbValue], mode: i64) -> PhpArray {
             }
             _ => {
                 if let Some(cname) = cols.get(i) {
-                    arr.insert(ArrayKey::Bytes(cname.as_bytes().to_vec()), php_val.clone());
+                    arr.insert(ArrayKey::bytes(cname.as_bytes().to_vec()), php_val.clone());
                 }
                 arr.insert(ArrayKey::Int(i as i64), php_val);
             }

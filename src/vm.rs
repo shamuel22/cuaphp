@@ -2,6 +2,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 mod access;
@@ -33,7 +34,7 @@ use crate::stdlib::BuiltinOutcome;
 use crate::syntax::ast::TraitRule;
 use crate::tables::NameMap;
 use crate::value::{
-    TypeEnv, Value, ValueError, check_or_coerce_type, given_type_name, type_hint_display,
+    PhpStr, TypeEnv, Value, ValueError, check_or_coerce_type, given_type_name, type_hint_display,
 };
 
 use access::{ElemPath, Loc};
@@ -266,7 +267,7 @@ pub struct Vm {
     pub(crate) heap: Heap,
     pub(crate) units: Vec<Arc<Program>>,
     pub(crate) fn_table: NameMap<Vec<u8>, FuncRef>,
-    pub(crate) classes: NameMap<String, Arc<ClassDef>>,
+    pub(crate) classes: NameMap<String, Rc<ClassDef>>,
     pub(crate) autoloaders: Vec<Value>,
     pub(crate) constants: NameMap<Vec<u8>, Value>,
     pub(crate) superglobals: HashMap<Vec<u8>, RefId>,
@@ -296,6 +297,8 @@ pub struct Vm {
     fn_statics: HashMap<(FuncRef, Option<Vec<u8>>, u32), RefId>,
     /// Array constants materialized once per constant-pool entry (shared copy-on-write).
     const_arrays: NameMap<(usize, u32), ArrayId>,
+    /// String literals materialized once per `(unit_id, const_id)` as shared `PhpStr`.
+    const_strings: Vec<Vec<Option<PhpStr>>>,
     native_depth: usize,
     included_files: HashSet<PathBuf>,
     /// The same files in loading order.
@@ -380,7 +383,7 @@ impl Vm {
         }
 
         let mut constants = NameMap::default();
-        constants.insert(b"PHP_SAPI".to_vec(), Value::Bytes(b"cli".to_vec()));
+        constants.insert(b"PHP_SAPI".to_vec(), Value::bytes(&b"cli"[..]));
         Self {
             budget,
             heap,
@@ -414,6 +417,7 @@ impl Vm {
             native_roots: Vec::new(),
             fn_statics: HashMap::new(),
             const_arrays: NameMap::default(),
+            const_strings: Vec::new(),
             native_depth: 0,
             included_files: HashSet::new(),
             included_order: Vec::new(),
@@ -696,8 +700,8 @@ impl Vm {
                 .unwrap_or_default();
             let mut args = vec![
                 Value::Int(error.level),
-                Value::Bytes(error.message.clone().into_bytes()),
-                Value::Bytes(file.into_bytes()),
+                Value::bytes(error.message.clone().into_bytes()),
+                Value::bytes(file.into_bytes()),
                 Value::Int(i64::from(error.line)),
             ];
             if let Ok(ResolvedCallable::Builtin(_)) =
@@ -826,7 +830,7 @@ impl Vm {
         self.cli_args = args.clone();
         let mut argv_arr = PhpArray::new();
         for a in &args {
-            argv_arr.push(Value::Bytes(a.as_bytes().to_vec()));
+            argv_arr.push(Value::bytes(a.as_bytes()));
         }
         let argv_id = self.heap.alloc_array(argv_arr);
         // PHP's default `variables_order` exposes the environment in both arrays.
@@ -835,8 +839,8 @@ impl Vm {
         for (k, v) in std::env::vars_os() {
             let k = k.to_string_lossy();
             if self.caps.may_read_env(&k) {
-                let key = ArrayKey::from_value(&Value::Bytes(k.as_bytes().to_vec()));
-                let v = Value::Bytes(v.to_string_lossy().as_bytes().to_vec());
+                let key = ArrayKey::from_value(&Value::bytes(k.as_bytes()));
+                let v = Value::bytes(v.to_string_lossy().as_bytes());
                 env.insert(key.clone(), v.clone());
                 server.insert(key, v);
             }
@@ -848,18 +852,18 @@ impl Vm {
             "PATH_TRANSLATED",
         ] {
             let v = args.first().map_or("", String::as_str);
-            let v = Value::Bytes(v.as_bytes().to_vec());
-            server.insert(ArrayKey::Bytes(name.as_bytes().to_vec()), v);
+            let v = Value::bytes(v.as_bytes());
+            server.insert(ArrayKey::bytes(name.as_bytes()), v);
         }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         for (name, v) in [
-            ("DOCUMENT_ROOT", Value::Bytes(Vec::new())),
+            ("DOCUMENT_ROOT", Value::bytes(&b""[..])),
             ("REQUEST_TIME", Value::Int(now.as_secs() as i64)),
             ("REQUEST_TIME_FLOAT", Value::Float(now.as_secs_f64())),
         ] {
-            server.insert(ArrayKey::Bytes(name.as_bytes().to_vec()), v);
+            server.insert(ArrayKey::bytes(name.as_bytes()), v);
         }
         self.set_superglobal_array(b"_ENV", env);
         self.set_superglobal_array(b"_SERVER", server);
@@ -869,12 +873,12 @@ impl Vm {
             if let Some(old) = self
                 .heap
                 .array_mut(srv_id)
-                .insert(ArrayKey::Bytes(b"argv".to_vec()), Value::Array(argv_id))
+                .insert(ArrayKey::bytes(b"argv".to_vec()), Value::Array(argv_id))
             {
                 self.heap.release_value(&old);
             }
             if let Some(old) = self.heap.array_mut(srv_id).insert(
-                ArrayKey::Bytes(b"argc".to_vec()),
+                ArrayKey::bytes(b"argc".to_vec()),
                 Value::Int(args.len() as i64),
             ) {
                 self.heap.release_value(&old);
@@ -908,7 +912,7 @@ impl Vm {
 
     pub fn set_sapi(&mut self, sapi: &str) {
         self.constants
-            .insert(b"PHP_SAPI".to_vec(), Value::Bytes(sapi.as_bytes().to_vec()));
+            .insert(b"PHP_SAPI".to_vec(), Value::bytes(sapi.as_bytes()));
         self.http.is_web = sapi != "cli";
     }
 
@@ -947,7 +951,7 @@ impl Vm {
             if let Some(slot) = chunk.argv_slot {
                 let mut arr = PhpArray::new();
                 for a in &self.cli_args {
-                    arr.push(Value::Bytes(a.as_bytes().to_vec()));
+                    arr.push(Value::bytes(a.as_bytes()));
                 }
                 let aid = self.heap.alloc_array(arr);
                 let old = std::mem::replace(&mut regs[slot.0 as usize], Value::Array(aid));
@@ -973,6 +977,7 @@ impl Vm {
             self.included_order.push(p.clone());
         }
         self.units.push(program);
+        self.const_strings.push(Vec::new());
         for func in self.units[unit.0].hoisted_functions.clone() {
             self.declare_function(FuncRef { unit, func })?;
         }
@@ -1163,7 +1168,7 @@ impl Vm {
         }
         // Before the objects of the script go, as the session may hold some.
         if self.http.session.active {
-            let close = Value::Bytes(b"session_write_close".to_vec());
+            let close = Value::bytes(&b"session_write_close"[..]);
             let outcome = self
                 .invoke_callable_returning_value(frames, close, Vec::new(), host)
                 .map(|v| self.heap.release_value(&v));
@@ -1220,10 +1225,10 @@ impl Vm {
         let mut released_props: HashSet<*const RuntimePropDef> = HashSet::new();
         for (_, cdef) in std::mem::take(&mut self.classes) {
             // `class_alias()` registers the same definition under several names.
-            if released.contains(&Arc::as_ptr(&cdef)) {
+            if released.contains(&Rc::as_ptr(&cdef)) {
                 continue;
             }
-            released.push(Arc::as_ptr(&cdef));
+            released.push(Rc::as_ptr(&cdef));
             for cell in cdef.static_props.values() {
                 self.heap.release_ref(*cell);
             }
@@ -1231,7 +1236,7 @@ impl Vm {
                 self.heap.release_value(&c.value);
             }
             for p in &cdef.properties {
-                if released_props.insert(Arc::as_ptr(p)) {
+                if released_props.insert(Rc::as_ptr(p)) {
                     self.heap.release_value(&p.default_value);
                 }
             }
@@ -1248,6 +1253,7 @@ impl Vm {
         for (_, id) in std::mem::take(&mut self.const_arrays) {
             self.heap.release_array(id);
         }
+        self.const_strings.clear();
         let _ = self.process_finalizers(frames, host);
         let _ = self.run_cycle_gc(frames, host, true);
         let _ = self.process_finalizers(frames, host);
@@ -1653,7 +1659,7 @@ impl Vm {
                 }
                 Instruction::ConcatVar { slot, name, src } => {
                     let rhs = self.take_temp(frames, src);
-                    let rhs = self.stringify(frames, rhs, host)?;
+                    let rhs = self.stringify_php(frames, rhs, host)?;
                     let regs = &mut frames.last_mut().unwrap().regs;
                     let cell = match regs[slot.0 as usize] {
                         Value::Ref(rid) => Some(rid),
@@ -1669,7 +1675,7 @@ impl Vm {
                             let var = String::from_utf8_lossy(unit_bytes(&unit, name));
                             let msg = format!("Undefined variable ${var}");
                             self.emit_warning(host, msg, unit_id, line);
-                            Vec::new()
+                            PhpStr::empty()
                         }
                         other => {
                             // Keep the operand in place in case it cannot be converted.
@@ -1678,14 +1684,20 @@ impl Vm {
                                 Some(rid) => self.heap.set_ref_val(rid, other.clone()),
                                 None => self.rebind_slot(frames, slot, other.clone()),
                             }
-                            self.stringify(frames, other, host)?
+                            self.stringify_php(frames, other, host)?
                         }
                     };
-                    if text.capacity() - text.len() < rhs.len() {
-                        let grown = (text.len() + rhs.len()).max(text.capacity() * 2);
-                        self.reserve_memory(frames, grown - text.capacity())?;
+                    if text.is_empty() {
+                        text = rhs;
+                    } else if !rhs.is_empty() {
+                        if text.is_shared() {
+                            self.reserve_memory(frames, text.len().saturating_add(rhs.len()))?;
+                        } else if text.capacity() - text.len() < rhs.len() {
+                            let grown = (text.len() + rhs.len()).max(text.capacity() * 2);
+                            self.reserve_memory(frames, grown - text.capacity())?;
+                        }
+                        text.make_mut().extend_from_slice(&rhs);
                     }
-                    text.extend_from_slice(&rhs);
                     match cell {
                         Some(rid) => self.heap.set_ref_val(rid, Value::Bytes(text)),
                         None => self.rebind_slot(frames, slot, Value::Bytes(text)),
@@ -2563,12 +2575,22 @@ impl Vm {
                 Instruction::Concat { dst, lhs, rhs } => {
                     self.check_defined(frames, host, lhs);
                     let l = self.checked_read_deref(frames, lhs)?;
-                    let mut out = self.stringify(frames, l, host)?;
+                    let l = self.stringify_php(frames, l, host)?;
                     self.check_defined(frames, host, rhs);
                     let r = self.checked_read_deref(frames, rhs)?;
-                    let r = self.stringify(frames, r, host)?;
-                    self.reserve_memory(frames, out.len() + r.len())?;
-                    out.extend_from_slice(&r);
+                    let r = self.stringify_php(frames, r, host)?;
+                    let out = if l.is_empty() {
+                        r
+                    } else if r.is_empty() {
+                        l
+                    } else {
+                        let total = l.len().saturating_add(r.len());
+                        self.reserve_memory(frames, total)?;
+                        let mut buf = Vec::with_capacity(total);
+                        buf.extend_from_slice(&l);
+                        buf.extend_from_slice(&r);
+                        PhpStr::new(buf)
+                    };
                     self.write_temp(frames, dst, Value::Bytes(out));
                 }
                 Instruction::Plus { dst, src } => {
@@ -2639,7 +2661,7 @@ impl Vm {
                 Instruction::CastString { dst, src } => {
                     self.check_defined(frames, host, src);
                     let raw = self.checked_read_deref(frames, src)?;
-                    let bytes = self.stringify(frames, raw, host)?;
+                    let bytes = self.stringify_php(frames, raw, host)?;
                     self.write_temp(frames, dst, Value::Bytes(bytes));
                 }
                 Instruction::CastBool { dst, src } => {
@@ -3084,7 +3106,7 @@ impl Vm {
                     } else {
                         let (_, class) = self.class_target(frames, &at, class_name)?;
                         if kname.eq_ignore_ascii_case(b"class") {
-                            Value::Bytes(class)
+                            Value::bytes(class)
                         } else {
                             self.class_constant(frames, host, &class, &kname)?
                         }
@@ -3170,7 +3192,7 @@ impl Vm {
                     let v = self.read_deref(frames, src);
                     let shown = match &v {
                         Value::Bytes(b) => {
-                            let mut s = b.clone();
+                            let mut s = b.to_vec();
                             for special in *b"\\'" {
                                 s = replace_bytes(&s, &[special], &[b'\\', special]);
                             }
@@ -3287,7 +3309,7 @@ impl Vm {
                             let exc = self.alloc_exc(b"ParseError", diag.message, unit_id, line);
                             if let Some(path) = diag.path {
                                 let file = path.to_string_lossy().into_owned().into_bytes();
-                                self.store_property(exc, b"file".to_vec(), Value::Bytes(file));
+                                self.store_property(exc, b"file".to_vec(), Value::bytes(file));
                             }
                             let at = diag.location.map_or(0, |l| i64::from(l.line));
                             self.store_property(exc, b"line".to_vec(), Value::Int(at));
@@ -3392,7 +3414,7 @@ impl Vm {
                 Instruction::Echo { src } => {
                     self.check_defined(frames, host, src);
                     let raw = self.read_deref(frames, src);
-                    let bytes = self.stringify(frames, raw, host)?;
+                    let bytes = self.stringify_php(frames, raw, host)?;
                     if !bytes.is_empty()
                         && let Err(err) = self.write_output(&bytes, host)
                     {
@@ -3402,7 +3424,7 @@ impl Vm {
                             line,
                         ));
                     }
-                    if self.ob_stack.last().is_some_and(|b| b.is_full()) {
+                    if self.ob_stack.last_mut().is_some_and(|b| b.is_full()) {
                         self.empty_buffer(frames, host, false, true)?;
                     }
                 }
@@ -4011,10 +4033,10 @@ impl Vm {
         }
 
         let source_path = unit.source_path.clone();
-        let mut properties: Vec<Arc<RuntimePropDef>> = Vec::new();
+        let mut properties: Vec<Rc<RuntimePropDef>> = Vec::new();
         let mut static_props: NameMap<Vec<u8>, RefId> = NameMap::default();
         let mut constants: NameMap<Vec<u8>, ClassConstant> = NameMap::default();
-        let mut methods: NameMap<Vec<u8>, Arc<RuntimeMethodDef>> = NameMap::default();
+        let mut methods: NameMap<Vec<u8>, Rc<RuntimeMethodDef>> = NameMap::default();
         let mut interfaces = bp.interfaces.clone();
 
         // 1. Inherit from parent class.
@@ -4038,13 +4060,13 @@ impl Vm {
                     && !p.is_static
                     && p.key.first() != Some(&0);
                 if !hide {
-                    properties.push(Arc::clone(p));
+                    properties.push(Rc::clone(p));
                     continue;
                 }
                 self.heap.retain_value(&p.default_value);
                 let mut own = (**p).clone();
                 own.key = [b"\0".as_slice(), &p.owner_class, b"\0", &p.name].concat();
-                properties.push(Arc::new(own));
+                properties.push(Rc::new(own));
             }
             // Inherited static properties share the parent's cell until redeclared.
             for (name, cell) in &pdef.static_props {
@@ -4055,7 +4077,7 @@ impl Vm {
                 self.heap.retain_value(&c.value);
                 constants.insert(name.clone(), c.clone());
             }
-            methods.extend(pdef.methods.iter().map(|(k, m)| (k.clone(), Arc::clone(m))));
+            methods.extend(pdef.methods.iter().map(|(k, m)| (k.clone(), Rc::clone(m))));
         }
 
         // Flatten the interface graph and inherit interface constants.
@@ -4160,7 +4182,7 @@ impl Vm {
                                 visibility: vis.unwrap_or(m.visibility),
                                 ..(**m).clone()
                             };
-                            methods.insert(name.to_ascii_lowercase(), Arc::new(copy));
+                            methods.insert(name.to_ascii_lowercase(), Rc::new(copy));
                         }
                         None => visibility = vis.unwrap_or(visibility),
                     }
@@ -4194,7 +4216,7 @@ impl Vm {
                     visibility,
                     ..(**m).clone()
                 };
-                methods.insert(k.clone(), Arc::new(owned));
+                methods.insert(k.clone(), Rc::new(owned));
             }
         }
 
@@ -4259,7 +4281,7 @@ impl Vm {
             let attributes = self.eval_attributes(unit_id, &m.attributes);
             methods.insert(
                 mkey,
-                Arc::new(RuntimeMethodDef {
+                Rc::new(RuntimeMethodDef {
                     name: m.name.clone(),
                     owner_class: bp.name.clone(),
                     visibility: m.visibility,
@@ -4290,7 +4312,7 @@ impl Vm {
                 });
                 let mut prop_order = vec![b"name".to_vec()];
                 let mut props = crate::tables::PropMap::new();
-                props.insert(b"name".to_vec(), Value::Bytes(ec.name.clone()));
+                props.insert(b"name".to_vec(), Value::bytes(ec.name.clone()));
                 if let Some(bv) = &backing_val {
                     prop_order.push(b"value".to_vec());
                     props.insert(b"value".to_vec(), bv.clone());
@@ -4370,7 +4392,7 @@ impl Vm {
         let key = normalize_class_name(&bp.name);
         self.classes.insert(
             key.clone(),
-            Arc::new(ClassDef {
+            Rc::new(ClassDef {
                 name: bp.name.clone(),
                 kind: bp.kind,
                 is_readonly: bp.is_readonly,
@@ -4397,7 +4419,7 @@ impl Vm {
                 .object_mut(case.2)
                 .props
                 .insert(b"value".to_vec(), v);
-            self.classes.insert(key.clone(), Arc::new(cdef));
+            self.classes.insert(key.clone(), Rc::new(cdef));
         }
         Ok(())
     }
@@ -4415,7 +4437,7 @@ impl Vm {
     fn declare_property(
         &mut self,
         def: RuntimePropDef,
-        properties: &mut Vec<Arc<RuntimePropDef>>,
+        properties: &mut Vec<Rc<RuntimePropDef>>,
         static_props: &mut NameMap<Vec<u8>, RefId>,
     ) {
         if def.is_static {
@@ -4429,7 +4451,7 @@ impl Vm {
                 self.heap.release_ref(old);
             }
         }
-        let def = Arc::new(def);
+        let def = Rc::new(def);
         match properties.iter_mut().find(|e| e.key == def.key) {
             Some(existing) => *existing = def,
             None => properties.push(def),
@@ -4480,17 +4502,35 @@ impl Vm {
         }
     }
 
-    /// Materialize a constant-pool entry as an owned value. Array constants are built once and
-    /// then shared copy-on-write.
+    /// Materialize a constant-pool entry as an owned value. String and array constants are built
+    /// once per VM and then shared copy-on-write.
     pub(crate) fn const_value(&mut self, unit_id: UnitId, cid: ConstId) -> Value {
-        if let Some(v) = self.units[unit_id.0].constants[cid.0 as usize].scalar_value() {
-            return v;
+        match &self.units[unit_id.0].constants[cid.0 as usize] {
+            Constant::Null => return Value::Null,
+            Constant::Bool(b) => return Value::Bool(*b),
+            Constant::Int(i) => return Value::Int(*i),
+            Constant::Float(f) => return Value::Float(*f),
+            Constant::Bytes(_) => {
+                let table = &mut self.const_strings[unit_id.0];
+                let idx = cid.0 as usize;
+                if idx >= table.len() {
+                    table.resize(idx + 1, None);
+                }
+                if let Some(cached) = &table[idx] {
+                    return Value::Bytes(cached.clone());
+                }
+                let Constant::Bytes(b) = &self.units[unit_id.0].constants[idx] else {
+                    unreachable!();
+                };
+                let s = PhpStr::from_slice(b);
+                table[idx] = Some(s.clone());
+                return Value::Bytes(s);
+            }
+            Constant::Thunk(_) => return Value::Undefined,
+            Constant::Array(_) => {}
         }
         let unit = Arc::clone(&self.units[unit_id.0]);
         let constant = &unit.constants[cid.0 as usize];
-        if let Constant::Thunk(_) = constant {
-            return Value::Undefined;
-        }
         let key = (unit_id.0, cid.0);
         let id = match self.const_arrays.get(&key) {
             Some(id) => *id,
@@ -4540,6 +4580,7 @@ impl Vm {
             None => {
                 let unit = UnitId(self.units.len());
                 self.units.push(crate::prelude::program(file));
+                self.const_strings.push(Vec::new());
                 self.prelude_units[file] = Some(unit);
                 unit
             }
@@ -4573,7 +4614,7 @@ impl Vm {
             let ret = self.invoke_callable_returning_value(
                 frames,
                 cb,
-                vec![Value::Bytes(class_name.to_vec())],
+                vec![Value::bytes(class_name.to_vec())],
                 host,
             )?;
             self.heap.release_value(&ret);
@@ -4619,7 +4660,7 @@ impl Vm {
                 let clean = name.strip_prefix(b"\\").unwrap_or(&name);
                 match clean.windows(2).position(|w| w == b"::") {
                     Some(pos) => (
-                        Value::Bytes(clean[..pos].to_vec()),
+                        Value::bytes(clean[..pos].to_vec()),
                         clean[pos + 2..].to_vec(),
                     ),
                     None => {
@@ -4740,12 +4781,12 @@ impl Vm {
                 let mut packed = PhpArray::new();
                 for (name, v) in args {
                     match name {
-                        Some(name) => drop(packed.insert(ArrayKey::Bytes(name), v)),
+                        Some(name) => drop(packed.insert(ArrayKey::bytes(name), v)),
                         None => drop(packed.push(v)),
                     }
                 }
                 let packed = Value::Array(self.heap.alloc_array(packed));
-                self.invoke_callee(frames, target, vec![Value::Bytes(mname), packed], host)
+                self.invoke_callee(frames, target, vec![Value::bytes(mname), packed], host)
             }
             Ok(ResolvedCallable::Builtin(name)) => {
                 match crate::native::place_named_args(&name, args) {
@@ -4888,7 +4929,7 @@ impl Vm {
         class_name: &[u8],
         frames: &mut Vec<CallFrame>,
         host: &mut dyn Host,
-    ) -> Result<(Arc<ClassDef>, ObjectId), Diagnostic> {
+    ) -> Result<(Rc<ClassDef>, ObjectId), Diagnostic> {
         let key = normalize_class_name(class_name);
         let refusal = match self.classes.get(&key) {
             None => Some(format!(
@@ -4905,7 +4946,7 @@ impl Vm {
         if let Some(msg) = refusal {
             return Err(self.raise_error(frames, b"Error", msg));
         }
-        let cdef = Arc::clone(&self.classes[&key]);
+        let cdef = Rc::clone(&self.classes[&key]);
         self.resolve_class_thunks(frames, &cdef, host)?;
         let oid = self.allocate_instance(&cdef);
         if cdef.is_throwable {
@@ -4946,7 +4987,7 @@ impl Vm {
     pub(crate) fn invoke_method_returning_value(
         &mut self,
         frames: &mut Vec<CallFrame>,
-        method: Arc<RuntimeMethodDef>,
+        method: Rc<RuntimeMethodDef>,
         oid: Option<ObjectId>,
         called_class: Vec<u8>,
         args: Vec<Value>,
@@ -4994,17 +5035,13 @@ impl Vm {
         }
     }
 
-    pub(crate) fn find_prop_def(
-        &self,
-        ckey: &str,
-        prop_name: &[u8],
-    ) -> Option<Arc<RuntimePropDef>> {
+    pub(crate) fn find_prop_def(&self, ckey: &str, prop_name: &[u8]) -> Option<Rc<RuntimePropDef>> {
         let cdef = self.classes.get(ckey)?;
         cdef.properties.iter().find(|p| p.key == prop_name).cloned()
     }
 
     /// Look up a method by normalized class name and lowercase method name.
-    pub(crate) fn find_method(&self, ckey: &str, mlower: &[u8]) -> Option<Arc<RuntimeMethodDef>> {
+    pub(crate) fn find_method(&self, ckey: &str, mlower: &[u8]) -> Option<Rc<RuntimeMethodDef>> {
         self.classes.get(ckey)?.methods.get(mlower).cloned()
     }
 
@@ -5061,7 +5098,7 @@ impl Vm {
         class: &[u8],
         prop: &[u8],
         loaded: bool,
-    ) -> Result<(RefId, Arc<RuntimePropDef>), String> {
+    ) -> Result<(RefId, Rc<RuntimePropDef>), String> {
         let display = String::from_utf8_lossy(class);
         let pname = String::from_utf8_lossy(prop);
         let ckey = normalize_class_name(class);
@@ -5086,7 +5123,7 @@ impl Vm {
                 String::from_utf8_lossy(&cdef.name)
             ));
         }
-        Ok((*cell, Arc::clone(pdef)))
+        Ok((*cell, Rc::clone(pdef)))
     }
 
     /// Cell and declaration of the static property an instruction names.
@@ -5097,7 +5134,7 @@ impl Vm {
         class: NameRef,
         prop: NameRef,
         host: &mut dyn Host,
-    ) -> Result<(RefId, Arc<RuntimePropDef>), Diagnostic> {
+    ) -> Result<(RefId, Rc<RuntimePropDef>), Diagnostic> {
         let name = self.name_bytes(frames, at.unit, prop, host)?;
         let (_, class) = self.class_target(frames, at, class)?;
         let loaded = self.ensure_class_loaded(frames, &class, host)?;
@@ -5170,7 +5207,7 @@ impl Vm {
 
     /// Canonical lookup key of a class name, following `class_alias()`.
     /// A loaded class by its name in any spelling.
-    pub(crate) fn class_def(&self, name: &[u8]) -> Option<&Arc<ClassDef>> {
+    pub(crate) fn class_def(&self, name: &[u8]) -> Option<&Rc<ClassDef>> {
         let name = name.strip_prefix(b"\\").unwrap_or(name);
         let mut lower = [0; 96];
         if let Some(lower) = lower.get_mut(..name.len()) {
@@ -5465,6 +5502,21 @@ impl Vm {
     }
 
     /// String conversion of an owned value, calling `__toString()` on objects.
+    /// Returns a shared `PhpStr` without copying when `val` is already a string.
+    pub(crate) fn stringify_php(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        val: Value,
+        host: &mut dyn Host,
+    ) -> Result<PhpStr, Diagnostic> {
+        let bytes = match val {
+            Value::Bytes(b) => return Ok(b),
+            other => self.stringify(frames, other, host)?,
+        };
+        Ok(PhpStr::new(bytes))
+    }
+
+    /// String conversion of an owned value, calling `__toString()` on objects.
     pub(crate) fn stringify(
         &mut self,
         frames: &mut Vec<CallFrame>,
@@ -5472,7 +5524,7 @@ impl Vm {
         host: &mut dyn Host,
     ) -> Result<Vec<u8>, Diagnostic> {
         let bytes = match val {
-            Value::Bytes(b) => return Ok(b),
+            Value::Bytes(b) => return Ok(b.into_vec()),
             Value::Object(oid) => {
                 let cname = self.heap.object(oid).class_name.clone();
                 let ckey = normalize_class_name(&cname);
@@ -5616,7 +5668,7 @@ impl Vm {
                         {
                             let cv = self.heap.clone_deref(v);
                             let name = def.map_or_else(|| k.clone(), |d| d.name.clone());
-                            arr.insert(ArrayKey::from_value(&Value::Bytes(name)), cv);
+                            arr.insert(ArrayKey::from_value(&Value::bytes(name)), cv);
                         }
                     }
                     self.heap.release_object(oid);
@@ -5956,10 +6008,10 @@ impl Vm {
                 None => key.clone(),
             };
             let value = self.heap.clone_deref(value);
-            arr.insert(ArrayKey::from_value(&Value::Bytes(name)), value);
+            arr.insert(ArrayKey::from_value(&Value::bytes(name)), value);
         }
         for (name, value) in view.into_iter().flatten() {
-            arr.insert(ArrayKey::Bytes(name), value);
+            arr.insert(ArrayKey::bytes(name), value);
         }
         arr
     }
@@ -6000,7 +6052,7 @@ impl Vm {
             };
             self.heap.retain_ref(rid);
             let name = def.map_or(key, |d| d.name.clone());
-            arr.insert(ArrayKey::from_value(&Value::Bytes(name)), Value::Ref(rid));
+            arr.insert(ArrayKey::from_value(&Value::bytes(name)), Value::Ref(rid));
         }
         Value::Array(self.heap.alloc_array(arr))
     }
@@ -6180,13 +6232,10 @@ impl Vm {
         Ok(self.find_var(frames, name))
     }
 
-    /// Bytes directly owned by `val` that cloning it would duplicate (shallow, O(1)).
+    /// Bytes directly owned by `val` that cloning it would duplicate (0 for CoW `PhpStr`).
     #[inline]
-    pub(crate) fn value_copy_bytes(&self, val: &Value) -> usize {
-        match self.heap.deref_value(val) {
-            Value::Bytes(b) => b.len(),
-            _ => 0,
-        }
+    pub(crate) fn value_copy_bytes(&self, _val: &Value) -> usize {
+        0
     }
 
     /// Fail before cloning `val` if it holds a large byte string that would exceed `memory_limit`.
@@ -6203,35 +6252,21 @@ impl Vm {
         Ok(())
     }
 
-    /// Shallow bytes needed to copy `PhpArray` on CoW separation (entries + direct byte strings).
+    /// Shallow bytes needed to copy `PhpArray` on CoW separation (entries only; `PhpStr` shares).
     pub(crate) fn array_copy_bytes(&self, id: ArrayId) -> usize {
-        let arr = self.heap.array(id);
-        let mut bytes = arr.len().saturating_mul(crate::budget::ELEMENT);
-        for (k, v) in arr.raw_entries().iter().flatten() {
-            if let ArrayKey::Bytes(kb) = k {
-                bytes = bytes.saturating_add(kb.len());
-            }
-            if let Value::Bytes(vb) = v {
-                bytes = bytes.saturating_add(vb.len());
-            }
-        }
-        bytes
+        self.heap
+            .array(id)
+            .len()
+            .saturating_mul(crate::budget::ELEMENT)
     }
 
-    /// Shallow bytes needed to clone an `ObjectInstance` (properties + direct byte strings).
+    /// Shallow bytes needed to clone an `ObjectInstance` (properties only; `PhpStr` shares).
     pub(crate) fn object_copy_bytes(&self, oid: ObjectId) -> usize {
-        let obj = self.heap.object(oid);
-        let mut bytes = obj.props.len().saturating_mul(crate::budget::ELEMENT);
-        for v in obj.props.values() {
-            let inner = match v {
-                Value::Ref(rid) if self.heap.ref_refcount(*rid) > 1 => continue,
-                other => self.heap.deref_value(other),
-            };
-            if let Value::Bytes(vb) = inner {
-                bytes = bytes.saturating_add(vb.len());
-            }
-        }
-        bytes
+        self.heap
+            .object(oid)
+            .props
+            .len()
+            .saturating_mul(crate::budget::ELEMENT)
     }
 
     /// Guard a temporary operand copy: fail if `memory_limit` is already exceeded, or if this
@@ -6495,7 +6530,7 @@ impl Vm {
             };
             for (k, v) in items {
                 match k {
-                    Value::Bytes(b) => out.push((Some(b), v)),
+                    Value::Bytes(b) => out.push((Some(b.into_vec()), v)),
                     k => {
                         self.heap.release_value(&k);
                         out.push((None, v));
@@ -6564,7 +6599,7 @@ impl Vm {
                         && self.is_stringable(&obj) =>
                 {
                     self.heap.retain_value(&obj);
-                    let text = Value::Bytes(self.stringify(frames, obj, host)?);
+                    let text = Value::bytes(self.stringify(frames, obj, host)?);
                     if let Value::Ref(cell) = v {
                         self.heap.set_ref_val(*cell, text);
                     } else {
@@ -6952,7 +6987,7 @@ impl Vm {
                     };
                     match name {
                         Some(n) => {
-                            arr.insert(ArrayKey::Bytes(n), val);
+                            arr.insert(ArrayKey::bytes(n), val);
                         }
                         None => {
                             arr.push(val);

@@ -218,7 +218,7 @@ fn cost_option(vm: &Vm, c: &Call) -> i64 {
     let Some(Value::Array(id)) = c.args.get(2) else {
         return DEFAULT_COST;
     };
-    let cost = vm.heap.array(*id).get(&ArrayKey::Bytes(b"cost".to_vec()));
+    let cost = vm.heap.array(*id).get(&ArrayKey::bytes(b"cost".to_vec()));
     cost.map_or(DEFAULT_COST, |v| v.to_int(&vm.heap))
 }
 
@@ -246,7 +246,7 @@ fn password_hash(vm: &mut Vm, c: &mut Call) -> NativeResult {
         Some(Value::Array(id)) => vm.heap.array(*id).clone(),
         _ => PhpArray::new(),
     };
-    if options.get(&ArrayKey::Bytes(b"salt".to_vec())).is_some() {
+    if options.get(&ArrayKey::bytes(b"salt".to_vec())).is_some() {
         c.warn(vm, "The \"salt\" option has been ignored, since providing a custom salt is no longer supported");
     }
     let cost = cost_option(vm, c);
@@ -281,16 +281,16 @@ fn password_get_info(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let cost = (hash.starts_with(b"$2y$")).then(|| parse(hash)).flatten();
     let mut options = PhpArray::new();
     if let Some((cost, _)) = cost {
-        options.insert(ArrayKey::Bytes(b"cost".to_vec()), Value::Int(cost.into()));
+        options.insert(ArrayKey::bytes(b"cost".to_vec()), Value::Int(cost.into()));
     }
     let mut out = PhpArray::new();
     let known = cost.is_some();
     let algo = if known { string("2y") } else { Value::Null };
-    out.insert(ArrayKey::Bytes(b"algo".to_vec()), algo);
+    out.insert(ArrayKey::bytes(b"algo".to_vec()), algo);
     let name = if known { "bcrypt" } else { "unknown" };
-    out.insert(ArrayKey::Bytes(b"algoName".to_vec()), string(name));
+    out.insert(ArrayKey::bytes(b"algoName".to_vec()), string(name));
     let options = array_value(vm, options);
-    out.insert(ArrayKey::Bytes(b"options".to_vec()), options);
+    out.insert(ArrayKey::bytes(b"options".to_vec()), options);
     Ok(array_value(vm, out))
 }
 

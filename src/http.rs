@@ -690,10 +690,10 @@ fn populate_superglobals(vm: &mut Vm, req: Request, env: &RequestEnv, script: &P
     let form = form.as_deref().unwrap_or("");
     let cookies = parse_cookies(header("cookie"));
 
-    let text = |s: &str| Value::Bytes(s.as_bytes().to_vec());
+    let text = |s: &str| Value::bytes(s.as_bytes().to_vec());
     let mut server = PhpArray::new();
     let mut set = |k: &str, v: Value| {
-        server.insert(ArrayKey::Bytes(k.as_bytes().to_vec()), v);
+        server.insert(ArrayKey::bytes(k.as_bytes().to_vec()), v);
     };
     let script_name = script
         .strip_prefix(fs::canonicalize(&env.doc_root).unwrap_or_default())
@@ -884,7 +884,7 @@ pub(crate) fn parse_query_string(qs: &str, max_vars: usize, heap: &mut Heap) -> 
     for pair in qs.split('&').filter(|p| !p.is_empty()).take(max_vars) {
         let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
         let name = url_decode(raw_k);
-        let val = Value::Bytes(url_decode(raw_v));
+        let val = Value::bytes(url_decode(raw_v));
         insert_input_var(&mut arr, &name, val, heap);
     }
     arr
@@ -938,7 +938,7 @@ fn store_input_var(
     val: Value,
     heap: &mut Heap,
 ) {
-    let key = key.map(|k| ArrayKey::from_value(&Value::Bytes(k)));
+    let key = key.map(|k| ArrayKey::from_value(&Value::bytes(k)));
     let new = match path.split_first() {
         None => val,
         Some((next, deeper)) => {
@@ -975,9 +975,9 @@ fn parse_cookies(raw: &str) -> PhpArray {
         let p = part.trim();
         if let Some((k, v)) = p.split_once('=') {
             // The first occurrence of a name wins, as in PHP.
-            let key = ArrayKey::Bytes(k.trim().as_bytes().to_vec());
+            let key = ArrayKey::bytes(k.trim().as_bytes().to_vec());
             if arr.get(&key).is_none() {
-                arr.insert(key, Value::Bytes(url_decode(v.trim())));
+                arr.insert(key, Value::bytes(url_decode(v.trim())));
             }
         }
     }

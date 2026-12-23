@@ -4,7 +4,7 @@
 //! containers. Arrays are separated from other owners on the way down and created where null is
 //! found. `ArrayAccess` objects are called instead.
 
-use std::sync::Arc;
+use std::rc::Rc;
 
 use crate::bytecode::{ClassKind, FetchMode, NameRef, Program, Reg, TypeHint, Visibility};
 use crate::heap::{
@@ -47,8 +47,8 @@ enum Container {
 
 /// What a property name means in the current scope.
 enum PropLookup {
-    Declared(Arc<RuntimePropDef>),
-    Denied(Arc<RuntimePropDef>),
+    Declared(Rc<RuntimePropDef>),
+    Denied(Rc<RuntimePropDef>),
     /// Dynamic, or missing.
     Undeclared,
 }
@@ -208,7 +208,7 @@ impl Vm {
                 let msg =
                     "Using null as an array offset is deprecated, use an empty string instead";
                 self.notice(frames, host, E_DEPRECATED, msg.to_string());
-                Ok(ArrayKey::Bytes(Vec::new()))
+                Ok(ArrayKey::bytes(Vec::new()))
             }
             Value::Float(f) => {
                 let f = *f;
@@ -388,14 +388,14 @@ impl Vm {
                     return Ok(Value::Null);
                 };
                 if let Some(c) = byte_at(b, at) {
-                    return Ok(Value::Bytes(vec![c]));
+                    return Ok(Value::Bytes(crate::value::PhpStr::from_byte(c)));
                 }
                 if quiet {
                     return Ok(Value::Null);
                 }
                 let msg = format!("Uninitialized string offset {at}");
                 self.notice(frames, host, E_WARNING, msg);
-                Ok(Value::Bytes(Vec::new()))
+                Ok(Value::bytes(&b""[..]))
             }
             Value::Object(_) | Value::Closure(_) | Value::Generator(_) | Value::WeakRef(_) => {
                 let oid = self.require_array_access(frames, container)?;
@@ -491,7 +491,7 @@ impl Vm {
     /// Value at a location for a decision on its type: a string is left out as an empty one.
     fn kind(&self, frames: &[CallFrame], held: &[Value], loc: &Loc) -> Value {
         match self.peek(frames, held, loc) {
-            Value::Bytes(_) => Value::Bytes(Vec::new()),
+            Value::Bytes(_) => Value::bytes(&b""[..]),
             v => v.clone(),
         }
     }
@@ -758,23 +758,33 @@ impl Vm {
             self.notice(frames, host, E_WARNING, msg);
         }
         let pos = pos as usize;
-        if pos >= len as usize {
-            self.reserve_memory(frames, pos)?;
+        let shared = match self.peek(frames, held, &loc) {
+            Value::Bytes(b) => b.is_shared(),
+            _ => false,
+        };
+        let need = if shared {
+            (pos + 1).max(len as usize)
+        } else {
+            (pos + 1).saturating_sub(len as usize)
+        };
+        if need > 0 {
+            self.reserve_memory(frames, need)?;
         }
         let old = self.replace(frames, held, &loc, Value::Undefined);
         let mut text = match old {
             Value::Bytes(b) => b,
             other => {
                 self.heap.release_value(&other);
-                Vec::new()
+                crate::value::PhpStr::empty()
             }
         };
-        if pos >= text.len() {
-            text.resize(pos + 1, b' ');
+        let buf = text.make_mut();
+        if pos >= buf.len() {
+            buf.resize(pos + 1, b' ');
         }
-        text[pos] = byte;
+        buf[pos] = byte;
         self.replace(frames, held, &loc, Value::Bytes(text));
-        Ok(Value::Bytes(vec![byte]))
+        Ok(Value::Bytes(crate::value::PhpStr::from_byte(byte)))
     }
 
     /// `path++` and `--path`.
@@ -861,7 +871,7 @@ impl Vm {
                 if inc && !b.is_empty() {
                     let msg = "Increment on non-numeric string is deprecated, use str_increment() instead";
                     warning = Some((E_DEPRECATED, msg.to_string()));
-                    Some(Value::Bytes(increment_string(b)))
+                    Some(Value::bytes(increment_string(b)))
                 } else if b.is_empty() {
                     let what = if inc { "non-numeric" } else { "empty" };
                     let hint = if inc {
@@ -876,7 +886,7 @@ impl Vm {
                     };
                     warning = Some((E_DEPRECATED, msg));
                     Some(if inc {
-                        Value::Bytes(b"1".to_vec())
+                        Value::bytes(&b"1"[..])
                     } else {
                         Value::Int(-1)
                     })
@@ -1087,7 +1097,7 @@ impl Vm {
             if p.key.first() == Some(&0) {
                 // Private to an ancestor: exists only for the ancestor's own code.
                 if scope.is_some_and(|s| s.eq_ignore_ascii_case(&p.owner_class)) {
-                    return PropLookup::Declared(Arc::clone(p));
+                    return PropLookup::Declared(Rc::clone(p));
                 }
                 continue;
             }
@@ -1095,9 +1105,9 @@ impl Vm {
         }
         match plain {
             Some(p) if self.can_access(frames, &p.owner_class, p.visibility) => {
-                PropLookup::Declared(Arc::clone(p))
+                PropLookup::Declared(Rc::clone(p))
             }
-            Some(p) => PropLookup::Denied(Arc::clone(p)),
+            Some(p) => PropLookup::Denied(Rc::clone(p)),
             None => PropLookup::Undeclared,
         }
     }
@@ -1126,7 +1136,7 @@ impl Vm {
         if !self.magic_guards.insert(guard.clone()) {
             return Ok(None);
         }
-        let mut args = vec![Value::Bytes(name.to_vec())];
+        let mut args = vec![Value::bytes(name)];
         args.extend(val.map(|v| self.heap.clone_deref(v)));
         self.heap.retain_object(oid);
         let res = self.invoke_method_returning_value(frames, m, Some(oid), cname, args, host);
@@ -1469,7 +1479,7 @@ impl Vm {
         obj: &Value,
         name: &[u8],
         val: &Value,
-    ) -> Res<Option<(ObjectId, Option<Arc<RuntimePropDef>>)>> {
+    ) -> Res<Option<(ObjectId, Option<Rc<RuntimePropDef>>)>> {
         let Value::Object(oid) = *obj else {
             return Err(self.not_an_object(frames, obj, "assign", name));
         };

@@ -677,11 +677,11 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
     }),
     ("bin2hex(string $string)", |vm, c| {
         vm.reserve_memory(c.frames, c.bytes(0).len().saturating_mul(2))?;
-        Ok(Value::Bytes(to_hex(c.bytes(0))))
+        Ok(Value::bytes(to_hex(c.bytes(0))))
     }),
     ("base64_encode(string $string)", |vm, c| {
         vm.reserve_memory(c.frames, c.bytes(0).len().saturating_mul(2))?;
-        Ok(Value::Bytes(base64_encode(c.bytes(0))))
+        Ok(Value::bytes(base64_encode(c.bytes(0))))
     }),
     ("random_bytes(int $length)", random),
     (
@@ -706,7 +706,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
 ];
 
 fn shown(digest: Vec<u8>, binary: bool) -> Value {
-    Value::Bytes(if binary { digest } else { to_hex(&digest) })
+    Value::bytes(if binary { digest } else { to_hex(&digest) })
 }
 
 /// Fail unless argument `i` names an algorithm.
@@ -788,7 +788,7 @@ fn hash_pbkdf2(vm: &mut Vm, c: &mut Call) -> NativeResult {
     if length > 0 {
         out.truncate(length);
     }
-    Ok(Value::Bytes(out))
+    Ok(Value::bytes(out))
 }
 
 fn hash_equals(vm: &mut Vm, c: &mut Call) -> NativeResult {
@@ -816,7 +816,7 @@ fn random(vm: &mut Vm, c: &mut Call) -> NativeResult {
     }
     vm.reserve_memory(c.frames, len as usize)?;
     match os_random_bytes(len as usize) {
-        Ok(bytes) => Ok(Value::Bytes(bytes)),
+        Ok(bytes) => Ok(Value::bytes(bytes)),
         Err(msg) => Err(c.throw(vm, b"Random\\RandomException", msg)),
     }
 }

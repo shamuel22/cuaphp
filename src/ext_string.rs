@@ -28,7 +28,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
     ("chr(int $codepoint)", chr),
     ("hex2bin(string $string)", hex2bin),
     ("base64_decode(string $string, bool $strict = false)", |_, c| {
-        Ok(from_base64(c.bytes(0), c.boolean(1, false)).map_or(Value::Bool(false), Value::Bytes))
+        Ok(from_base64(c.bytes(0), c.boolean(1, false)).map_or(Value::Bool(false), Value::bytes))
     }),
     ("dirname(string $path, int $levels = 1)", dirname),
     ("strval(mixed $value)", strval),
@@ -210,14 +210,14 @@ fn replace(vm: &mut Vm, c: &mut Call, fold: bool) -> NativeResult {
         let mut out = PhpArray::new();
         for (key, v) in entries {
             let text = element(vm, c, &v)?;
-            out.insert(key, Value::Bytes(run(vm, c, text)?));
+            out.insert(key, Value::bytes(run(vm, c, text)?));
         }
         array_value(vm, out)
     } else {
         let Value::Bytes(text) = std::mem::replace(&mut c.args[2], Value::Null) else {
             unreachable!("coerced to string");
         };
-        Value::Bytes(run(vm, c, text)?)
+        Value::bytes(run(vm, c, text.into_vec())?)
     };
     if c.has(3) {
         c.assign(vm, 3, Value::Int(count));
@@ -862,7 +862,7 @@ fn strip_tags(vm: &mut Vm, c: &mut Call) -> NativeResult {
                 allowed.push(b'>');
             }
         }
-        Some(Value::Bytes(list)) => allowed = list,
+        Some(Value::Bytes(list)) => allowed = list.into_vec(),
         _ => {}
     }
     allowed.make_ascii_lowercase();
@@ -1410,7 +1410,7 @@ fn translation_table(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let named = HTML401.iter().filter(|_| all).map(|(ch, _)| *ch);
     for ch in basic.chain(named) {
         if let Some(name) = html_name(ch, flags, all) {
-            let key = ArrayKey::Bytes(ch.to_string().into_bytes());
+            let key = ArrayKey::bytes(ch.to_string().into_bytes());
             out.insert(key, string(format!("&{name};")));
         }
     }
@@ -1580,7 +1580,7 @@ fn parse_url(vm: &mut Vm, c: &mut Call) -> NativeResult {
         return Ok(Value::Bool(false));
     };
     let port = url.port.map(Value::Int);
-    let text = |b: Option<Vec<u8>>| b.map(Value::Bytes);
+    let text = |b: Option<Vec<u8>>| b.map(Value::bytes);
     let parts = [
         ("scheme", text(url.scheme)),
         ("host", text(url.host)),
@@ -1806,7 +1806,7 @@ pub(crate) fn csv_record(
             i += n;
         }
         vm.spend(c.frames, ELEMENT + field.len())?;
-        fields.push(Value::Bytes(field));
+        fields.push(Value::bytes(field));
         if i >= body.len() {
             return Ok(array_value(vm, fields));
         }
@@ -1972,7 +1972,9 @@ fn chr(vm: &mut Vm, c: &mut Call) -> NativeResult {
         let msg = "chr(): Providing a value not in-between 0 and 255 is deprecated, this is because a byte value must be in the [0, 255] interval. The value used will be constrained using % 256";
         c.raise(vm, E_DEPRECATED, msg.to_string());
     }
-    Ok(string([(n & 0xff) as u8]))
+    Ok(Value::Bytes(crate::value::PhpStr::from_byte(
+        (n & 0xff) as u8,
+    )))
 }
 
 fn hex2bin(vm: &mut Vm, c: &mut Call) -> NativeResult {
@@ -1987,7 +1989,7 @@ fn hex2bin(vm: &mut Vm, c: &mut Call) -> NativeResult {
         .map(|pair| Some((digit(pair[0])? << 4 | digit(pair[1])?) as u8))
         .collect();
     match bytes {
-        Some(bytes) => Ok(Value::Bytes(bytes)),
+        Some(bytes) => Ok(Value::bytes(bytes)),
         None => {
             c.warn(vm, "Input string must be hexadecimal string");
             Ok(Value::Bool(false))
@@ -2068,7 +2070,7 @@ fn dirname(vm: &mut Vm, c: &mut Call) -> NativeResult {
 
 fn strval(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let v = std::mem::replace(&mut c.args[0], Value::Null);
-    Ok(Value::Bytes(vm.stringify(c.frames, v, c.host)?))
+    Ok(Value::bytes(vm.stringify(c.frames, v, c.host)?))
 }
 
 fn number_format(vm: &mut Vm, c: &mut Call) -> NativeResult {
@@ -2110,5 +2112,5 @@ fn number_format(vm: &mut Vm, c: &mut Call) -> NativeResult {
         out.extend_from_slice(fraction.as_bytes());
         out.resize(out.len() + shown - fraction.len(), b'0');
     }
-    Ok(Value::Bytes(out))
+    Ok(Value::bytes(out))
 }

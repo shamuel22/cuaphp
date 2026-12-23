@@ -51,7 +51,7 @@ fn serialize(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let result = write(vm, c, &mut w, &v, 0);
     let held = std::mem::take(&mut w.held);
     vm.release_all(held);
-    result.map(|()| Value::Bytes(w.out))
+    result.map(|()| Value::bytes(w.out))
 }
 
 fn write_text(out: &mut Vec<u8>, text: &[u8]) {
@@ -223,8 +223,8 @@ fn write_object(
                 [b"\0*\0", &name[..]].concat(),
             ];
             let found = items.iter().find(|(k, _)| {
-                matches!(k, ArrayKey::Bytes(b) if candidates.contains(b))
-                    || *k == ArrayKey::from_value(&Value::Bytes(name.clone()))
+                matches!(k, ArrayKey::Bytes(b) if candidates.iter().any(|c| c.as_slice() == b.as_slice()))
+                    || *k == ArrayKey::from_value(&Value::bytes(name.clone()))
             });
             match found {
                 Some(item) => chosen.push(item.clone()),
@@ -344,7 +344,7 @@ impl Reader {
                 self.at += 2;
                 let text = self.quoted()?;
                 self.expect(b";")?;
-                Ok(ArrayKey::Bytes(text))
+                Ok(ArrayKey::bytes(text))
             }
             _ => Err(Bad::Input),
         }
@@ -388,7 +388,7 @@ fn unserialize(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let mut max_depth = MAX_DEPTH;
     if let Some(Value::Array(id)) = c.args.get(1) {
         let options = vm.heap.array(*id).clone();
-        if let Some(v) = options.get(&ArrayKey::Bytes(b"allowed_classes".to_vec())) {
+        if let Some(v) = options.get(&ArrayKey::bytes(b"allowed_classes".to_vec())) {
             allowed = match vm.heap.deref_value(v) {
                 Value::Array(id) => {
                     let live = vm.heap.array(*id).raw_entries().iter().flatten();
@@ -408,7 +408,7 @@ fn unserialize(vm: &mut Vm, c: &mut Call) -> NativeResult {
                 }
             };
         }
-        if let Some(v) = options.get(&ArrayKey::Bytes(b"max_depth".to_vec())) {
+        if let Some(v) = options.get(&ArrayKey::bytes(b"max_depth".to_vec())) {
             match vm.heap.deref_value(v) {
                 Value::Int(n) if *n >= 0 => {
                     max_depth = if *n == 0 {
@@ -585,7 +585,7 @@ fn read_value(
         b's' => {
             let text = r.quoted()?;
             r.expect(b";")?;
-            r.store(vm, &place, Value::Bytes(text));
+            r.store(vm, &place, Value::bytes(text));
         }
         b'r' | b'R' => {
             let n: usize = r.until(b';')?.parse().map_err(|_| Bad::Input)?;

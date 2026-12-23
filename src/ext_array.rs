@@ -620,7 +620,10 @@ fn array_splice(vm: &mut Vm, c: &mut Call) -> NativeResult {
             }
         }
     }
-    let drained = vm.heap.array_mut(id).splice_in_place(start, end, replacement);
+    let drained = vm
+        .heap
+        .array_mut(id)
+        .splice_in_place(start, end, replacement);
     let mut removed = PhpArray::new();
     for (k, v) in drained {
         let v = match v {
@@ -894,7 +897,7 @@ fn array_fill_keys(vm: &mut Vm, c: &mut Call) -> NativeResult {
     for (_, k) in keys {
         let key = match vm.heap.deref_value(&k) {
             Value::Int(n) => ArrayKey::Int(*n),
-            _ => ArrayKey::from_value(&Value::Bytes(text(vm, c, &k)?)),
+            _ => ArrayKey::from_value(&Value::bytes(text(vm, c, &k)?)),
         };
         vm.heap.retain_value(&c.args[1]);
         if let Some(old) = out.insert(key, c.args[1].clone()) {
@@ -1035,7 +1038,7 @@ fn array_combine(vm: &mut Vm, c: &mut Call) -> NativeResult {
     for ((_, k), (_, v)) in keys.iter().zip(&values) {
         let key = match vm.heap.deref_value(k) {
             Value::Int(n) => ArrayKey::Int(*n),
-            _ => ArrayKey::from_value(&Value::Bytes(text(vm, c, k)?)),
+            _ => ArrayKey::from_value(&Value::bytes(text(vm, c, k)?)),
         };
         let v = keep(vm, v);
         if let Some(old) = out.insert(key, v) {
@@ -1074,9 +1077,9 @@ fn array_change_key_case(vm: &mut Vm, c: &mut Call) -> NativeResult {
         let key = match k {
             ArrayKey::Bytes(mut b) => {
                 if upper {
-                    b.make_ascii_uppercase();
+                    b.make_mut().make_ascii_uppercase();
                 } else {
-                    b.make_ascii_lowercase();
+                    b.make_mut().make_ascii_lowercase();
                 }
                 ArrayKey::Bytes(b)
             }
@@ -1654,7 +1657,7 @@ fn extract_all(
             continue;
         };
         let plain = match &key {
-            ArrayKey::Bytes(b) => Some(b.clone()),
+            ArrayKey::Bytes(b) => Some(b.to_vec()),
             ArrayKey::Int(_) => None,
         };
         let exists = match &plain {
@@ -1813,7 +1816,7 @@ fn range(vm: &mut Vm, c: &mut Call) -> NativeResult {
         }
         for i in 0..=(a - b).abs() / step {
             let at = if a <= b { a + i * step } else { a - i * step };
-            out.push(Value::Bytes(vec![at as u8]));
+            out.push(Value::bytes(vec![at as u8]));
         }
         return Ok(array_value(vm, out));
     }
@@ -2160,7 +2163,9 @@ fn array_key_exists(vm: &mut Vm, c: &mut Call) -> NativeResult {
 fn implode(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let (sep, id) = match (&c.args[0], c.args.get(1)) {
         (Value::Bytes(sep), Some(Value::Array(id))) => (sep.clone(), *id),
-        (Value::Array(id), None | Some(Value::Undefined | Value::Null)) => (Vec::new(), *id),
+        (Value::Array(id), None | Some(Value::Undefined | Value::Null)) => {
+            (crate::value::PhpStr::empty(), *id)
+        }
         (Value::Array(_), Some(_)) => {
             let msg = format!(
                 "{}(): Argument #1 ($separator) must be of type string, array given",
@@ -2197,7 +2202,7 @@ fn implode(vm: &mut Vm, c: &mut Call) -> NativeResult {
             checked = out.capacity();
         }
     }
-    Ok(Value::Bytes(out))
+    Ok(Value::bytes(out))
 }
 
 fn explode(vm: &mut Vm, c: &mut Call) -> NativeResult {
@@ -2226,7 +2231,7 @@ fn explode(vm: &mut Vm, c: &mut Call) -> NativeResult {
     vm.reserve_memory(c.frames, parts.len().saturating_mul(size_of::<Entry>()))?;
     let mut out = PhpArray::new();
     for part in parts {
-        out.push(Value::Bytes(part.to_vec()));
+        out.push(Value::bytes(part.to_vec()));
     }
     Ok(array_value(vm, out))
 }

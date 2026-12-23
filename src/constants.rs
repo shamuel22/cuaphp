@@ -24,7 +24,7 @@ fn value(c: &Const) -> Value {
         Bool(b) => Value::Bool(b),
         Int(n) => Value::Int(n),
         Float(f) => Value::Float(f),
-        Str(s) => Value::Bytes(s.as_bytes().to_vec()),
+        Str(s) => Value::bytes(s.as_bytes().to_vec()),
     }
 }
 

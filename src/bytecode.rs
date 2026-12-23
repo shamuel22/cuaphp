@@ -109,7 +109,7 @@ impl Constant {
             Self::Bool(b) => Some(Value::Bool(*b)),
             Self::Int(i) => Some(Value::Int(*i)),
             Self::Float(f) => Some(Value::Float(*f)),
-            Self::Bytes(b) => Some(Value::Bytes(b.clone())),
+            Self::Bytes(b) => Some(Value::bytes(b.as_slice())),
             Self::Array(_) | Self::Thunk(_) => None,
         }
     }

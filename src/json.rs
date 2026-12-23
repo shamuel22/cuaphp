@@ -213,7 +213,7 @@ impl<S: Source> Encoder<'_, S> {
                 };
                 let name = (!level.list).then(|| match k {
                     ArrayKey::Int(n) => n.to_string().into_bytes(),
-                    ArrayKey::Bytes(b) => b.clone(),
+                    ArrayKey::Bytes(b) => b.to_vec(),
                 });
                 (name, self.source.heap().clone_deref(&v))
             }
@@ -772,7 +772,7 @@ impl Decoder<'_> {
                         None
                     }
                     Node::Map(arr, name) => {
-                        let name = Value::Bytes(std::mem::take(name));
+                        let name = Value::bytes(std::mem::take(name));
                         arr.insert(ArrayKey::from_value(&name), value)
                     }
                     Node::Object(object, name) => {
@@ -830,7 +830,7 @@ impl Decoder<'_> {
     fn scalar(&mut self) -> Result<Value, i64> {
         let first = self.peek();
         if first == Some(b'"') {
-            return self.string().map(Value::Bytes);
+            return self.string().map(Value::bytes);
         }
         if matches!(first, Some(b'-' | b'0'..=b'9')) {
             return self.number();
@@ -1002,7 +1002,7 @@ fn json_encode_call(vm: &mut Vm, c: &mut Call) -> NativeResult {
             if !throwing {
                 vm.last_json_error = error;
             }
-            Ok(Value::Bytes(out))
+            Ok(Value::bytes(out))
         }
         Err(Stop::Fail(fail)) => Err(fail),
         Err(Stop::Json(code)) => {

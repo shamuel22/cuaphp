@@ -73,7 +73,7 @@ impl OutputBuffer {
 
 fn contents(vm: &Vm) -> Value {
     let top = vm.ob_stack.last();
-    top.map_or(Value::Bool(false), |b| Value::Bytes(b.data.clone()))
+    top.map_or(Value::Bool(false), |b| Value::bytes(b.data.clone()))
 }
 
 fn ob_start(vm: &mut Vm, c: &mut Call) -> NativeResult {
@@ -101,7 +101,7 @@ fn ob_start(vm: &mut Vm, c: &mut Call) -> NativeResult {
             return Ok(Value::Bool(false));
         }
         buffer.name = match &f {
-            Value::Bytes(b) => b.clone(),
+            Value::Bytes(b) => b.to_vec(),
             Value::Array(id) => {
                 let part = |i| vm.heap.array(*id).get(&ArrayKey::Int(i));
                 let class = match part(0).map(|v| vm.heap.deref_value(v)) {
@@ -196,7 +196,7 @@ impl Vm {
             top.busy = true;
             let depth = self.ob_stack.len();
             self.heap.retain_value(&callback);
-            let args = vec![Value::Bytes(data.clone()), Value::Int(phase)];
+            let args = vec![Value::bytes(data.clone()), Value::Int(phase)];
             let returned = self.invoke_callable_returning_value(frames, callback, args, host);
             self.ob_stack.truncate(depth);
             let top = self.ob_stack.last_mut().expect("still there");

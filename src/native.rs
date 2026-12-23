@@ -85,7 +85,7 @@ fn null_as(hint: &TypeHint) -> Option<Value> {
     Some(match hint {
         TypeHint::Int => Value::Int(0),
         TypeHint::Float => Value::Float(0.0),
-        TypeHint::String => Value::Bytes(Vec::new()),
+        TypeHint::String => Value::bytes(&b""[..]),
         TypeHint::Bool => Value::Bool(false),
         TypeHint::Union(parts) => {
             let scalar = |want: &TypeHint| parts.contains(want).then(|| null_as(want)).flatten();
@@ -535,7 +535,7 @@ impl Vm {
                     self.heap.retain_value(&val);
                     match self.stringify(frames, val.clone(), host) {
                         Ok(text) => {
-                            args.push(Value::Bytes(text));
+                            args.push(Value::bytes(text));
                             continue;
                         }
                         Err(diag) => {
@@ -615,7 +615,7 @@ impl Vm {
                     return "array callback must have exactly two members".to_string();
                 };
                 let (class, object) = match first {
-                    Value::Bytes(b) => (b.clone(), false),
+                    Value::Bytes(b) => (b.to_vec(), false),
                     Value::Object(oid) => (self.heap.object(*oid).class_name.clone(), true),
                     _ => {
                         return "first array member is not a valid class name or object"
@@ -625,7 +625,7 @@ impl Vm {
                 let Value::Bytes(method) = second else {
                     return "second array member is not a valid method".to_string();
                 };
-                (class, object, method.clone())
+                (class, object, method.to_vec())
             }
             _ => return "no array or string given".to_string(),
         };
@@ -797,5 +797,5 @@ pub(crate) const MAX_NESTING: usize = 10_000;
 pub(crate) const TOO_NESTED: &str = "Maximum call stack size reached. Infinite recursion?";
 
 pub(crate) fn string(s: impl Into<Vec<u8>>) -> Value {
-    Value::Bytes(s.into())
+    Value::bytes(s.into())
 }

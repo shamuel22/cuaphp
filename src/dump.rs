@@ -190,7 +190,7 @@ impl Dumper<'_> {
             Value::Closure(cid) => {
                 let c = heap.closure(*cid);
                 let chunk = self.vm.chunk(c.func_ref);
-                let mut out = vec![set(b"name", Value::Bytes(chunk.name.clone()))];
+                let mut out = vec![set(b"name", Value::bytes(chunk.name.clone()))];
                 if let Some(path) = &self.vm.units[c.func_ref.unit.0].source_path {
                     out.push(set(b"file", string(path.display().to_string())));
                 }
@@ -242,7 +242,7 @@ impl Dumper<'_> {
                 let func = heap.generator(*gid).func_ref;
                 vec![set(
                     b"function",
-                    Value::Bytes(self.vm.chunk(func).name.clone()),
+                    Value::bytes(self.vm.chunk(func).name.clone()),
                 )]
             }
             Value::WeakRef(wid) => {
@@ -567,7 +567,7 @@ impl Dumper<'_> {
 fn key_bytes(k: &ArrayKey) -> Vec<u8> {
     match k {
         ArrayKey::Int(n) => n.to_string().into_bytes(),
-        ArrayKey::Bytes(b) => b.clone(),
+        ArrayKey::Bytes(b) => b.to_vec(),
     }
 }
 
@@ -713,7 +713,7 @@ fn print_r(vm: &mut Vm, call: &mut Call<'_, '_>) -> NativeResult {
     let val = call.args[0].clone();
     let (bytes, _) = render(vm, call, &val, DumpStyle::PrintR)?;
     if call.boolean(1, false) {
-        return Ok(Value::Bytes(bytes));
+        return Ok(Value::bytes(bytes));
     }
     call.write(vm, &bytes)?;
     Ok(Value::Bool(true))
@@ -730,7 +730,7 @@ fn var_export(vm: &mut Vm, call: &mut Call<'_, '_>) -> NativeResult {
         );
     }
     if call.boolean(1, false) {
-        return Ok(Value::Bytes(bytes));
+        return Ok(Value::bytes(bytes));
     }
     call.write(vm, &bytes)?;
     Ok(Value::Null)

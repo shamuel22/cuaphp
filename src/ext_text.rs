@@ -63,7 +63,7 @@ impl Vm {
                     .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
                 let s = format!("{:032x}", self.heap.object_handle(&v));
                 self.heap.release_value(&v);
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(s.into_bytes()))))
+                Ok(Some(BuiltinOutcome::Value(Value::bytes(s.into_bytes()))))
             }
             b"call_user_func" => {
                 let cb = spec
@@ -92,7 +92,7 @@ impl Vm {
                     let entries: Vec<_> = live.cloned().collect();
                     for (key, v) in entries {
                         let name = match key {
-                            ArrayKey::Bytes(name) => Some(name),
+                            ArrayKey::Bytes(name) => Some(name.into_vec()),
                             ArrayKey::Int(_) => None,
                         };
                         let after_named = vals.last().is_some_and(|(n, _)| Option::is_some(n));

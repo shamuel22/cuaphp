@@ -60,7 +60,7 @@ impl Vm {
         }
         let mut out = PhpArray::new();
         for name in names {
-            let key = ArrayKey::from_value(&Value::Bytes(name.clone()));
+            let key = ArrayKey::from_value(&Value::bytes(name.clone()));
             if name == b"this" || out.get(&key).is_some() {
                 continue;
             }
@@ -138,10 +138,14 @@ impl Vm {
                     v.map(|v| self.heap.deref_value(v).clone())
                 };
                 match (part(0), part(1)) {
-                    (Some(Value::Object(oid)), Some(Value::Bytes(m))) => {
-                        (self.heap.object(oid).class_name.clone(), Some(oid), m)
+                    (Some(Value::Object(oid)), Some(Value::Bytes(m))) => (
+                        self.heap.object(oid).class_name.clone(),
+                        Some(oid),
+                        m.into_vec(),
+                    ),
+                    (Some(Value::Bytes(c)), Some(Value::Bytes(m))) => {
+                        (c.into_vec(), None, m.into_vec())
                     }
-                    (Some(Value::Bytes(c)), Some(Value::Bytes(m))) => (c, None, m),
                     _ => return Ok(false),
                 }
             }
@@ -223,7 +227,7 @@ impl Vm {
                 for (k, v) in entries {
                     let name = match k {
                         ArrayKey::Int(n) => n.to_string().into_bytes(),
-                        ArrayKey::Bytes(b) => b,
+                        ArrayKey::Bytes(b) => b.into_vec(),
                     };
                     let v = crate::ext_array::keep(self, &v);
                     prop_order.push(name.clone());

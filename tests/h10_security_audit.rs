@@ -849,36 +849,68 @@ fn large_copies_and_lowering_memory_limit_do_not_abort() {
         "{rwarn}"
     );
 
+    // Shared CoW strings do not duplicate bytes on read/copy, matching PHP 8.5.
     for (label, limit, code) in [
         (
-            "var copies",
+            "var copies share CoW buffer",
             "16M",
-            "$s = str_repeat('x', 12*1024*1024); $a=$s; $b=$s; $c=$s; $d=$s; $e=$s; $f=$s; $g=$s; $h=$s;",
+            "$s = str_repeat('x', 12*1024*1024); $a=$s; $b=$s; $c=$s; $d=$s; $e=$s; $f=$s; $g=$s; $h=$s; echo strlen($h);",
         ),
         (
-            "array literal copies",
+            "array literal copies share CoW buffer",
             "32M",
-            "$s = str_repeat('x', 24*1024*1024); $a = [$s,$s,$s,$s,$s,$s,$s,$s];",
+            "$s = str_repeat('x', 24*1024*1024); $a = [$s,$s,$s,$s,$s,$s,$s,$s]; echo strlen($a[7]);",
         ),
         (
-            "call arg copies",
+            "call arg copies share CoW buffer",
             "32M",
-            "function f($a,$b,$c,$d,$e,$f,$g,$h) { return strlen($a); } $s = str_repeat('x', 24*1024*1024); f($s,$s,$s,$s,$s,$s,$s,$s);",
+            "function f($a,$b,$c,$d,$e,$f,$g,$h) { return strlen($a); } $s = str_repeat('x', 24*1024*1024); echo f($s,$s,$s,$s,$s,$s,$s,$s);",
         ),
         (
-            "property copies",
+            "property copies share CoW buffer",
             "32M",
-            "$s = str_repeat('x', 24*1024*1024); $o = new stdClass(); $o->a=$s; $o->b=$s; $o->c=$s; $o->d=$s; $o->e=$s; $o->f=$s;",
+            "$s = str_repeat('x', 24*1024*1024); $o = new stdClass(); $o->a=$s; $o->b=$s; $o->c=$s; $o->d=$s; $o->e=$s; $o->f=$s; echo strlen($o->f);",
         ),
         (
-            "cow array separation",
+            "cow array separation shares CoW string",
             "32M",
-            "$s = str_repeat('x', 24*1024*1024); $a = [$s]; $b=$a; $b[]=1; $c=$a; $c[]=2; $d=$a; $d[]=3; $e=$a; $e[]=4;",
+            "$s = str_repeat('x', 24*1024*1024); $a = [$s]; $b=$a; $b[]=1; $c=$a; $c[]=2; $d=$a; $d[]=3; $e=$a; $e[]=4; echo strlen($e[0]);",
         ),
         (
-            "clone object with large string",
+            "clone object shares CoW string",
             "32M",
-            "$o = new stdClass(); $o->s = str_repeat('x', 24*1024*1024); $a = [clone $o, clone $o, clone $o, clone $o, clone $o, clone $o];",
+            "$o = new stdClass(); $o->s = str_repeat('x', 24*1024*1024); $a = [clone $o, clone $o, clone $o, clone $o, clone $o, clone $o]; echo strlen($a[5]->s);",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cphp"))
+            .args(["-d", &format!("memory_limit={limit}"), "-r", code])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{label}: {:?} {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Mutating a shared large string (CoW copy) or concatenating beyond memory_limit must raise
+    // PHP's fatal memory error cleanly rather than aborting at the hard allocator ceiling.
+    for (label, limit, code) in [
+        (
+            "cow offset write on shared string",
+            "32M",
+            "$s = str_repeat('x', 20*1024*1024); $a = $s; $a[0] = 'y';",
+        ),
+        (
+            "cow append on shared string",
+            "32M",
+            "$s = str_repeat('x', 20*1024*1024); $a = $s; $a .= 'y';",
+        ),
+        (
+            "large concat exceeds memory limit",
+            "32M",
+            "$s = str_repeat('x', 20*1024*1024); $a = $s . $s;",
         ),
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_cphp"))

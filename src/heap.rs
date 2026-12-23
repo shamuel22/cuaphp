@@ -1,11 +1,11 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::rc::Rc;
 
 use crate::budget::{WORK_INTERVAL, time_is_up};
 use crate::bytecode::{ClassKind, ConstId, FuncRef, TypeHint, UnitId, Visibility};
 use crate::tables::{NameMap, PropMap};
-use crate::value::Value;
+use crate::value::{PhpStr, Value};
 
 /// Generational handle to a copy-on-write PHP ordered array on the VM heap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,13 +53,18 @@ pub struct WeakRefId {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum ArrayKey {
     Int(i64),
-    Bytes(Vec<u8>),
+    Bytes(PhpStr),
 }
 
 impl ArrayKey {
+    #[inline]
+    pub fn bytes(s: impl Into<PhpStr>) -> Self {
+        Self::Bytes(s.into())
+    }
+
     pub fn from_value(val: &Value) -> Self {
         match val {
-            Value::Undefined | Value::Null => Self::Bytes(Vec::new()),
+            Value::Undefined | Value::Null => Self::Bytes(PhpStr::empty()),
             Value::Bool(b) => Self::Int(i64::from(*b)),
             Value::Int(n) => Self::Int(*n),
             Value::Float(f) => {
@@ -72,7 +77,7 @@ impl ArrayKey {
             Value::Bytes(b) => {
                 parse_canonical_array_int_key(b).map_or_else(|| Self::Bytes(b.clone()), Self::Int)
             }
-            _ => Self::Bytes(Vec::new()),
+            _ => Self::Bytes(PhpStr::empty()),
         }
     }
 
@@ -505,13 +510,13 @@ pub struct ClassDef {
     pub is_throwable: bool,
     pub parent: Option<Vec<u8>>,
     pub interfaces: Vec<Vec<u8>>,
-    pub properties: Vec<Arc<RuntimePropDef>>,
+    pub properties: Vec<Rc<RuntimePropDef>>,
     /// Static property name -> shared cell. Subclasses that do not redeclare a static property
     /// alias the *same* cell as their parent; every `ClassDef` owns one count on each cell.
     pub static_props: NameMap<Vec<u8>, RefId>,
     pub constants: NameMap<Vec<u8>, ClassConstant>,
     /// Lowercase method name -> resolved method entry.
-    pub methods: NameMap<Vec<u8>, Arc<RuntimeMethodDef>>,
+    pub methods: NameMap<Vec<u8>, Rc<RuntimeMethodDef>>,
     pub attributes: Vec<RuntimeAttribute>,
     pub enum_backing: Option<TypeHint>,
     /// Ordered enum cases: `(case_name, optional_backing_value, singleton_object_id)`.

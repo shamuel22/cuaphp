@@ -1,6 +1,6 @@
 //! Calls, object creation, closures over callables, and expressions evaluated on first use.
 
-use std::sync::Arc;
+use std::rc::Rc;
 
 use super::{Callee, ResolvedCallable, is_builtin_class};
 use super::{uninstantiable_kind, visibility_name};
@@ -229,7 +229,7 @@ impl Vm {
         for (name, v) in self.collect_args(frames, spec, at, host)? {
             match name {
                 Some(n) => {
-                    packed.insert(ArrayKey::Bytes(n), v);
+                    packed.insert(ArrayKey::bytes(n), v);
                 }
                 None => {
                     packed.push(v);
@@ -237,7 +237,7 @@ impl Vm {
             }
         }
         let args = vec![
-            Value::Bytes(method),
+            Value::bytes(method),
             Value::Array(self.heap.alloc_array(packed)),
         ];
         let v = self.invoke_callee(frames, target, args, host)?;
@@ -311,7 +311,7 @@ impl Vm {
         if !self.ensure_class_loaded(frames, &class, host)? {
             return Err(self.class_not_found(frames, &class));
         }
-        let cdef = Arc::clone(&self.classes[&normalize_class_name(&class)]);
+        let cdef = Rc::clone(&self.classes[&normalize_class_name(&class)]);
         if let Some(what) = uninstantiable_kind(cdef.kind) {
             let msg = format!("Cannot instantiate {what} {}", lossy(&cdef.name));
             return Err(self.error(frames, msg));
@@ -514,7 +514,7 @@ impl Vm {
         match method {
             NameRef::Const(c) => Ok(super::unit_bytes(at.unit, c).to_vec()),
             NameRef::Reg(r) => match self.read_deref(frames, r) {
-                Value::Bytes(b) => Ok(b),
+                Value::Bytes(b) => Ok(b.into_vec()),
                 other => {
                     self.heap.release_value(&other);
                     Err(self.error(frames, "Method name must be a string"))
@@ -660,7 +660,7 @@ impl Vm {
             });
         }
         let ckey = normalize_class_name(&class);
-        let cdef = Arc::clone(&self.classes[&ckey]);
+        let cdef = Rc::clone(&self.classes[&ckey]);
         if cdef.kind == ClassKind::Enum
             && let Some(v) = self.call_enum_static(frames, &cdef, &mlower, spec)?
         {
@@ -876,7 +876,7 @@ impl Vm {
                         let callee = Callee::method(&m, Some(oid), scope);
                         self.closure_over(ResolvedCallable::User(callee))
                     }
-                    _ => self.closure_from_pair(frames, Value::Bytes(class), mname, host)?,
+                    _ => self.closure_from_pair(frames, Value::bytes(class), mname, host)?,
                 }
             }
             CalleeRef::New(_) => {
@@ -897,7 +897,7 @@ impl Vm {
     ) -> Res<Value> {
         let mut pair = PhpArray::new();
         pair.push(target);
-        pair.push(Value::Bytes(method));
+        pair.push(Value::bytes(method));
         let pair = Value::Array(self.heap.alloc_array(pair));
         let made = self.closure_from(frames, &pair, host);
         self.heap.release_value(&pair);
@@ -1193,7 +1193,7 @@ impl Vm {
     pub(crate) fn resolve_class_thunks(
         &mut self,
         frames: &mut Vec<CallFrame>,
-        cdef: &Arc<ClassDef>,
+        cdef: &Rc<ClassDef>,
         host: &mut dyn Host,
     ) -> Res<()> {
         if !cdef.has_thunks {

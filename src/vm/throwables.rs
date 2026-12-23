@@ -16,11 +16,11 @@ const DEBUG_BACKTRACE_IGNORE_ARGS: i64 = 2;
 pub(crate) const FUNCTIONS: &[NativeDecl] = &[
     ("cuaphp\\trace_string(array $trace)", |vm, c| {
         let text = vm.trace_string(&c.args[0]);
-        Ok(Value::Bytes(text))
+        Ok(Value::bytes(text))
     }),
     ("cuaphp\\describe_throwable(object $e)", |vm, c| {
         let text = vm.describe_throwable_budgeted(c.frames, &c.args[0])?;
-        Ok(Value::Bytes(text.into_bytes()))
+        Ok(Value::bytes(text.into_bytes()))
     }),
     (
         "debug_backtrace(int $options = 1, int $limit = 0)",
@@ -137,7 +137,7 @@ impl Vm {
         );
         let cdef = self.classes[&key].clone();
         let oid = self.allocate_instance(&cdef);
-        self.store_property(oid, b"message".to_vec(), Value::Bytes(message.into_bytes()));
+        self.store_property(oid, b"message".to_vec(), Value::bytes(message.into_bytes()));
         if !self.is_internal(unit_id) {
             self.set_location(oid, unit_id, line);
         }
@@ -147,7 +147,7 @@ impl Vm {
     pub(crate) fn set_location(&mut self, oid: ObjectId, unit: UnitId, line: Option<u32>) {
         let path = self.units.get(unit.0).and_then(|u| u.source_path.as_ref());
         let file = path.map_or_else(Vec::new, |p| p.to_string_lossy().into_owned().into_bytes());
-        self.store_property(oid, b"file".to_vec(), Value::Bytes(file));
+        self.store_property(oid, b"file".to_vec(), Value::bytes(file));
         let line = Value::Int(i64::from(line.unwrap_or(0)));
         self.store_property(oid, b"line".to_vec(), line);
     }
@@ -362,7 +362,7 @@ impl Vm {
             return TraceEntry {
                 args: path.map(|p| {
                     let path = p.to_string_lossy().into_owned();
-                    vec![(None, Value::Bytes(path.into_bytes()))]
+                    vec![(None, Value::bytes(path.into_bytes()))]
                 }),
                 ..TraceEntry::function(name.to_vec())
             };
@@ -393,7 +393,7 @@ impl Vm {
             let items = self.heap.array(id).clone();
             for (k, v) in items.raw_entries().iter().flatten() {
                 let name = match k {
-                    ArrayKey::Bytes(b) => Some(b.clone()),
+                    ArrayKey::Bytes(b) => Some(b.to_vec()),
                     ArrayKey::Int(_) => None,
                 };
                 let v = self.copy(v);
@@ -520,14 +520,14 @@ impl Vm {
         options: TraceOptions,
     ) -> Value {
         let mut arr = PhpArray::new();
-        let mut set = |k: &[u8], v: Value| drop(arr.insert(ArrayKey::Bytes(k.to_vec()), v));
+        let mut set = |k: &[u8], v: Value| drop(arr.insert(ArrayKey::bytes(k.to_vec()), v));
         if let Some((file, line)) = site {
             set(b"file", string(file.to_string_lossy().into_owned()));
             set(b"line", Value::Int(i64::from(line)));
         }
-        set(b"function", Value::Bytes(entry.function));
+        set(b"function", Value::bytes(entry.function));
         if let Some(class) = entry.class {
-            set(b"class", Value::Bytes(class));
+            set(b"class", Value::bytes(class));
             match entry.object {
                 Some(obj) if options.object => set(b"object", obj),
                 other => self.release_all(other),
@@ -542,7 +542,7 @@ impl Vm {
                 let mut list = PhpArray::new();
                 for (name, v) in args {
                     match name {
-                        Some(n) => drop(list.insert(ArrayKey::Bytes(n), v)),
+                        Some(n) => drop(list.insert(ArrayKey::bytes(n), v)),
                         None => drop(list.push(v)),
                     }
                 }
@@ -567,7 +567,7 @@ impl Vm {
             };
             let arr = self.heap.array(*id);
             let get = |k: &[u8]| {
-                arr.get(&ArrayKey::Bytes(k.to_vec()))
+                arr.get(&ArrayKey::bytes(k.to_vec()))
                     .map(|v| self.heap.deref_value(v))
             };
             let text = |k: &[u8]| get(k).map(|v| v.to_echo_bytes(&self.heap));

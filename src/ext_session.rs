@@ -364,7 +364,7 @@ fn load(vm: &mut Vm, c: &mut Call) -> Result<bool, Fail> {
     };
     let mut content = PhpArray::new();
     if !data.is_empty() {
-        let value = c.invoke(vm, &string("unserialize"), vec![Value::Bytes(data)])?;
+        let value = c.invoke(vm, &string("unserialize"), vec![Value::bytes(data)])?;
         if !vm.http.session.holds(lock.as_ref()) {
             vm.heap.release_value(&value);
             c.warn(vm, "Session was closed while its data was decoded");
@@ -700,13 +700,13 @@ fn session_encode(vm: &mut Vm, c: &mut Call) -> NativeResult {
         if let Value::Bytes(text) = c.invoke(vm, &string("serialize"), vec![value])? {
             out.extend_from_slice(key);
             out.push(b'|');
-            out.extend(text);
+            out.extend_from_slice(&text);
         }
     }
     Ok(if out.is_empty() {
         Value::Bool(false)
     } else {
-        Value::Bytes(out)
+        Value::bytes(out)
     })
 }
 
@@ -739,9 +739,9 @@ fn session_decode(vm: &mut Vm, c: &mut Call) -> NativeResult {
             vm.http.session.destroy(&vm.http.session_dir);
             return Ok(Value::Bool(false));
         };
-        let text = Value::Bytes(data[bar + 1..end].to_vec());
+        let text = Value::bytes(data[bar + 1..end].to_vec());
         let value = c.invoke(vm, &string("unserialize"), vec![text])?;
-        if let Some(old) = content.insert(ArrayKey::Bytes(data[at..bar].to_vec()), value) {
+        if let Some(old) = content.insert(ArrayKey::bytes(data[at..bar].to_vec()), value) {
             vm.heap.release_value(&old);
         }
         at = end;

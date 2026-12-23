@@ -312,7 +312,7 @@ fn one(vm: &mut Vm, c: &mut Call, value: &Value, rule: &Rule) -> NativeResult {
             return Err(c.throw(vm, b"TypeError", msg));
         };
         let text = value.to_echo_bytes(&vm.heap);
-        return c.invoke(vm, &callback, vec![Value::Bytes(text)]);
+        return c.invoke(vm, &callback, vec![Value::bytes(text)]);
     }
     if !FILTERS.iter().any(|(_, id)| *id == rule.filter) {
         c.warn(vm, format!("Unknown filter with ID {}", rule.filter));
@@ -326,7 +326,7 @@ fn one(vm: &mut Vm, c: &mut Call, value: &Value, rule: &Rule) -> NativeResult {
             let args = vec![value.clone()];
             vm.heap.retain_value(value);
             match c.invoke(vm, &string("strval"), args)? {
-                Value::Bytes(b) => b,
+                Value::Bytes(b) => b.into_vec(),
                 _ => Vec::new(),
             }
         }
@@ -341,14 +341,14 @@ fn one(vm: &mut Vm, c: &mut Call, value: &Value, rule: &Rule) -> NativeResult {
                 let msg = format!("{}(): \"regexp\" option is missing", c.name);
                 return Err(c.throw(vm, b"ValueError", msg));
             };
-            let args = vec![Value::Bytes(pattern), Value::Bytes(text.clone())];
+            let args = vec![Value::Bytes(pattern), Value::bytes(text.clone())];
             let found = c.invoke(vm, &string("preg_match"), args)?;
-            matches!(found, Value::Int(1..)).then(|| Value::Bytes(text.clone()))
+            matches!(found, Value::Int(1..)).then(|| Value::bytes(text.clone()))
         }
-        DOMAIN => is_domain(&text, rule.has(IPV4)).then(|| Value::Bytes(text.clone())),
-        URL => is_url(vm, c, trim(&text), rule)?.then(|| Value::Bytes(trim(&text).to_vec())),
-        EMAIL => is_email(trim(&text), rule.has(IPV4)).then(|| Value::Bytes(trim(&text).to_vec())),
-        IP => is_ip(trim(&text), rule).then(|| Value::Bytes(trim(&text).to_vec())),
+        DOMAIN => is_domain(&text, rule.has(IPV4)).then(|| Value::bytes(text.clone())),
+        URL => is_url(vm, c, trim(&text), rule)?.then(|| Value::bytes(trim(&text).to_vec())),
+        EMAIL => is_email(trim(&text), rule.has(IPV4)).then(|| Value::bytes(trim(&text).to_vec())),
+        IP => is_ip(trim(&text), rule).then(|| Value::bytes(trim(&text).to_vec())),
         MAC => {
             let separator = match rule.option(vm, "separator") {
                 Some(Value::Bytes(b)) if b.len() == 1 => Some(b[0]),
@@ -361,12 +361,12 @@ fn one(vm: &mut Vm, c: &mut Call, value: &Value, rule: &Rule) -> NativeResult {
                 }
                 None => None,
             };
-            is_mac(trim(&text), separator).then(|| Value::Bytes(trim(&text).to_vec()))
+            is_mac(trim(&text), separator).then(|| Value::bytes(trim(&text).to_vec()))
         }
         FULL_SPECIAL_CHARS => {
             // `ENT_QUOTES` or `ENT_NOQUOTES`
             let quotes = if rule.has(NO_ENCODE_QUOTES) { 0 } else { 3 };
-            let args = vec![Value::Bytes(text), Value::Int(quotes)];
+            let args = vec![Value::bytes(text), Value::Int(quotes)];
             return c.invoke(vm, &string("htmlentities"), args);
         }
         _ => {
@@ -519,7 +519,7 @@ fn is_url(vm: &mut Vm, c: &mut Call, text: &[u8], rule: &Rule) -> Result<bool, F
     if text.is_empty() || !text.iter().all(is_url_char) {
         return Ok(false);
     }
-    let args = vec![Value::Bytes(text.to_vec())];
+    let args = vec![Value::bytes(text.to_vec())];
     let parts = c.invoke(vm, &string("parse_url"), args)?;
     let Value::Array(id) = parts else {
         return Ok(false);
@@ -687,7 +687,12 @@ fn is_url_char(b: &u8) -> bool {
 
 fn clean(text: &[u8], rule: &Rule) -> Value {
     let keep = |allowed: &dyn Fn(&u8) -> bool| {
-        Value::Bytes(text.iter().copied().filter(|b| allowed(b)).collect())
+        Value::bytes(
+            text.iter()
+                .copied()
+                .filter(|b| allowed(b))
+                .collect::<Vec<_>>(),
+        )
     };
     let stripped: Vec<u8> = text
         .iter()
@@ -727,7 +732,7 @@ fn clean(text: &[u8], rule: &Rule) -> Value {
             keep(&|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-=?^_`{|}~@.[]".contains(b))
         }
         CLEAN_URL => keep(&is_url_char),
-        SPECIAL_CHARS => Value::Bytes(encode(&stripped, &|b| {
+        SPECIAL_CHARS => Value::bytes(encode(&stripped, &|b| {
             b < 32 || b"'\"<>&".contains(&b) || flagged(b)
         })),
         ENCODED => {
@@ -739,7 +744,7 @@ fn clean(text: &[u8], rule: &Rule) -> Value {
                     out.extend_from_slice(format!("%{b:02X}").as_bytes());
                 }
             }
-            Value::Bytes(out)
+            Value::bytes(out)
         }
         ADD_SLASHES => {
             let mut out = Vec::with_capacity(text.len());
@@ -750,7 +755,7 @@ fn clean(text: &[u8], rule: &Rule) -> Value {
                     b => out.push(*b),
                 }
             }
-            Value::Bytes(out)
+            Value::bytes(out)
         }
         STRIP => {
             let quotes = !rule.has(NO_ENCODE_QUOTES);
@@ -772,13 +777,13 @@ fn clean(text: &[u8], rule: &Rule) -> Value {
                     _ => {}
                 }
             }
-            Value::Bytes(out)
+            Value::bytes(out)
         }
         _ => {
             if text.is_empty() && rule.has(EMPTY_STRING_NULL) {
                 return Value::Null;
             }
-            Value::Bytes(encode(&stripped, &flagged))
+            Value::bytes(encode(&stripped, &flagged))
         }
     }
 }

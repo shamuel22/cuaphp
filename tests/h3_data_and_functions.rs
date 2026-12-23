@@ -225,3 +225,26 @@ unset($a, $b, $rem, $out, $x, $y);
     assert_eq!(vm.heap().live_arrays(), 0, "no leaked arrays");
     assert_eq!(vm.heap().live_refs(), 0, "no leaked refs");
 }
+
+#[test]
+fn cow_string_append_one_megabyte_byte_by_byte_is_linear() {
+    let code = br#"<?php
+$s = "";
+for ($i = 0; $i < 1048576; $i++) {
+    $s .= "a";
+}
+$copy = $s;
+$copy[0] = "b";
+echo strlen($s), ":", $s[0], ":", $copy[0], "\n";
+"#;
+    let src = source_from_bytes("str_append_linear.php", code.to_vec());
+    let mut host = BufferHost::default();
+    let start = std::time::Instant::now();
+    execute_source(&src, &mut host, ExecutionBudget::default()).unwrap();
+    assert_eq!(host.stdout, b"1048576:a:b\n");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "1 MiB byte-by-byte append took {:?} (expected linear time)",
+        start.elapsed()
+    );
+}

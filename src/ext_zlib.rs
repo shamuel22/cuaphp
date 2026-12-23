@@ -67,7 +67,7 @@ fn encode(vm: &mut Vm, c: &mut Call, level: usize, encoding: usize, usual: i64) 
     let len = c.bytes(0).len();
     vm.reserve_memory(c.frames, len + len / 1000 + 1024)?;
     match compress(c.bytes(0), format, n as i32) {
-        Ok(out) => Ok(Value::Bytes(out)),
+        Ok(out) => Ok(Value::bytes(out)),
         Err(msg) => {
             c.warn(vm, msg);
             Ok(Value::Bool(false))
@@ -101,7 +101,7 @@ fn decode(vm: &mut Vm, c: &mut Call, format: ZlibFormat) -> NativeResult {
         )));
     }
     match result {
-        Ok(out) => Ok(Value::Bytes(out)),
+        Ok(out) => Ok(Value::bytes(out)),
         Err(InflateError::Data) => {
             c.warn(vm, "data error");
             Ok(Value::Bool(false))

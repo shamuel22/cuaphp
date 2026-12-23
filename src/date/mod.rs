@@ -125,7 +125,7 @@ fn idate(vm: &mut Vm, c: &mut Call) -> NativeResult {
 }
 
 fn text_key(name: &str) -> ArrayKey {
-    ArrayKey::Bytes(name.as_bytes().to_vec())
+    ArrayKey::bytes(name.as_bytes().to_vec())
 }
 
 fn map(vm: &mut Vm, items: Vec<(&str, Value)>) -> Value {

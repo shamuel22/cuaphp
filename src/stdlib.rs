@@ -90,7 +90,7 @@ impl Vm {
                     .get(&normalize_class_name(&target_name))
                     .map_or(target_name, |c| c.name.clone());
                 let mut props = crate::tables::PropMap::new();
-                props.insert(b"__class".to_vec(), Value::Bytes(canonical));
+                props.insert(b"__class".to_vec(), Value::bytes(canonical));
                 let oid = self.heap.alloc_object(ObjectInstance {
                     class_name: b"ReflectionClass".to_vec(),
                     prop_order: vec![b"__class".to_vec()],
@@ -182,8 +182,8 @@ impl Vm {
 
     fn make_reflection_method_obj(&mut self, class_name: Vec<u8>, method_name: Vec<u8>) -> Value {
         let mut props = crate::tables::PropMap::new();
-        props.insert(b"__class".to_vec(), Value::Bytes(class_name));
-        props.insert(b"__method".to_vec(), Value::Bytes(method_name));
+        props.insert(b"__class".to_vec(), Value::bytes(class_name));
+        props.insert(b"__method".to_vec(), Value::bytes(method_name));
         let oid = self.heap.alloc_object(ObjectInstance {
             class_name: b"ReflectionMethod".to_vec(),
             prop_order: vec![b"__class".to_vec(), b"__method".to_vec()],
@@ -195,8 +195,8 @@ impl Vm {
 
     fn make_reflection_prop_obj(&mut self, class_name: Vec<u8>, prop_name: Vec<u8>) -> Value {
         let mut props = crate::tables::PropMap::new();
-        props.insert(b"__class".to_vec(), Value::Bytes(class_name));
-        props.insert(b"__prop".to_vec(), Value::Bytes(prop_name));
+        props.insert(b"__class".to_vec(), Value::bytes(class_name));
+        props.insert(b"__prop".to_vec(), Value::bytes(prop_name));
         let oid = self.heap.alloc_object(ObjectInstance {
             class_name: b"ReflectionProperty".to_vec(),
             prop_order: vec![b"__class".to_vec(), b"__prop".to_vec()],
@@ -213,8 +213,8 @@ impl Vm {
         index: i64,
     ) -> Value {
         let mut props = crate::tables::PropMap::new();
-        props.insert(b"__class".to_vec(), Value::Bytes(class_name));
-        props.insert(b"__method".to_vec(), Value::Bytes(method_name));
+        props.insert(b"__class".to_vec(), Value::bytes(class_name));
+        props.insert(b"__method".to_vec(), Value::bytes(method_name));
         props.insert(b"__index".to_vec(), Value::Int(index));
         let oid = self.heap.alloc_object(ObjectInstance {
             class_name: b"ReflectionParameter".to_vec(),
@@ -275,7 +275,7 @@ impl Vm {
             }
         };
         let mut props = crate::tables::PropMap::new();
-        props.insert(b"__name".to_vec(), Value::Bytes(name));
+        props.insert(b"__name".to_vec(), Value::bytes(name));
         props.insert(b"__builtin".to_vec(), Value::Bool(is_builtin));
         props.insert(b"__nullable".to_vec(), Value::Bool(nullable));
         let oid = self.heap.alloc_object(ObjectInstance {
@@ -319,13 +319,13 @@ impl Vm {
                     }
                 };
                 match name {
-                    Some(name) => drop(arg_arr.insert(ArrayKey::Bytes(name.clone()), v)),
+                    Some(name) => drop(arg_arr.insert(ArrayKey::bytes(name.clone()), v)),
                     None => drop(arg_arr.push(v)),
                 }
             }
             let arg_id = self.heap.alloc_array(arg_arr);
             let mut props = crate::tables::PropMap::new();
-            props.insert(b"__name".to_vec(), Value::Bytes(a.name.clone()));
+            props.insert(b"__name".to_vec(), Value::bytes(a.name.clone()));
             props.insert(b"__args".to_vec(), Value::Array(arg_id));
             let oid = self.heap.alloc_object(ObjectInstance {
                 class_name: b"ReflectionAttribute".to_vec(),
@@ -358,7 +358,7 @@ impl Vm {
             return Ok(BuiltinOutcome::Value(Value::Null));
         };
         match mlower {
-            b"getname" => Ok(BuiltinOutcome::Value(Value::Bytes(cdef.name.clone()))),
+            b"getname" => Ok(BuiltinOutcome::Value(Value::bytes(cdef.name.clone()))),
             b"isinstantiable" => {
                 let concrete = matches!(cdef.kind, ClassKind::Class | ClassKind::FinalClass);
                 let public_ctor = cdef
@@ -494,7 +494,7 @@ impl Vm {
                         {
                             // String keys name parameters.
                             let name = match key {
-                                ArrayKey::Bytes(name) => Some(name.clone()),
+                                ArrayKey::Bytes(name) => Some(name.to_vec()),
                                 ArrayKey::Int(_) => None,
                             };
                             args.push((name, self.heap.clone_deref(v)));
@@ -529,11 +529,11 @@ impl Vm {
         let (target_class, method_name) = {
             let props = &self.heap.object(oid).props;
             let c = match props.get(b"__class".as_slice()) {
-                Some(Value::Bytes(b)) => b.clone(),
+                Some(Value::Bytes(b)) => b.to_vec(),
                 _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
             let m = match props.get(b"__method".as_slice()) {
-                Some(Value::Bytes(b)) => b.clone(),
+                Some(Value::Bytes(b)) => b.to_vec(),
                 _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
             (c, m)
@@ -548,7 +548,7 @@ impl Vm {
             return Ok(BuiltinOutcome::Value(Value::Null));
         };
         match mlower {
-            b"getname" => Ok(BuiltinOutcome::Value(Value::Bytes(mdef.name.clone()))),
+            b"getname" => Ok(BuiltinOutcome::Value(Value::bytes(mdef.name.clone()))),
             b"ispublic" => Ok(BuiltinOutcome::Value(Value::Bool(
                 mdef.visibility == Visibility::Public,
             ))),
@@ -691,7 +691,7 @@ impl Vm {
             return Ok(BuiltinOutcome::Value(Value::Null));
         };
         let value = match mlower {
-            b"getname" => Value::Bytes(param.name),
+            b"getname" => Value::bytes(param.name),
             b"hastype" => Value::Bool(param.type_hint.is_some()),
             b"gettype" => param
                 .type_hint
@@ -745,11 +745,11 @@ impl Vm {
         let (target_class, prop_name) = {
             let props = &self.heap.object(oid).props;
             let c = match props.get(b"__class".as_slice()) {
-                Some(Value::Bytes(b)) => b.clone(),
+                Some(Value::Bytes(b)) => b.to_vec(),
                 _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
             let p = match props.get(b"__prop".as_slice()) {
-                Some(Value::Bytes(b)) => b.clone(),
+                Some(Value::Bytes(b)) => b.to_vec(),
                 _ => return Ok(BuiltinOutcome::Value(Value::Null)),
             };
             (c, p)
@@ -759,7 +759,7 @@ impl Vm {
             return Ok(BuiltinOutcome::Value(Value::Null));
         };
         let value = match mlower {
-            b"getname" => Value::Bytes(pdef.name.clone()),
+            b"getname" => Value::bytes(pdef.name.clone()),
             b"hastype" => Value::Bool(pdef.type_hint.is_some()),
             b"gettype" => pdef
                 .type_hint
@@ -847,7 +847,7 @@ impl Vm {
             b"getname" | b"__tostring" => props
                 .get(b"__name".as_slice())
                 .cloned()
-                .unwrap_or_else(|| Value::Bytes(Vec::new())),
+                .unwrap_or_else(|| Value::bytes(Vec::new())),
             b"isbuiltin" => props
                 .get(b"__builtin".as_slice())
                 .cloned()
@@ -909,7 +909,7 @@ impl Vm {
                 let mut vals = Vec::with_capacity(entries.len());
                 for (key, v) in entries.raw_entries().iter().flatten() {
                     let name = match key {
-                        ArrayKey::Bytes(name) => Some(name.clone()),
+                        ArrayKey::Bytes(name) => Some(name.to_vec()),
                         ArrayKey::Int(_) => None,
                     };
                     vals.push((name, self.heap.clone_deref(v)));
@@ -943,15 +943,15 @@ impl Vm {
                 let mut base = &path[start.map_or(0, |i| i + 1)..end];
                 if spec.args.len() > 1 {
                     let suffix = self.arg_bytes(spec, frames, 1);
-                    if let Some(stem) = base.strip_suffix(suffix.as_slice())
+                    if let Some(stem) = base.strip_suffix(suffix.as_ref())
                         && !stem.is_empty()
                     {
                         base = stem;
                     }
                 }
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(base.to_vec()))))
+                Ok(Some(BuiltinOutcome::Value(Value::bytes(base.to_vec()))))
             }
-            b"sys_get_temp_dir" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
+            b"sys_get_temp_dir" => Ok(Some(BuiltinOutcome::Value(Value::bytes(
                 std::env::temp_dir()
                     .to_string_lossy()
                     .into_owned()
@@ -961,14 +961,14 @@ impl Vm {
             // --- String Functions ---
             b"strtolower" => {
                 let s = self.arg_bytes(spec, frames, 0);
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(
-                    s.into_iter().map(|b| b.to_ascii_lowercase()).collect(),
+                Ok(Some(BuiltinOutcome::Value(Value::bytes(
+                    s.iter().map(u8::to_ascii_lowercase).collect::<Vec<_>>(),
                 ))))
             }
             b"strtoupper" => {
                 let s = self.arg_bytes(spec, frames, 0);
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(
-                    s.into_iter().map(|b| b.to_ascii_uppercase()).collect(),
+                Ok(Some(BuiltinOutcome::Value(Value::bytes(
+                    s.iter().map(u8::to_ascii_uppercase).collect::<Vec<_>>(),
                 ))))
             }
             b"str_ends_with" => {
@@ -1007,7 +1007,7 @@ impl Vm {
                     .first()
                     .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
                 let res = match &v {
-                    Value::Object(oid) => Value::Bytes(self.heap.object(*oid).class_name.clone()),
+                    Value::Object(oid) => Value::bytes(self.heap.object(*oid).class_name.clone()),
                     _ => Value::Bool(false),
                 };
                 self.heap.release_value(&v);
@@ -1082,7 +1082,7 @@ impl Vm {
                         Value::Ref(_) => unreachable!(),
                     }
                 });
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(
+                Ok(Some(BuiltinOutcome::Value(Value::bytes(
                     ty.as_bytes().to_vec(),
                 ))))
             }
@@ -1098,7 +1098,7 @@ impl Vm {
                 self.constants
                     .get(b"PHP_SAPI".as_slice())
                     .cloned()
-                    .unwrap_or_else(|| Value::Bytes(b"cli".to_vec())),
+                    .unwrap_or_else(|| Value::bytes(b"cli".to_vec())),
             ))),
             b"extension_loaded" => {
                 let ext = self.arg_string(spec, frames, 0).to_ascii_lowercase();
@@ -1109,7 +1109,7 @@ impl Vm {
             b"get_loaded_extensions" => {
                 let mut arr = PhpArray::new();
                 for name in crate::phpinfo::extension_names() {
-                    arr.push(Value::Bytes(name.as_bytes().to_vec()));
+                    arr.push(Value::bytes(name.as_bytes().to_vec()));
                 }
                 Ok(Some(BuiltinOutcome::Value(Value::Array(
                     self.heap.alloc_array(arr),
@@ -1171,13 +1171,13 @@ impl Vm {
             b"headers_list" => {
                 let mut arr = PhpArray::new();
                 for (k, v) in &self.http.headers {
-                    arr.push(Value::Bytes(format!("{k}: {v}").into_bytes()));
+                    arr.push(Value::bytes(format!("{k}: {v}").into_bytes()));
                 }
                 Ok(Some(BuiltinOutcome::Value(Value::Array(
                     self.heap.alloc_array(arr),
                 ))))
             }
-            b"zend_version" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
+            b"zend_version" => Ok(Some(BuiltinOutcome::Value(Value::bytes(
                 format!("cuaphp-{}", env!("CARGO_PKG_VERSION")).into_bytes(),
             )))),
             b"getcwd" => {
@@ -1185,7 +1185,7 @@ impl Vm {
                     .unwrap_or_else(|_| PathBuf::from("."))
                     .to_string_lossy()
                     .into_owned();
-                Ok(Some(BuiltinOutcome::Value(Value::Bytes(cwd.into_bytes()))))
+                Ok(Some(BuiltinOutcome::Value(Value::bytes(cwd.into_bytes()))))
             }
             _ => Ok(None),
         }
@@ -1408,11 +1408,22 @@ impl Vm {
         Ok(cookie)
     }
 
-    fn arg_bytes(&self, spec: &CallSpec, frames: &[CallFrame], idx: usize) -> Vec<u8> {
-        spec.args
-            .get(idx)
-            .map(|a| frames.last().unwrap().regs[a.reg.0 as usize].to_echo_bytes(&self.heap))
-            .unwrap_or_default()
+    fn arg_bytes<'a>(
+        &'a self,
+        spec: &CallSpec,
+        frames: &'a [CallFrame],
+        idx: usize,
+    ) -> std::borrow::Cow<'a, [u8]> {
+        let Some(a) = spec.args.get(idx) else {
+            return std::borrow::Cow::Borrowed(b"");
+        };
+        let v = self
+            .heap
+            .deref_value(&frames.last().unwrap().regs[a.reg.0 as usize]);
+        match v {
+            Value::Bytes(b) => std::borrow::Cow::Borrowed(b.as_slice()),
+            other => std::borrow::Cow::Owned(other.to_echo_bytes(&self.heap)),
+        }
     }
 
     fn arg_string(&self, spec: &CallSpec, frames: &[CallFrame], idx: usize) -> String {

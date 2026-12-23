@@ -61,7 +61,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
         own.sort_by(|a, b| a.0.cmp(&b.0));
         for (name, v) in own {
             let v = vm.heap.clone_deref(&v);
-            out.insert(ArrayKey::Bytes(name), v);
+            out.insert(ArrayKey::bytes(name), v);
         }
         Ok(array_value(vm, out))
     }),
@@ -131,7 +131,7 @@ fn is_callable(vm: &mut Vm, c: &mut Call) -> NativeResult {
     };
     if c.has(2) {
         let name = match &v {
-            Value::Bytes(b) => b.clone(),
+            Value::Bytes(b) => b.to_vec(),
             Value::Closure(_) => b"Closure::__invoke".to_vec(),
             Value::Object(oid) => [&vm.heap.object(*oid).class_name[..], b"::__invoke"].concat(),
             Value::Array(id) if shape => {
@@ -216,10 +216,10 @@ fn get_object_vars(vm: &mut Vm, c: &mut Call) -> NativeResult {
             None => key.clone(),
         };
         let v = crate::ext_array::keep(vm, v);
-        out.insert(ArrayKey::from_value(&Value::Bytes(name)), v);
+        out.insert(ArrayKey::from_value(&Value::bytes(name)), v);
     }
     for (name, v) in view.into_iter().flatten() {
-        out.insert(ArrayKey::Bytes(name), v);
+        out.insert(ArrayKey::bytes(name), v);
     }
     Ok(array_value(vm, out))
 }
@@ -246,7 +246,7 @@ fn get_class_vars(vm: &mut Vm, c: &mut Call) -> NativeResult {
                 Value::Undefined => continue,
                 v => v,
             };
-            out.insert(ArrayKey::Bytes(p.name.clone()), v);
+            out.insert(ArrayKey::bytes(p.name.clone()), v);
         }
     }
     Ok(array_value(vm, out))
@@ -396,7 +396,7 @@ fn relatives(vm: &mut Vm, c: &mut Call, what: Relation) -> NativeResult {
     }
     let mut out = PhpArray::new();
     for name in found {
-        out.insert(ArrayKey::Bytes(name.clone()), string(name));
+        out.insert(ArrayKey::bytes(name.clone()), string(name));
     }
     Ok(array_value(vm, out))
 }

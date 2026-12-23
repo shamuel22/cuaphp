@@ -70,7 +70,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
             return Ok(Value::Bool(false));
         }
         Ok(match vm.caps.entry(Path::new(&p), false).and_then(fs::read_link) {
-            Ok(to) => Value::Bytes(to.into_os_string().into_vec()),
+            Ok(to) => Value::bytes(to.into_os_string().into_vec()),
             Err(e) => {
                 c.warn(vm, describe(&e));
                 Value::Bool(false)
@@ -421,7 +421,7 @@ fn glob(vm: &mut Vm, c: &mut Call) -> NativeResult {
             if flags & MARK != 0 && Path::new(std::ffi::OsStr::from_bytes(&path)).is_dir() {
                 path.push(b'/');
             }
-            out.push(Value::Bytes(path));
+            out.push(Value::bytes(path));
         }
     }
     if !found_any && flags & NOCHECK != 0 {
@@ -484,7 +484,7 @@ fn pathinfo(vm: &mut Vm, c: &mut Call) -> NativeResult {
         out.insert(ArrayKey::Bytes(name.into()), v);
     };
     if flags & 1 != 0 && !path.is_empty() {
-        let dir = c.invoke(vm, &string("dirname"), vec![Value::Bytes(path)])?;
+        let dir = c.invoke(vm, &string("dirname"), vec![Value::bytes(path)])?;
         add("dirname", dir);
     }
     if flags & 2 != 0 {
@@ -601,6 +601,6 @@ fn fputcsv(vm: &mut Vm, c: &mut Call) -> NativeResult {
     }
     line.extend_from_slice(if c.has(5) { c.bytes(5) } else { b"\n" });
     vm.heap.retain_value(&c.args[0]);
-    let args = vec![c.args[0].clone(), Value::Bytes(line)];
+    let args = vec![c.args[0].clone(), Value::bytes(line)];
     c.invoke(vm, &string("fwrite"), args)
 }

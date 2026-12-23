@@ -14,7 +14,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
     ("quoted_printable_decode(string $string)", |_, c| Ok(string(from_quoted_printable(c.bytes(0))))),
     ("convert_uuencode(string $string)", |_, c| Ok(string(uuencode(c.bytes(0))))),
     ("convert_uudecode(string $string)", |vm, c| match uudecode(c.bytes(0)) {
-        Some(out) => Ok(Value::Bytes(out)),
+        Some(out) => Ok(Value::bytes(out)),
         None => {
             c.warn(vm, "Argument #1 ($data) is not a valid uuencoded string");
             Ok(Value::Bool(false))
@@ -226,7 +226,7 @@ fn pack(vm: &mut Vm, c: &mut Call) -> NativeResult {
         let n = c.args.len() - next;
         c.warn(vm, format!("{n} arguments unused"));
     }
-    Ok(Value::Bytes(out))
+    Ok(Value::bytes(out))
 }
 
 fn unpack(vm: &mut Vm, c: &mut Call) -> NativeResult {
@@ -342,7 +342,7 @@ fn unpack(vm: &mut Vm, c: &mut Call) -> NativeResult {
                     } else if repeat == -2 {
                         hex.truncate(1);
                     }
-                    Value::Bytes(hex)
+                    Value::bytes(hex)
                 }
                 _ => {
                     let (_, little, signed, float) = number_layout(code).expect("checked above");
@@ -367,10 +367,10 @@ fn unpack(vm: &mut Vm, c: &mut Call) -> NativeResult {
                 single || matches!(code, b'a' | b'A' | b'Z' | b'h' | b'H'),
             ) {
                 (true, _) => ArrayKey::Int(n),
-                (false, true) => ArrayKey::from_value(&Value::Bytes(name.clone())),
+                (false, true) => ArrayKey::from_value(&Value::bytes(name.clone())),
                 (false, false) => {
                     let name = [&name[..], n.to_string().as_bytes()].concat();
-                    ArrayKey::from_value(&Value::Bytes(name))
+                    ArrayKey::from_value(&Value::bytes(name))
                 }
             };
             out.insert(key, v);

@@ -233,7 +233,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
             let ch = u32::try_from(c.int(0, 0)).ok().and_then(char::from_u32);
             let mut out = Vec::new();
             Ok(match ch {
-                Some(ch) if e.write(ch as u32, &mut out) => Value::Bytes(out),
+                Some(ch) if e.write(ch as u32, &mut out) => Value::bytes(out),
                 _ => Value::Bool(false),
             })
         },
@@ -561,7 +561,7 @@ fn encode_text(vm: &Vm, e: Encoding, text: &[u32]) -> Vec<u8> {
 }
 
 fn encoded(vm: &Vm, e: Encoding, text: &[u32]) -> Value {
-    Value::Bytes(encode_text(vm, e, text))
+    Value::bytes(encode_text(vm, e, text))
 }
 
 fn substitute_character(vm: &mut Vm, c: &mut Call) -> NativeResult {
@@ -1243,7 +1243,7 @@ fn convert_value(
         Ok(Some(encode_text(vm, to, &read)))
     };
     match vm.heap.deref_value(value).clone() {
-        Value::Bytes(b) => Ok(text(vm, c, &b)?.map(Value::Bytes)),
+        Value::Bytes(b) => Ok(text(vm, c, &b)?.map(Value::bytes)),
         Value::Array(id) => {
             if path.contains(&id) {
                 c.warn(vm, "Cannot convert recursively referenced values");
@@ -1263,7 +1263,7 @@ fn convert_value(
             for (key, v) in entries {
                 let key = match key {
                     ArrayKey::Bytes(b) => match text(vm, c, &b)? {
-                        Some(b) => ArrayKey::from_value(&Value::Bytes(b)),
+                        Some(b) => ArrayKey::from_value(&Value::bytes(b)),
                         None => ArrayKey::Bytes(b),
                     },
                     key => key,

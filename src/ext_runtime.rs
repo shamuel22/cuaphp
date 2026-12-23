@@ -549,7 +549,7 @@ fn same_callback(vm: &Vm, a: &Value, b: &Value) -> bool {
 fn declared(vm: &mut Vm, wanted: fn(ClassKind) -> bool) -> Value {
     let mut out = PhpArray::new();
     for name in vm.declared_names(wanted) {
-        out.push(Value::Bytes(name));
+        out.push(Value::bytes(name));
     }
     array_value(vm, out)
 }
@@ -626,7 +626,7 @@ fn getopt(vm: &mut Vm, c: &mut Call) -> NativeResult {
     }
     let mut out = PhpArray::new();
     for (name, v) in found {
-        let key = ArrayKey::from_value(&Value::Bytes(name));
+        let key = ArrayKey::from_value(&Value::bytes(name));
         match out.get(&key).cloned() {
             None => {
                 out.insert(key, v);

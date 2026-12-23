@@ -736,6 +736,7 @@ impl Vm {
             func: FuncId(0),
         };
         self.units.push(Arc::new(program));
+        self.const_strings.push(Vec::new());
         self.load_preloaded_units();
         let registers = self.chunk(main).register_count.max(1) as usize;
         let mut frame = CallFrame::new(main, vec![Value::Undefined; registers]);
@@ -750,7 +751,7 @@ impl Vm {
         }
         let mut argv = PhpArray::new();
         for a in &self.cli_args {
-            argv.push(Value::Bytes(a.as_bytes().to_vec()));
+            argv.push(Value::bytes(a.as_bytes()));
         }
         let argc = Value::Int(self.cli_args.len() as i64);
         let argv = Value::Array(self.heap.alloc_array(argv));
@@ -911,6 +912,7 @@ impl Vm {
             last_pcre_error: self.last_pcre_error,
             fn_statics: self.fn_statics.clone(),
             const_arrays: self.const_arrays.clone(),
+            const_strings: self.const_strings.clone(),
             included_files: self.included_files.clone(),
             included_order: self.included_order.clone(),
             ini: self.ini.clone(),
@@ -1017,6 +1019,7 @@ impl Vm {
         if let Some((p, base)) = &mut self.preloaded {
             *base = self.units.len();
             self.units.extend(p.units.iter().cloned());
+            self.const_strings.resize(self.units.len(), Vec::new());
         }
     }
 

@@ -6,8 +6,8 @@ use crate::vm::Vm;
 
 #[rustfmt::skip]
 pub(crate) const FUNCTIONS: &[NativeDecl] = &[
-    ("sprintf(string $format, mixed ...$values)", |vm, c| Ok(Value::Bytes(rest(vm, c, 0)?))),
-    ("vsprintf(string $format, array $values)", |vm, c| Ok(Value::Bytes(listed(vm, c, 0)?))),
+    ("sprintf(string $format, mixed ...$values)", |vm, c| Ok(Value::bytes(rest(vm, c, 0)?))),
+    ("vsprintf(string $format, array $values)", |vm, c| Ok(Value::bytes(listed(vm, c, 0)?))),
     ("printf(string $format, mixed ...$values)", |vm, c| {
         let out = rest(vm, c, 0)?;
         c.write(vm, &out)?;
@@ -33,8 +33,8 @@ fn put(vm: &mut Vm, c: &mut Call, out: Vec<u8>) -> NativeResult {
     vm.heap.retain_value(&c.args[0]);
     let written = c.invoke(
         vm,
-        &Value::Bytes(b"fwrite".to_vec()),
-        vec![c.args[0].clone(), Value::Bytes(out)],
+        &Value::bytes(b"fwrite".to_vec()),
+        vec![c.args[0].clone(), Value::bytes(out)],
     )?;
     Ok(if matches!(written, Value::Bool(false)) {
         written

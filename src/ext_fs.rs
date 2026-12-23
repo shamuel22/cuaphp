@@ -314,7 +314,7 @@ fn file_get_contents(vm: &mut Vm, c: &mut Call) -> NativeResult {
         return Ok(Value::Bool(false));
     }
     match read_all(vm, c, &mut s, limit)? {
-        Ok(b) => Ok(Value::Bytes(b)),
+        Ok(b) => Ok(Value::bytes(b)),
         Err(e) => {
             let msg = format!("read of {READ_CHUNK} bytes failed with {}", describe(&e));
             c.warn(vm, msg);
@@ -564,12 +564,12 @@ fn stream_get_line(vm: &mut Vm, c: &mut Call) -> NativeResult {
                 if let Some(i) = found.map(|i| from + i).filter(|i| *i <= max) {
                     let line = s.take(i);
                     s.take(end.len());
-                    return Ok(Value::Bytes(line));
+                    return Ok(Value::bytes(line));
                 }
             }
             scanned = window.len();
             if scanned >= max {
-                return Ok(Value::Bytes(s.take(max)));
+                return Ok(Value::bytes(s.take(max)));
             }
             vm.reserve_memory(c.frames, scanned)?;
             if !matches!(s.fill(), Ok(true)) {
@@ -578,7 +578,7 @@ fn stream_get_line(vm: &mut Vm, c: &mut Call) -> NativeResult {
                 return Ok(if done {
                     Value::Bool(false)
                 } else {
-                    Value::Bytes(rest)
+                    Value::bytes(rest)
                 });
             }
         }
@@ -697,7 +697,7 @@ fn fread(vm: &mut Vm, c: &mut Call) -> NativeResult {
         if !s.readable {
             return not_readable(vm, c);
         }
-        Ok(read_all(vm, c, s, Some(len as usize))?.map_or(Value::Bool(false), Value::Bytes))
+        Ok(read_all(vm, c, s, Some(len as usize))?.map_or(Value::Bool(false), Value::bytes))
     })
 }
 
@@ -708,7 +708,7 @@ fn stream_get_contents(vm: &mut Vm, c: &mut Call) -> NativeResult {
         if offset >= 0 && s.seek(SeekFrom::Start(offset as u64)).is_err() {
             return Ok(Value::Bool(false));
         }
-        Ok(read_all(vm, c, s, limit)?.map_or(Value::Bool(false), Value::Bytes))
+        Ok(read_all(vm, c, s, limit)?.map_or(Value::Bool(false), Value::bytes))
     })
 }
 
@@ -729,7 +729,7 @@ fn fgets(vm: &mut Vm, c: &mut Call) -> NativeResult {
         Ok(if line.is_empty() && max > 0 {
             Value::Bool(false)
         } else {
-            Value::Bytes(line)
+            Value::bytes(line)
         })
     })
 }
@@ -763,7 +763,7 @@ fn fgetc(vm: &mut Vm, c: &mut Call) -> NativeResult {
         if s.available() == 0 && !matches!(s.fill(), Ok(true)) {
             return Ok(Value::Bool(false));
         }
-        Ok(Value::Bytes(s.take(1)))
+        Ok(Value::bytes(s.take(1)))
     })
 }
 
@@ -1118,7 +1118,7 @@ fn scandir(vm: &mut Vm, c: &mut Call) -> NativeResult {
             }
             let mut out = PhpArray::new();
             for n in names {
-                out.push(Value::Bytes(n));
+                out.push(Value::bytes(n));
             }
             Ok(array_value(vm, out))
         }

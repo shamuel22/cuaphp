@@ -1,7 +1,185 @@
+use std::borrow::Borrow;
 use std::cmp::Ordering;
+use std::fmt;
+use std::ops::Deref;
+use std::rc::Rc;
 
 use crate::bytecode::TypeHint;
 use crate::heap::{ArrayId, ClosureId, GeneratorId, Heap, ObjectId, RefId, WeakRefId};
+
+thread_local! {
+    static EMPTY_STR: Rc<Vec<u8>> = Rc::new(Vec::new());
+    static SINGLE_BYTES: [Rc<Vec<u8>>; 256] = std::array::from_fn(|b| Rc::new(vec![b as u8]));
+}
+
+/// Reference-counted, copy-on-write PHP byte string.
+///
+/// Cloning increments an `Rc` count in O(1) without allocating or copying bytes. In-place
+/// mutation (`ConcatVar`, string offset writes) calls [`Self::make_mut`], mutating uniquely
+/// owned buffers in place and copying shared ones only after checking memory budgets.
+#[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct PhpStr(Rc<Vec<u8>>);
+
+impl PhpStr {
+    #[inline]
+    pub fn empty() -> Self {
+        EMPTY_STR.with(|e| Self(Rc::clone(e)))
+    }
+
+    #[inline]
+    pub fn from_byte(b: u8) -> Self {
+        SINGLE_BYTES.with(|t| Self(Rc::clone(&t[b as usize])))
+    }
+
+    #[inline]
+    pub fn new(bytes: Vec<u8>) -> Self {
+        if bytes.is_empty() && bytes.capacity() == 0 {
+            Self::empty()
+        } else {
+            Self(Rc::new(bytes))
+        }
+    }
+
+    #[inline]
+    pub fn from_slice(bytes: &[u8]) -> Self {
+        match bytes {
+            [] => Self::empty(),
+            &[b] => Self::from_byte(b),
+            _ => Self(Rc::new(bytes.to_vec())),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    #[inline]
+    pub fn is_shared(&self) -> bool {
+        Rc::strong_count(&self.0) > 1
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    #[inline]
+    pub fn make_mut(&mut self) -> &mut Vec<u8> {
+        Rc::make_mut(&mut self.0)
+    }
+
+    #[inline]
+    pub fn into_vec(self) -> Vec<u8> {
+        Rc::try_unwrap(self.0).unwrap_or_else(|rc| (*rc).clone())
+    }
+}
+
+impl Default for PhpStr {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl fmt::Debug for PhpStr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
+}
+
+impl Deref for PhpStr {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for PhpStr {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl Borrow<[u8]> for PhpStr {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for PhpStr {
+    #[inline]
+    fn from(v: Vec<u8>) -> Self {
+        Self::new(v)
+    }
+}
+
+impl From<String> for PhpStr {
+    #[inline]
+    fn from(s: String) -> Self {
+        Self::new(s.into_bytes())
+    }
+}
+
+impl From<&[u8]> for PhpStr {
+    #[inline]
+    fn from(s: &[u8]) -> Self {
+        Self::from_slice(s)
+    }
+}
+
+impl From<&str> for PhpStr {
+    #[inline]
+    fn from(s: &str) -> Self {
+        Self::from_slice(s.as_bytes())
+    }
+}
+
+impl<const N: usize> From<&[u8; N]> for PhpStr {
+    #[inline]
+    fn from(s: &[u8; N]) -> Self {
+        Self::from_slice(s)
+    }
+}
+
+impl PartialEq<[u8]> for PhpStr {
+    #[inline]
+    fn eq(&self, other: &[u8]) -> bool {
+        self.0.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for PhpStr {
+    #[inline]
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.0.as_slice() == *other
+    }
+}
+
+impl<const N: usize> PartialEq<[u8; N]> for PhpStr {
+    #[inline]
+    fn eq(&self, other: &[u8; N]) -> bool {
+        self.0.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<&[u8; N]> for PhpStr {
+    #[inline]
+    fn eq(&self, other: &&[u8; N]) -> bool {
+        self.0.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<Vec<u8>> for PhpStr {
+    #[inline]
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.0.as_slice() == other.as_slice()
+    }
+}
 
 /// Core PHP runtime value representation.
 #[derive(Debug, Clone, PartialEq)]
@@ -11,7 +189,7 @@ pub enum Value {
     Bool(bool),
     Int(i64),
     Float(f64),
-    Bytes(Vec<u8>),
+    Bytes(PhpStr),
     Array(ArrayId),
     Ref(RefId),
     Closure(ClosureId),
@@ -29,6 +207,11 @@ pub enum ValueError {
 }
 
 impl Value {
+    #[inline]
+    pub fn bytes(s: impl Into<PhpStr>) -> Self {
+        Self::Bytes(s.into())
+    }
+
     /// Whether this value owns a reference count on a heap slot.
     pub fn is_heap_handle(&self) -> bool {
         !matches!(
@@ -113,7 +296,7 @@ impl Value {
             Self::Bool(false) => Vec::new(),
             Self::Int(n) => n.to_string().into_bytes(),
             Self::Float(f) => format_php_float(*f).into_bytes(),
-            Self::Bytes(b) => b.clone(),
+            Self::Bytes(b) => b.to_vec(),
             Self::Array(_) => b"Array".to_vec(),
             Self::Closure(_) => b"Closure".to_vec(),
             Self::Object(id) => heap.object(*id).class_name.clone(),
@@ -258,7 +441,7 @@ impl Value {
     pub fn php_concat(&self, rhs: &Self, heap: &Heap) -> Self {
         let mut out = self.to_echo_bytes(heap);
         out.extend_from_slice(&rhs.to_echo_bytes(heap));
-        Self::Bytes(out)
+        Self::Bytes(PhpStr::new(out))
     }
 
     pub fn php_identical(&self, rhs: &Self, heap: &Heap) -> bool {
@@ -854,7 +1037,7 @@ pub fn check_or_coerce_type(
             Value::Bytes(b) => Some(Value::Bytes(b.clone())),
             _ if strict => None,
             Value::Int(_) | Value::Float(_) | Value::Bool(_) => {
-                Some(Value::Bytes(inner.to_echo_bytes(heap)))
+                Some(Value::bytes(inner.to_echo_bytes(heap)))
             }
             _ => None,
         },
