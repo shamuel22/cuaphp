@@ -413,8 +413,14 @@ fn error_log(vm: &mut Vm, c: &mut Call) -> NativeResult {
     Ok(Value::Bool(c.host.write_stderr(&msg).is_ok()))
 }
 
-fn memory_get_usage(vm: &mut Vm, _: &mut Call) -> NativeResult {
-    Ok(Value::Int(vm.meter.memory_used() as i64))
+fn memory_get_usage(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let used = vm.meter.memory_used();
+    let reported = if c.boolean(0, false) {
+        used
+    } else {
+        used.saturating_sub(vm.internal_cache_bytes())
+    };
+    Ok(Value::Int(reported as i64))
 }
 
 fn memory_get_peak_usage(vm: &mut Vm, _: &mut Call) -> NativeResult {

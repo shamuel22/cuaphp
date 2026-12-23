@@ -182,11 +182,11 @@ impl Vm {
                 _ => return false,
             },
             FastBuiltin::Ord => match peek {
-                Value::Bytes(b) => Value::Int(i64::from(b.first().copied().unwrap_or(0))),
+                Value::Bytes(b) if b.len() == 1 => Value::Int(i64::from(b[0])),
                 _ => return false,
             },
             FastBuiltin::Chr => match peek {
-                Value::Int(n) => Value::Bytes(PhpStr::from_byte((n & 0xff) as u8)),
+                Value::Int(n) if (0..=255).contains(n) => Value::Bytes(PhpStr::from_byte(*n as u8)),
                 _ => return false,
             },
             FastBuiltin::IsNull => Value::Bool(matches!(peek, Value::Null)),

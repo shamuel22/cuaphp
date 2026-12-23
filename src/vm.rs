@@ -6430,6 +6430,34 @@ impl Vm {
         }
     }
 
+    /// Bytes held in internal VM caches and reusable freelists (excluded from
+    /// `memory_get_usage(false)`, included in `memory_get_usage(true)` and `memory_limit`).
+    pub(crate) fn internal_cache_bytes(&self) -> usize {
+        let mut bytes = self.free_reg_vecs.capacity() * std::mem::size_of::<Vec<Value>>();
+        for v in &self.free_reg_vecs {
+            bytes += v.capacity() * std::mem::size_of::<Value>();
+        }
+        bytes += self.const_strings.capacity() * std::mem::size_of::<Vec<Option<PhpStr>>>();
+        for table in &self.const_strings {
+            bytes += table.capacity() * std::mem::size_of::<Option<PhpStr>>();
+            for entry in table.iter().flatten() {
+                if entry.len() > 1 {
+                    // `RcInner<Vec<u8>>` header (two `usize` refcounts + `Vec<u8>`) plus buffer.
+                    bytes += 2 * std::mem::size_of::<usize>()
+                        + std::mem::size_of::<Vec<u8>>()
+                        + entry.capacity();
+                }
+            }
+        }
+        bytes += self.prop_ic.capacity() * std::mem::size_of::<PropIcEntry>();
+        bytes += self.method_ic.capacity() * std::mem::size_of::<MethodIcEntry>();
+        bytes += self.static_ic.capacity() * std::mem::size_of::<StaticIcEntry>();
+        bytes += self.call_ic.capacity() * std::mem::size_of::<CallIcEntry>();
+        bytes += self.new_ic.capacity() * std::mem::size_of::<NewIcEntry>();
+        bytes += self.instof_ic.capacity() * std::mem::size_of::<InstOfIcEntry>();
+        bytes
+    }
+
     /// Release all heap handles in `regs` and return the buffer to the bounded pool if small.
     #[inline]
     pub(crate) fn recycle_reg_vec(&mut self, mut regs: Vec<Value>) {
