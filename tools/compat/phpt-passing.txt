@@ -55,6 +55,7 @@ Zend/tests/array_hash_zero.phpt
 Zend/tests/array_literal_next_element_error.phpt
 Zend/tests/array_multisort_exception.phpt
 Zend/tests/array_self_add_globals.phpt
+Zend/tests/array_splice_empty_ht_iter_removal.phpt
 Zend/tests/array_unpack/basic.phpt
 Zend/tests/array_unpack/gh19303.phpt
 Zend/tests/array_unpack/ref1.phpt
@@ -946,6 +947,9 @@ Zend/tests/foreach/foreach_011.phpt
 Zend/tests/foreach/foreach_012.phpt
 Zend/tests/foreach/foreach_013.phpt
 Zend/tests/foreach/foreach_014.phpt
+Zend/tests/foreach/foreach_015.phpt
+Zend/tests/foreach/foreach_016.phpt
+Zend/tests/foreach/foreach_017.phpt
 Zend/tests/foreach/foreach_by_ref_repacking_insert.phpt
 Zend/tests/foreach/foreach_by_ref_to_property.phpt
 Zend/tests/foreach/foreach_empty_loop_leak.phpt
@@ -1038,6 +1042,7 @@ Zend/tests/gc/gc_031.phpt
 Zend/tests/gc/gc_032.phpt
 Zend/tests/gc/gc_034.phpt
 Zend/tests/gc/gc_036.phpt
+Zend/tests/gc/gc_038.phpt
 Zend/tests/gc/gc_041.phpt
 Zend/tests/gc/gc_042.phpt
 Zend/tests/gc/gc_044.phpt
@@ -1842,17 +1847,15 @@ Zend/tests/oom_array_pad_006.phpt
 Zend/tests/oom_array_pad_007.phpt
 Zend/tests/oom_array_pad_008.phpt
 Zend/tests/oom_call_function.phpt
-Zend/tests/oom_call_function_002.phpt
-Zend/tests/oom_debug_backtrace.phpt
-Zend/tests/oom_debug_backtrace_args.phpt
 Zend/tests/oom_debug_backtrace_named_args.phpt
-Zend/tests/oom_exception_trace.phpt
 Zend/tests/oom_interrupt_unfinished_call_frame.phpt
+Zend/tests/oom_json_decode_001.phpt
 Zend/tests/oom_json_decode_002.phpt
 Zend/tests/oom_json_decode_003.phpt
 Zend/tests/oom_json_decode_004.phpt
 Zend/tests/oom_json_decode_005.phpt
 Zend/tests/oom_json_decode_006.phpt
+Zend/tests/oom_json_decode_007.phpt
 Zend/tests/oom_pending_at_shutdown.phpt
 Zend/tests/oom_range_001.phpt
 Zend/tests/oom_range_002.phpt
@@ -1861,8 +1864,6 @@ Zend/tests/oom_range_004.phpt
 Zend/tests/oom_soft_limit_exceeded.phpt
 Zend/tests/oom_soft_limit_exceeded_fcall.phpt
 Zend/tests/oom_str_repeat.phpt
-Zend/tests/oom_unserialize_006.phpt
-Zend/tests/oom_unserialize_007.phpt
 Zend/tests/oom_unserialize_013.phpt
 Zend/tests/oom_unserialize_015.phpt
 Zend/tests/optimizer/nan_warning_switch.phpt
@@ -2021,6 +2022,7 @@ Zend/tests/str_offset_001.phpt
 Zend/tests/str_offset_002.phpt
 Zend/tests/str_offset_003.phpt
 Zend/tests/str_offset_004.phpt
+Zend/tests/str_offset_005.phpt
 Zend/tests/str_offset_008.phpt
 Zend/tests/strict_001.phpt
 Zend/tests/string_offset_int_min_max.phpt
@@ -3245,7 +3247,6 @@ ext/json/tests/json_decode_basic.phpt
 ext/json/tests/json_decode_error.phpt
 ext/json/tests/json_decode_exceptions.phpt
 ext/json/tests/json_decode_invalid_utf8.phpt
-ext/json/tests/json_decode_oom_utf8_substitute.phpt
 ext/json/tests/json_encode_basic.phpt
 ext/json/tests/json_encode_basic_utf8.phpt
 ext/json/tests/json_encode_exceptions.phpt
@@ -3379,9 +3380,9 @@ ext/mbstring/tests/mb_substr_variation4.phpt
 ext/mbstring/tests/mb_substr_variation5.phpt
 ext/mbstring/tests/mb_substr_variation6.phpt
 ext/mbstring/tests/mb_substr_variation7.phpt
+ext/mbstring/tests/oom_buf_growth.phpt
 ext/mbstring/tests/oom_mb_convert_case.phpt
 ext/mbstring/tests/oom_mb_convert_encoding.phpt
-ext/mbstring/tests/oom_mb_convert_variables_many.phpt
 ext/mbstring/tests/oom_mb_str_pad.phpt
 ext/mbstring/tests/oom_mb_str_split.phpt
 ext/mbstring/tests/oom_mb_str_split_fixed_width.phpt
@@ -4700,6 +4701,7 @@ ext/standard/tests/array/gh14140.phpt
 ext/standard/tests/array/gh14775.phpt
 ext/standard/tests/array/gh15982.phpt
 ext/standard/tests/array/gh16649/array_splice_normal_destructor.phpt
+ext/standard/tests/array/gh16957.phpt
 ext/standard/tests/array/gh17447.phpt
 ext/standard/tests/array/gh17977.phpt
 ext/standard/tests/array/gh18480.phpt
@@ -4738,8 +4740,6 @@ ext/standard/tests/array/negative_index.phpt
 ext/standard/tests/array/negative_index_empty_array.phpt
 ext/standard/tests/array/next_basic.phpt
 ext/standard/tests/array/next_variation2.phpt
-ext/standard/tests/array/oom_array_chunk.phpt
-ext/standard/tests/array/oom_array_map_zip.phpt
 ext/standard/tests/array/packed_001.phpt
 ext/standard/tests/array/prev_basic.phpt
 ext/standard/tests/array/prev_variation2.phpt
@@ -5866,6 +5866,7 @@ ext/standard/tests/strings/dirname_multi.phpt
 ext/standard/tests/strings/dirname_variation.phpt
 ext/standard/tests/strings/explode.phpt
 ext/standard/tests/strings/explode1.phpt
+ext/standard/tests/strings/explode_bug.phpt
 ext/standard/tests/strings/explode_variation4.phpt
 ext/standard/tests/strings/explode_variation5.phpt
 ext/standard/tests/strings/explode_variation6.phpt
@@ -6253,7 +6254,6 @@ ext/standard/tests/strings/wordwrap.phpt
 ext/standard/tests/strings/wordwrap_basic.phpt
 ext/standard/tests/strings/wordwrap_memory_limit_002.phpt
 ext/standard/tests/strings/wordwrap_memory_limit_003.phpt
-ext/standard/tests/strings/wordwrap_memory_limit_004.phpt
 ext/standard/tests/strings/wordwrap_trailing_break.phpt
 ext/standard/tests/strings/wordwrap_variation5.phpt
 ext/standard/tests/time/001.phpt
@@ -6583,6 +6583,7 @@ tests/lang/engine_assignExecutionOrder_007.phpt
 tests/lang/engine_assignExecutionOrder_008.phpt
 tests/lang/engine_assignExecutionOrder_009.phpt
 tests/lang/error_2_exception_001.phpt
+tests/lang/execution_order.phpt
 tests/lang/foreachLoop.001.phpt
 tests/lang/foreachLoop.002.phpt
 tests/lang/foreachLoop.003.phpt
@@ -6592,7 +6593,9 @@ tests/lang/foreachLoop.009.phpt
 tests/lang/foreachLoop.010.phpt
 tests/lang/foreachLoop.011.phpt
 tests/lang/foreachLoop.012.phpt
+tests/lang/foreachLoop.013.phpt
 tests/lang/foreachLoop.014.phpt
+tests/lang/foreachLoop.015.phpt
 tests/lang/foreachLoop.016.phpt
 tests/lang/foreachLoop.017.phpt
 tests/lang/foreachLoopIterator.001.phpt
