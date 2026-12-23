@@ -10,43 +10,43 @@ use crate::value::{PhpStr, Value};
 /// Generational handle to a copy-on-write PHP ordered array on the VM heap.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ArrayId {
-    pub index: usize,
-    pub generation: u64,
+    pub index: u32,
+    pub generation: u32,
 }
 
 /// Generational handle to a shared mutable PHP reference cell (`&`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RefId {
-    pub index: usize,
-    pub generation: u64,
+    pub index: u32,
+    pub generation: u32,
 }
 
 /// Generational handle to a closure instance with captured variables.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClosureId {
-    pub index: usize,
-    pub generation: u64,
+    pub index: u32,
+    pub generation: u32,
 }
 
 /// Generational handle to a PHP object instance (reference-identity semantics).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ObjectId {
-    pub index: usize,
-    pub generation: u64,
+    pub index: u32,
+    pub generation: u32,
 }
 
 /// Generational handle to a PHP generator instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GeneratorId {
-    pub index: usize,
-    pub generation: u64,
+    pub index: u32,
+    pub generation: u32,
 }
 
 /// Generational handle to a `WeakReference` pointing to an `ObjectId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WeakRefId {
-    pub index: usize,
-    pub generation: u64,
+    pub index: u32,
+    pub generation: u32,
 }
 
 /// Canonical PHP array key (`int` or raw byte string).
@@ -701,7 +701,7 @@ pub struct WeakRefObject {
 
 #[derive(Debug, Clone)]
 struct Slot<T> {
-    generation: u64,
+    generation: u32,
     refcount: usize,
     /// PHP object handle (`#n` in dumps, `spl_object_id()`); 0 for values that are not objects.
     handle: u32,
@@ -722,21 +722,20 @@ pub enum FinalizeEvent {
 #[derive(Debug, Default)]
 pub struct Heap {
     arrays: Vec<Slot<PhpArray>>,
-    free_arrays: Vec<usize>,
+    free_arrays: Vec<u32>,
     refs: Vec<Slot<Value>>,
-    free_refs: Vec<usize>,
+    free_refs: Vec<u32>,
     closures: Vec<Slot<ClosureObject>>,
-    free_closures: Vec<usize>,
+    free_closures: Vec<u32>,
     objects: Vec<Slot<ObjectInstance>>,
-    free_objects: Vec<usize>,
+    free_objects: Vec<u32>,
     generators: Vec<Slot<GeneratorObject>>,
-    free_generators: Vec<usize>,
+    free_generators: Vec<u32>,
     weak_refs: Vec<Slot<WeakRefObject>>,
-    free_weak_refs: Vec<usize>,
+    free_weak_refs: Vec<u32>,
     pending_finalizers: Vec<FinalizeEvent>,
     native_handles: HashMap<ObjectId, NativeHandle>,
     released_natives: Vec<NativeHandle>,
-    next_gen: u64,
     large_copy: bool,
     last_handle: u32,
     free_handles: Vec<u32>,
@@ -750,29 +749,42 @@ pub struct Heap {
 /// Nested containers a comparison descends into before giving up, like PHP's recursion guard.
 const MAX_COMPARE_DEPTH: u32 = 10_000;
 
-/// Store `value` in a free slot, or a new one, with a reference count of one.
-fn place<T>(
-    slots: &mut Vec<Slot<T>>,
-    free: &mut Vec<usize>,
-    generation: u64,
-    handle: u32,
-    value: T,
-) -> usize {
-    let slot = Slot {
-        generation,
-        refcount: 1,
-        handle,
-        value: Some(value),
-    };
+/// Store `value` in a free slot (advancing its per-slot generation), or a new one starting at
+/// generation 1, with a reference count of one. Slots that reach `u32::MAX` are retired instead
+/// of pushed onto `free`, preventing generation wraparound.
+fn place<T>(slots: &mut Vec<Slot<T>>, free: &mut Vec<u32>, handle: u32, value: T) -> (u32, u32) {
     match free.pop() {
         Some(index) => {
-            slots[index] = slot;
-            index
+            let slot = &mut slots[index as usize];
+            let generation = slot
+                .generation
+                .checked_add(1)
+                .expect("retired before u32::MAX");
+            *slot = Slot {
+                generation,
+                refcount: 1,
+                handle,
+                value: Some(value),
+            };
+            (index, generation)
         }
         None => {
-            slots.push(slot);
-            slots.len() - 1
+            let index = u32::try_from(slots.len()).expect("heap arena index exceeds u32::MAX");
+            slots.push(Slot {
+                generation: 1,
+                refcount: 1,
+                handle,
+                value: Some(value),
+            });
+            (index, 1)
         }
+    }
+}
+
+#[inline]
+fn recycle_slot(free: &mut Vec<u32>, index: u32, generation: u32) {
+    if generation < u32::MAX {
+        free.push(index);
     }
 }
 
@@ -818,7 +830,6 @@ impl Heap {
             pending_finalizers: Vec::new(),
             native_handles: HashMap::new(),
             released_natives: Vec::new(),
-            next_gen: self.next_gen,
             large_copy: self.large_copy,
             last_handle: self.last_handle,
             free_handles: self.free_handles.clone(),
@@ -829,16 +840,7 @@ impl Heap {
     }
 
     pub fn new() -> Self {
-        Self {
-            next_gen: 1,
-            ..Self::default()
-        }
-    }
-
-    fn alloc_gen(&mut self) -> u64 {
-        let g = self.next_gen;
-        self.next_gen = self.next_gen.wrapping_add(1).max(1);
-        g
+        Self::default()
     }
 
     /// Next object handle: the most recently freed one first, as in PHP.
@@ -858,10 +860,10 @@ impl Heap {
     /// PHP object handle of an object-like value (0 for everything else).
     pub fn object_handle(&self, val: &Value) -> u32 {
         match self.deref_value(val) {
-            Value::Object(id) => self.objects[id.index].handle,
-            Value::Closure(id) => self.closures[id.index].handle,
-            Value::Generator(id) => self.generators[id.index].handle,
-            Value::WeakRef(id) => self.weak_refs[id.index].handle,
+            Value::Object(id) => self.objects[id.index as usize].handle,
+            Value::Closure(id) => self.closures[id.index as usize].handle,
+            Value::Generator(id) => self.generators[id.index as usize].handle,
+            Value::WeakRef(id) => self.weak_refs[id.index as usize].handle,
             _ => 0,
         }
     }
@@ -980,37 +982,30 @@ impl Heap {
     // --- Arrays ---
 
     pub fn alloc_array(&mut self, array: PhpArray) -> ArrayId {
-        let generation = self.alloc_gen();
-        let index = place(
-            &mut self.arrays,
-            &mut self.free_arrays,
-            generation,
-            0,
-            array,
-        );
+        let (index, generation) = place(&mut self.arrays, &mut self.free_arrays, 0, array);
         ArrayId { index, generation }
     }
 
     pub fn array(&self, id: ArrayId) -> &PhpArray {
-        let slot = &self.arrays[id.index];
+        let slot = &self.arrays[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale ArrayId");
         slot.value.as_ref().expect("live array handle")
     }
 
     pub fn array_mut(&mut self, id: ArrayId) -> &mut PhpArray {
-        let slot = &mut self.arrays[id.index];
+        let slot = &mut self.arrays[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale ArrayId");
         slot.value.as_mut().expect("live array handle")
     }
 
     pub fn array_refcount(&self, id: ArrayId) -> usize {
-        let slot = &self.arrays[id.index];
+        let slot = &self.arrays[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale ArrayId");
         slot.refcount
     }
 
     pub fn retain_array(&mut self, id: ArrayId) {
-        let slot = &mut self.arrays[id.index];
+        let slot = &mut self.arrays[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale ArrayId");
         slot.refcount += 1;
     }
@@ -1027,7 +1022,7 @@ impl Heap {
         self.large_copy |= cloned.entries.len() >= 1024;
         for (_, v) in cloned.entries.iter_mut().flatten() {
             if let Value::Ref(rid) = *v
-                && self.refs[rid.index].refcount <= 1
+                && self.refs[rid.index as usize].refcount <= 1
             {
                 let inner = self.ref_val(rid).clone();
                 self.retain_value(&inner);
@@ -1043,24 +1038,23 @@ impl Heap {
     // --- Reference cells (`&`) ---
 
     pub fn alloc_ref(&mut self, inner: Value) -> RefId {
-        let generation = self.alloc_gen();
-        let index = place(&mut self.refs, &mut self.free_refs, generation, 0, inner);
+        let (index, generation) = place(&mut self.refs, &mut self.free_refs, 0, inner);
         RefId { index, generation }
     }
 
     pub fn ref_val(&self, id: RefId) -> &Value {
-        let slot = &self.refs[id.index];
+        let slot = &self.refs[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.value.as_ref().expect("live ref handle")
     }
 
     pub fn ref_refcount(&self, id: RefId) -> usize {
-        self.refs[id.index].refcount
+        self.refs[id.index as usize].refcount
     }
 
     /// Take the value out of a cell, to be put back with `set_ref_val`.
     pub fn take_ref_val(&mut self, id: RefId) -> Value {
-        let slot = &mut self.refs[id.index];
+        let slot = &mut self.refs[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale heap handle");
         std::mem::replace(
             slot.value.as_mut().expect("live ref handle"),
@@ -1070,7 +1064,7 @@ impl Heap {
 
     pub fn set_ref_val(&mut self, id: RefId, new_val: Value) {
         let old = {
-            let slot = &mut self.refs[id.index];
+            let slot = &mut self.refs[id.index as usize];
             assert_eq!(slot.generation, id.generation, "stale heap handle");
             let cell = slot.value.as_mut().expect("live ref handle");
             std::mem::replace(cell, new_val)
@@ -1079,7 +1073,7 @@ impl Heap {
     }
 
     pub fn retain_ref(&mut self, id: RefId) {
-        let slot = &mut self.refs[id.index];
+        let slot = &mut self.refs[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.refcount += 1;
     }
@@ -1091,26 +1085,20 @@ impl Heap {
     // --- Closures ---
 
     pub fn alloc_closure(&mut self, closure: ClosureObject) -> ClosureId {
-        let generation = self.alloc_gen();
         let handle = self.take_handle();
-        let index = place(
-            &mut self.closures,
-            &mut self.free_closures,
-            generation,
-            handle,
-            closure,
-        );
+        let (index, generation) =
+            place(&mut self.closures, &mut self.free_closures, handle, closure);
         ClosureId { index, generation }
     }
 
     pub fn closure(&self, id: ClosureId) -> &ClosureObject {
-        let slot = &self.closures[id.index];
+        let slot = &self.closures[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.value.as_ref().expect("live closure handle")
     }
 
     pub fn retain_closure(&mut self, id: ClosureId) {
-        let slot = &mut self.closures[id.index];
+        let slot = &mut self.closures[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.refcount += 1;
     }
@@ -1122,38 +1110,31 @@ impl Heap {
     // --- Objects ---
 
     pub fn alloc_object(&mut self, obj: ObjectInstance) -> ObjectId {
-        let generation = self.alloc_gen();
         let handle = self.take_handle();
-        let index = place(
-            &mut self.objects,
-            &mut self.free_objects,
-            generation,
-            handle,
-            obj,
-        );
+        let (index, generation) = place(&mut self.objects, &mut self.free_objects, handle, obj);
         ObjectId { index, generation }
     }
 
     pub fn is_object_live(&self, id: ObjectId) -> bool {
         self.objects
-            .get(id.index)
+            .get(id.index as usize)
             .is_some_and(|s| s.generation == id.generation && s.value.is_some())
     }
 
     pub fn object(&self, id: ObjectId) -> &ObjectInstance {
-        let slot = &self.objects[id.index];
+        let slot = &self.objects[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale ObjectId");
         slot.value.as_ref().expect("live object handle")
     }
 
     pub fn object_mut(&mut self, id: ObjectId) -> &mut ObjectInstance {
-        let slot = &mut self.objects[id.index];
+        let slot = &mut self.objects[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale ObjectId");
         slot.value.as_mut().expect("live object handle")
     }
 
     pub fn object_refcount(&self, id: ObjectId) -> usize {
-        let slot = &self.objects[id.index];
+        let slot = &self.objects[id.index as usize];
         if slot.generation != id.generation || slot.value.is_none() {
             return 0;
         }
@@ -1161,7 +1142,7 @@ impl Heap {
     }
 
     pub fn retain_object(&mut self, id: ObjectId) {
-        let slot = &mut self.objects[id.index];
+        let slot = &mut self.objects[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.refcount += 1;
     }
@@ -1179,7 +1160,13 @@ impl Heap {
             .filter(|(_, s)| s.value.is_some())
             .map(|(index, s)| {
                 let generation = s.generation;
-                (s.handle, ObjectId { index, generation })
+                (
+                    s.handle,
+                    ObjectId {
+                        index: index as u32,
+                        generation,
+                    },
+                )
             })
             .collect();
         ids.sort_unstable_by_key(|(handle, _)| *handle);
@@ -1203,21 +1190,21 @@ impl Heap {
     /// Keep an object whose last reference is gone alive while its `__destruct()` runs.
     pub(crate) fn hold_object(&mut self, id: ObjectId) {
         if self.is_object_live(id) {
-            self.objects[id.index].refcount += 1;
+            self.objects[id.index as usize].refcount += 1;
         }
     }
 
     /// Undo [`Heap::hold_object`] and free the object unless something else refers to it now.
     pub(crate) fn unhold_object(&mut self, id: ObjectId) {
         if self.is_object_live(id) {
-            let slot = &mut self.objects[id.index];
+            let slot = &mut self.objects[id.index as usize];
             slot.refcount = slot.refcount.saturating_sub(1);
             self.free_object_storage(id);
         }
     }
 
     fn free_object_into(&mut self, id: ObjectId, work: &mut Vec<Value>) {
-        let slot = &mut self.objects[id.index];
+        let slot = &mut self.objects[id.index as usize];
         if slot.generation != id.generation || slot.refcount > 0 {
             return;
         }
@@ -1225,7 +1212,8 @@ impl Heap {
             return;
         };
         let handle = slot.handle;
-        self.free_objects.push(id.index);
+        let gen_now = slot.generation;
+        recycle_slot(&mut self.free_objects, id.index, gen_now);
         self.free_handle(handle);
         // WeakReferences need no eager invalidation: `weak_ref_get` checks the target generation.
         self.forget_native(id);
@@ -1235,12 +1223,10 @@ impl Heap {
     // --- Generators ---
 
     pub fn alloc_generator(&mut self, gen_obj: GeneratorObject) -> GeneratorId {
-        let generation = self.alloc_gen();
         let handle = self.take_handle();
-        let index = place(
+        let (index, generation) = place(
             &mut self.generators,
             &mut self.free_generators,
-            generation,
             handle,
             gen_obj,
         );
@@ -1249,24 +1235,24 @@ impl Heap {
 
     pub fn is_generator_live(&self, id: GeneratorId) -> bool {
         self.generators
-            .get(id.index)
+            .get(id.index as usize)
             .is_some_and(|s| s.generation == id.generation && s.value.is_some())
     }
 
     pub fn generator(&self, id: GeneratorId) -> &GeneratorObject {
-        let slot = &self.generators[id.index];
+        let slot = &self.generators[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.value.as_ref().expect("live generator handle")
     }
 
     pub fn generator_mut(&mut self, id: GeneratorId) -> &mut GeneratorObject {
-        let slot = &mut self.generators[id.index];
+        let slot = &mut self.generators[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.value.as_mut().expect("live generator handle")
     }
 
     pub fn retain_generator(&mut self, id: GeneratorId) {
-        let slot = &mut self.generators[id.index];
+        let slot = &mut self.generators[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.refcount += 1;
     }
@@ -1282,7 +1268,7 @@ impl Heap {
     }
 
     fn free_generator_into(&mut self, id: GeneratorId, work: &mut Vec<Value>) {
-        let slot = &mut self.generators[id.index];
+        let slot = &mut self.generators[id.index as usize];
         if slot.generation != id.generation || slot.refcount > 0 {
             return;
         }
@@ -1290,7 +1276,8 @@ impl Heap {
             return;
         };
         let handle = slot.handle;
-        self.free_generators.push(id.index);
+        let gen_now = slot.generation;
+        recycle_slot(&mut self.free_generators, id.index, gen_now);
         self.free_handle(handle);
         push_reversed(work, |out| g.collect_children(out));
     }
@@ -1298,7 +1285,6 @@ impl Heap {
     // --- WeakReferences ---
 
     pub fn alloc_weak_ref(&mut self, target: ObjectId) -> WeakRefId {
-        let generation = self.alloc_gen();
         let wr = WeakRefObject {
             target: if self.is_object_live(target) {
                 Some(target)
@@ -1307,18 +1293,12 @@ impl Heap {
             },
         };
         let handle = self.take_handle();
-        let index = place(
-            &mut self.weak_refs,
-            &mut self.free_weak_refs,
-            generation,
-            handle,
-            wr,
-        );
+        let (index, generation) = place(&mut self.weak_refs, &mut self.free_weak_refs, handle, wr);
         WeakRefId { index, generation }
     }
 
     pub fn weak_ref_get(&self, id: WeakRefId) -> Option<ObjectId> {
-        let slot = &self.weak_refs[id.index];
+        let slot = &self.weak_refs[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale heap handle");
         let target = slot.value.as_ref()?.target?;
         if self.is_object_live(target) {
@@ -1329,7 +1309,7 @@ impl Heap {
     }
 
     pub fn retain_weak_ref(&mut self, id: WeakRefId) {
-        let slot = &mut self.weak_refs[id.index];
+        let slot = &mut self.weak_refs[id.index as usize];
         assert_eq!(slot.generation, id.generation, "stale heap handle");
         slot.refcount += 1;
     }
@@ -1406,7 +1386,7 @@ impl Heap {
                     id.index,
                     id.generation,
                 ) {
-                    self.free_handle(self.closures[id.index].handle);
+                    self.free_handle(self.closures[id.index as usize].handle);
                     push_reversed(work, |out| c.collect_children(out));
                 }
             }
@@ -1418,11 +1398,11 @@ impl Heap {
                     id.generation,
                 );
                 if freed.is_some() {
-                    self.free_handle(self.weak_refs[id.index].handle);
+                    self.free_handle(self.weak_refs[id.index as usize].handle);
                 }
             }
             Value::Object(id) => {
-                let slot = &mut self.objects[id.index];
+                let slot = &mut self.objects[id.index as usize];
                 if slot.generation != id.generation || slot.refcount == 0 {
                     return;
                 }
@@ -1443,7 +1423,7 @@ impl Heap {
                 }
             }
             Value::Generator(id) => {
-                let slot = &mut self.generators[id.index];
+                let slot = &mut self.generators[id.index as usize];
                 if slot.generation != id.generation || slot.refcount == 0 {
                     return;
                 }
@@ -1487,11 +1467,11 @@ impl Heap {
     /// With `keep_external`, handles whose reference count exceeds the references found in the
     /// heap and in `roots` are treated as owned by native code and kept alive.
     pub fn find_unreachable_cycles(&self, roots: &[Value], keep_external: bool) -> CycleGarbage {
-        let mut mark_arr: HashSet<usize> = HashSet::new();
-        let mut mark_ref: HashSet<usize> = HashSet::new();
-        let mut mark_cls: HashSet<usize> = HashSet::new();
-        let mut mark_obj: HashSet<usize> = HashSet::new();
-        let mut mark_gen: HashSet<usize> = HashSet::new();
+        let mut mark_arr: HashSet<u32> = HashSet::new();
+        let mut mark_ref: HashSet<u32> = HashSet::new();
+        let mut mark_cls: HashSet<u32> = HashSet::new();
+        let mut mark_obj: HashSet<u32> = HashSet::new();
+        let mut mark_gen: HashSet<u32> = HashSet::new();
         let mut worklist: Vec<Value> = roots.to_vec();
         if keep_external {
             self.push_externally_owned(roots, &mut worklist);
@@ -1501,7 +1481,10 @@ impl Heap {
             match v {
                 Value::Array(id) => {
                     if mark_arr.insert(id.index)
-                        && let Some(arr) = self.arrays.get(id.index).and_then(|s| s.value.as_ref())
+                        && let Some(arr) = self
+                            .arrays
+                            .get(id.index as usize)
+                            .and_then(|s| s.value.as_ref())
                     {
                         for (_, ev) in arr.raw_entries().iter().flatten() {
                             worklist.push(ev.clone());
@@ -1510,29 +1493,40 @@ impl Heap {
                 }
                 Value::Ref(id) => {
                     if mark_ref.insert(id.index)
-                        && let Some(inner) = self.refs.get(id.index).and_then(|s| s.value.as_ref())
+                        && let Some(inner) = self
+                            .refs
+                            .get(id.index as usize)
+                            .and_then(|s| s.value.as_ref())
                     {
                         worklist.push(inner.clone());
                     }
                 }
                 Value::Closure(id) => {
                     if mark_cls.insert(id.index)
-                        && let Some(c) = self.closures.get(id.index).and_then(|s| s.value.as_ref())
+                        && let Some(c) = self
+                            .closures
+                            .get(id.index as usize)
+                            .and_then(|s| s.value.as_ref())
                     {
                         c.collect_children(&mut worklist);
                     }
                 }
                 Value::Object(id) => {
                     if mark_obj.insert(id.index)
-                        && let Some(o) = self.objects.get(id.index).and_then(|s| s.value.as_ref())
+                        && let Some(o) = self
+                            .objects
+                            .get(id.index as usize)
+                            .and_then(|s| s.value.as_ref())
                     {
                         o.collect_children(&mut worklist);
                     }
                 }
                 Value::Generator(id) => {
                     if mark_gen.insert(id.index)
-                        && let Some(g) =
-                            self.generators.get(id.index).and_then(|s| s.value.as_ref())
+                        && let Some(g) = self
+                            .generators
+                            .get(id.index as usize)
+                            .and_then(|s| s.value.as_ref())
                     {
                         g.collect_children(&mut worklist);
                     }
@@ -1543,6 +1537,7 @@ impl Heap {
 
         let mut dead_objects = Vec::new();
         for (idx, slot) in self.objects.iter().enumerate() {
+            let idx = idx as u32;
             if slot.value.is_some() && !mark_obj.contains(&idx) {
                 dead_objects.push(ObjectId {
                     index: idx,
@@ -1552,24 +1547,28 @@ impl Heap {
         }
         let mut dead_arrays = Vec::new();
         for (idx, slot) in self.arrays.iter().enumerate() {
+            let idx = idx as u32;
             if slot.value.is_some() && !mark_arr.contains(&idx) {
                 dead_arrays.push(idx);
             }
         }
         let mut dead_refs = Vec::new();
         for (idx, slot) in self.refs.iter().enumerate() {
+            let idx = idx as u32;
             if slot.value.is_some() && !mark_ref.contains(&idx) {
                 dead_refs.push(idx);
             }
         }
         let mut dead_closures = Vec::new();
         for (idx, slot) in self.closures.iter().enumerate() {
+            let idx = idx as u32;
             if slot.value.is_some() && !mark_cls.contains(&idx) {
                 dead_closures.push(idx);
             }
         }
         let mut dead_generators = Vec::new();
         for (idx, slot) in self.generators.iter().enumerate() {
+            let idx = idx as u32;
             if slot.value.is_some() && !mark_gen.contains(&idx) {
                 dead_generators.push(idx);
             }
@@ -1616,11 +1615,11 @@ impl Heap {
         let mut generators = vec![0usize; self.generators.len()];
         for v in edges.iter().chain(roots) {
             match v {
-                Value::Array(id) => arrays[id.index] += 1,
-                Value::Ref(id) => refs[id.index] += 1,
-                Value::Closure(id) => closures[id.index] += 1,
-                Value::Object(id) => objects[id.index] += 1,
-                Value::Generator(id) => generators[id.index] += 1,
+                Value::Array(id) => arrays[id.index as usize] += 1,
+                Value::Ref(id) => refs[id.index as usize] += 1,
+                Value::Closure(id) => closures[id.index as usize] += 1,
+                Value::Object(id) => objects[id.index as usize] += 1,
+                Value::Generator(id) => generators[id.index as usize] += 1,
                 _ => {}
             }
         }
@@ -1628,13 +1627,13 @@ impl Heap {
         fn extra<'a, T>(
             slots: &'a [Slot<T>],
             counts: &'a [usize],
-        ) -> impl Iterator<Item = (usize, u64)> + 'a {
+        ) -> impl Iterator<Item = (u32, u32)> + 'a {
             slots
                 .iter()
                 .zip(counts)
                 .enumerate()
                 .filter(|(_, (s, n))| s.value.is_some() && (s.refcount > **n || s.refcount == 0))
-                .map(|(index, (s, _))| (index, s.generation))
+                .map(|(index, (s, _))| (index as u32, s.generation))
         }
         out.extend(
             extra(&self.arrays, &arrays)
@@ -1679,13 +1678,14 @@ impl Heap {
         let mut children = Vec::new();
 
         for oid in final_garbage.dead_objects {
-            let slot = &mut self.objects[oid.index];
+            let slot = &mut self.objects[oid.index as usize];
             if slot.generation == oid.generation
                 && let Some(obj) = slot.value.take()
             {
                 slot.refcount = 0;
                 let handle = slot.handle;
-                self.free_objects.push(oid.index);
+                let gen_now = slot.generation;
+                recycle_slot(&mut self.free_objects, oid.index, gen_now);
                 self.free_handle(handle);
                 self.forget_native(oid);
                 obj.collect_children(&mut children);
@@ -1706,14 +1706,14 @@ impl Heap {
         }
         for idx in final_garbage.dead_closures {
             if let Some(c) = take_dead(&mut self.closures, &mut self.free_closures, idx) {
-                self.free_handle(self.closures[idx].handle);
+                self.free_handle(self.closures[idx as usize].handle);
                 c.collect_children(&mut children);
                 collected += 1;
             }
         }
         for idx in final_garbage.dead_generators {
             if let Some(g) = take_dead(&mut self.generators, &mut self.free_generators, idx) {
-                self.free_handle(self.generators[idx].handle);
+                self.free_handle(self.generators[idx as usize].handle);
                 g.collect_children(&mut children);
                 collected += 1;
             }
@@ -1726,11 +1726,11 @@ impl Heap {
 /// Decrement a slot's refcount, returning its value if the count reached zero.
 fn drop_count<T>(
     slots: &mut [Slot<T>],
-    free: &mut Vec<usize>,
-    index: usize,
-    generation: u64,
+    free: &mut Vec<u32>,
+    index: u32,
+    generation: u32,
 ) -> Option<T> {
-    let slot = &mut slots[index];
+    let slot = &mut slots[index as usize];
     if slot.generation != generation || slot.value.is_none() || slot.refcount == 0 {
         return None;
     }
@@ -1738,16 +1738,16 @@ fn drop_count<T>(
     if slot.refcount > 0 {
         return None;
     }
-    free.push(index);
+    recycle_slot(free, index, slot.generation);
     slot.value.take()
 }
 
 /// Forcibly empty an unreachable slot during a cycle sweep.
-fn take_dead<T>(slots: &mut [Slot<T>], free: &mut Vec<usize>, index: usize) -> Option<T> {
-    let slot = &mut slots[index];
+fn take_dead<T>(slots: &mut [Slot<T>], free: &mut Vec<u32>, index: u32) -> Option<T> {
+    let slot = &mut slots[index as usize];
     let value = slot.value.take()?;
     slot.refcount = 0;
-    free.push(index);
+    recycle_slot(free, index, slot.generation);
     Some(value)
 }
 
@@ -1761,10 +1761,10 @@ fn push_reversed(work: &mut Vec<Value>, fill: impl FnOnce(&mut Vec<Value>)) {
 #[derive(Debug)]
 pub struct CycleGarbage {
     pub dead_objects: Vec<ObjectId>,
-    pub dead_arrays: Vec<usize>,
-    pub dead_refs: Vec<usize>,
-    pub dead_closures: Vec<usize>,
-    pub dead_generators: Vec<usize>,
+    pub dead_arrays: Vec<u32>,
+    pub dead_refs: Vec<u32>,
+    pub dead_closures: Vec<u32>,
+    pub dead_generators: Vec<u32>,
 }
 
 impl CycleGarbage {

@@ -1107,3 +1107,15 @@ fn check_union(
     })
     .find_map(|m| check_or_coerce_type(val, m, false, heap, env))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::heap::ArrayKey;
+
+    #[test]
+    fn value_and_array_key_fit_in_16_bytes() {
+        assert_eq!(std::mem::size_of::<Value>(), 16);
+        assert_eq!(std::mem::size_of::<ArrayKey>(), 16);
+    }
+}
