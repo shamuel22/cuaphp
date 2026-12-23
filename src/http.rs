@@ -353,6 +353,15 @@ fn parse_request_line(line: &str) -> Option<(&str, &str, &str)> {
     valid.then_some((method, target, protocol))
 }
 
+/// Whether a header name is a token of RFC 9110.
+fn is_token(name: &str) -> bool {
+    let special = |b| b"!#$%&'*+-.^_`|~".contains(&b);
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || special(b))
+}
+
 pub(crate) fn read_http_request(stream: &TcpStream, max_body: usize) -> RequestReadResult {
     let Ok(cloned) = stream.try_clone() else {
         return RequestReadResult::Closed;
@@ -404,8 +413,13 @@ pub(crate) fn read_http_request(stream: &TcpStream, max_body: usize) -> RequestR
             return RequestReadResult::Error(431, "Request Header Fields Too Large");
         }
         header_count += 1;
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
+        // No space before the colon and no continuation lines: a proxy may read them otherwise.
+        let Some((k, v)) = line.split_once(':').filter(|(k, _)| is_token(k)) else {
+            return RequestReadResult::Error(400, "Bad Request");
+        };
+        // In `$_SERVER`, `X_Real_IP` would take the place of the `X-Real-IP` a proxy sets.
+        if !k.contains('_') {
+            let key = k.to_ascii_lowercase();
             let val = v.trim().to_string();
             if key == "content-length" {
                 // Digits only (`parse` accepts a sign), and never two different lengths: both are

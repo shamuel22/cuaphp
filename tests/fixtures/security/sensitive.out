@@ -1,0 +1,10 @@
+password_hash(SensitiveParameterValue, "nope") hidden
+password_hash(SensitiveParameterValue, "nope") hidden
+password_hash(SensitiveParameterValue, "nope") hidden
+hash_hmac("nope", "data", SensitiveParameterValue) hidden
+hash_pbkdf2("nope", SensitiveParameterValue, "salt", 1) hidden
+hash_equals(SensitiveParameterValue, SensitiveParameterValue) hidden
+__construct("nope:x", "user", SensitiveParameterValue) hidden
+__construct("pgsql:host=127.0.0.1;port=1", "user", SensitiveParameterValue) hidden
+typed(SensitiveParameterValue, "x") hidden
+typed(SensitiveParameterValue) hidden

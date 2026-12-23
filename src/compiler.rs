@@ -3,9 +3,8 @@ use std::collections::{HashMap, HashSet};
 use crate::bytecode::{
     AttributeSpec, CallArg, CallSpec, CalleeRef, CaptureBinding, CaptureSpec, CatchClause,
     ClassBlueprint, ClassConstSpec, ClassKind, ConstId, Constant, EnumCaseSpec, ExceptionRegion,
-    FetchMode, FnName, FuncId, FunctionChunk, GLOBAL_SCOPE, IncludeKind, Instruction,
-    MAX_REGISTERS, MethodSpec, NameRef, ParamSpec, Program, PropertySpec, Reg, TypeHint,
-    Visibility, verify_program,
+    FetchMode, FnName, FuncId, FunctionChunk, IncludeKind, Instruction, MAX_REGISTERS, MethodSpec,
+    NameRef, ParamSpec, Program, PropertySpec, Reg, TypeHint, Visibility, verify_program,
 };
 use crate::host::Diagnostic;
 use crate::source::{SourceFile, Span};
@@ -1342,8 +1341,8 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     let place = self.compile_unset_place(target, stmt.span)?;
                     match place {
                         Place::Var { slot, .. } => self.emit(Instruction::UnsetVar { slot }, line),
-                        Place::DynVar { name } => {
-                            self.emit(Instruction::UnsetDynVar { name }, line)
+                        Place::DynVar { name, global } => {
+                            self.emit(Instruction::UnsetDynVar { name, global }, line)
                         }
                         Place::Elem {
                             slot,
@@ -1780,9 +1779,10 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 slot: self.var_reg(name, span)?,
                 name: self.prog.add_const(Constant::Bytes(name.clone())),
             },
-            LValue::DynVar(name) => Place::DynVar {
-                name: self.compile_expr(name)?,
-            },
+            LValue::DynVar(name) => {
+                let (name, global) = self.compile_var_name(name)?;
+                Place::DynVar { name, global }
+            }
             LValue::Property { object, name } => {
                 let obj = self.compile_expr(object)?;
                 let prop = self.compile_name(name)?;
@@ -1859,8 +1859,14 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 self.read_slot(dst, slot, name, quiet, line);
                 None
             }
-            Place::DynVar { name } => {
-                self.emit(Instruction::ReadDynVar { dst, name, quiet }, line);
+            Place::DynVar { name, global } => {
+                let read = Instruction::ReadDynVar {
+                    dst,
+                    name,
+                    global,
+                    quiet,
+                };
+                self.emit(read, line);
                 None
             }
             Place::Prop { obj, prop } => {
@@ -1959,12 +1965,13 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 slot,
                 src: val,
             },
-            Place::DynVar { name } => {
+            Place::DynVar { name, global } => {
                 let slot = self.alloc_reg(span)?;
                 self.emit(
                     Instruction::BindDynVar {
                         dst_slot: slot,
                         name,
+                        global,
                     },
                     line,
                 );
@@ -2019,6 +2026,12 @@ impl<'p, 's> FnCompiler<'p, 's> {
         Ok(dst)
     }
 
+    /// Name of a dynamic variable, and whether it was written as `$GLOBALS['name']`.
+    fn compile_var_name(&mut self, name: &Expr) -> Result<(Reg, bool), Diagnostic> {
+        let global = matches!(name.kind, ExprKind::GlobalName(_));
+        Ok((self.compile_expr(name)?, global))
+    }
+
     /// Make `dst_slot` an alias of the place, creating it if needed.
     fn bind_place(&mut self, place: &Place, dst_slot: Reg, line: u32) {
         self.emit(
@@ -2027,7 +2040,11 @@ impl<'p, 's> FnCompiler<'p, 's> {
                     dst_slot,
                     src_slot: slot,
                 },
-                Place::DynVar { name } => Instruction::BindDynVar { dst_slot, name },
+                Place::DynVar { name, global } => Instruction::BindDynVar {
+                    dst_slot,
+                    name,
+                    global,
+                },
                 Place::Elem {
                     slot,
                     key_start,
@@ -2082,7 +2099,11 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 dst_slot: slot,
                 src_slot,
             },
-            Place::DynVar { name } => Instruction::SetDynVarRef { name, src_slot },
+            Place::DynVar { name, global } => Instruction::SetDynVarRef {
+                name,
+                src_slot,
+                global,
+            },
             Place::Elem {
                 slot,
                 key_start,
@@ -2447,20 +2468,18 @@ impl<'p, 's> FnCompiler<'p, 's> {
             }
             // The whole array: a copy, as in PHP.
             ExprKind::Variable(name) if name == b"GLOBALS" => {
-                let marker = Constant::Bytes(GLOBAL_SCOPE.to_vec());
-                let name = self.const_reg(marker, expr.span)?;
+                let name = self.const_reg(Constant::Bytes(Vec::new()), expr.span)?;
                 let dst = self.alloc_reg(expr.span)?;
-                self.emit(Instruction::ReadDynVar { dst, name, quiet }, line);
+                let read = Instruction::ReadDynVar {
+                    dst,
+                    name,
+                    global: true,
+                    quiet,
+                };
+                self.emit(read, line);
                 Ok(dst)
             }
-            ExprKind::GlobalName(name) => {
-                let marker = Constant::Bytes(GLOBAL_SCOPE.to_vec());
-                let lhs = self.const_reg(marker, expr.span)?;
-                let rhs = self.compile_expr(name)?;
-                let dst = self.alloc_reg(expr.span)?;
-                self.emit(Instruction::Concat { dst, lhs, rhs }, line);
-                Ok(dst)
-            }
+            ExprKind::GlobalName(name) => self.compile_expr(name),
             ExprKind::Variable(name) => {
                 let slot = self.var_reg(name, expr.span)?;
                 let name_const = self.prog.add_const(Constant::Bytes(name.clone()));
@@ -2469,9 +2488,15 @@ impl<'p, 's> FnCompiler<'p, 's> {
                 Ok(dst)
             }
             ExprKind::DynVariable(name) => {
-                let name = self.compile_expr(name)?;
+                let (name, global) = self.compile_var_name(name)?;
                 let dst = self.alloc_reg(expr.span)?;
-                self.emit(Instruction::ReadDynVar { dst, name, quiet }, line);
+                let read = Instruction::ReadDynVar {
+                    dst,
+                    name,
+                    global,
+                    quiet,
+                };
+                self.emit(read, line);
                 Ok(dst)
             }
             ExprKind::Index { target, key } => {
@@ -3662,6 +3687,7 @@ enum Place {
     },
     DynVar {
         name: Reg,
+        global: bool,
     },
     Elem {
         slot: Reg,

@@ -41,6 +41,8 @@ pub(crate) struct Param {
     pub(crate) by_ref: bool,
     optional: bool,
     variadic: bool,
+    /// Hidden in stack traces.
+    pub(crate) sensitive: bool,
 }
 
 pub(crate) struct Native {
@@ -167,6 +169,8 @@ fn parse_decl(sig: &'static str, func: Option<NativeFn>) -> Native {
         .split(", ")
         .filter(|p| !p.is_empty())
         .map(|p| {
+            let shown = p.strip_prefix("#[\\SensitiveParameter] ");
+            let (sensitive, p) = (shown.is_some(), shown.unwrap_or(p));
             let (decl, optional) = match p.split_once(" = ") {
                 Some((d, _)) => (d, true),
                 None => (p, false),
@@ -181,6 +185,7 @@ fn parse_decl(sig: &'static str, func: Option<NativeFn>) -> Native {
                 by_ref,
                 optional: optional || variadic,
                 variadic,
+                sensitive,
             }
         })
         .collect();
@@ -259,6 +264,15 @@ pub(crate) fn place_named_args(
             continue;
         };
         match native.params.iter().position(|p| p.name.as_bytes() == name) {
+            Some(i) if out.get(i).is_some_and(|v| !matches!(v, Value::Undefined)) => {
+                let msg = format!(
+                    "Named parameter ${} overwrites previous argument",
+                    String::from_utf8_lossy(&name)
+                );
+                out.push(v);
+                out.extend(args.map(|(_, v)| v));
+                return Err((msg, out));
+            }
             Some(i) => {
                 if out.len() <= i {
                     out.resize(i + 1, Value::Undefined);
@@ -356,6 +370,7 @@ impl Vm {
                 let v = self.heap.deref_value(&frame.regs[a.reg.0 as usize]);
                 a.name.is_none()
                     && !a.unpack
+                    && !matches!(v, Value::Undefined)
                     && param.hint.as_ref().is_none_or(|h| is_exactly(v, h))
             })
     }
@@ -398,6 +413,12 @@ impl Vm {
                 regs[idx] = Some((arg.reg, arg.ref_slot));
             } else {
                 extra.push((arg.reg, arg.ref_slot));
+            }
+        }
+        // Arguments staged by position have gaps where named ones skipped a parameter.
+        if let Some(staged) = frames.last().filter(|f| f.is_scratch) {
+            for reg in &mut regs {
+                *reg = reg.filter(|(r, _)| !matches!(staged.regs[r.0 as usize], Value::Undefined));
             }
         }
         let required = native.params.iter().filter(|p| !p.optional).count();

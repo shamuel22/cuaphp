@@ -8,8 +8,6 @@ use crate::value::Value;
 pub const MAX_REGISTERS: u32 = 65_536;
 
 /// Register index inside a VM call frame.
-/// Marks the names of variables written as `$GLOBALS['name']`.
-pub const GLOBAL_SCOPE: &[u8] = b"\0GLOBALS\0";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Reg(pub u32);
@@ -479,25 +477,29 @@ pub enum Instruction {
         prop: NameRef,
         src_slot: Reg,
     },
-    /// Alias `dst_slot` to the variable named by `name`. In this and the next two instructions, a
-    /// name that starts with [`GLOBAL_SCOPE`] is one of the global scope.
+    /// Alias `dst_slot` to the variable named by `name`. In this and the next three instructions,
+    /// `global` stands for `$GLOBALS['name']`.
     BindDynVar {
         dst_slot: Reg,
         name: Reg,
+        global: bool,
     },
     /// Make the variable named by `name` an alias of `src_slot`.
     SetDynVarRef {
         name: Reg,
         src_slot: Reg,
+        global: bool,
     },
     /// `unset($$name)`.
     UnsetDynVar {
         name: Reg,
+        global: bool,
     },
-    /// Read the variable named by `name`.
+    /// Read the variable named by `name`. The empty name stands for the whole of `$GLOBALS`.
     ReadDynVar {
         dst: Reg,
         name: Reg,
+        global: bool,
         quiet: bool,
     },
     ArrayPathUnset {
@@ -1452,16 +1454,18 @@ pub fn verify_program(program: &Program) -> Result<(), VerifyError> {
                 Instruction::BindDynVar {
                     dst_slot: dst,
                     name,
+                    ..
                 }
                 | Instruction::SetDynVarRef {
                     src_slot: dst,
                     name,
+                    ..
                 }
                 | Instruction::ReadDynVar { dst, name, .. } => {
                     check_reg(pc, dst)?;
                     check_reg(pc, name)?;
                 }
-                Instruction::UnsetDynVar { name } => check_reg(pc, name)?,
+                Instruction::UnsetDynVar { name, .. } => check_reg(pc, name)?,
                 Instruction::DeclareFunction { func_id } => check_func(func_id)?,
                 Instruction::InitParam { slot, target } => {
                     check_reg(pc, slot)?;

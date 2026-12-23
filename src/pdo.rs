@@ -12,7 +12,7 @@ use crate::bytecode::{CallSpec, UnitId};
 use crate::capability::Capabilities;
 use crate::heap::{ArrayKey, NativeHandle, ObjectId, ObjectInstance, PhpArray, RefId};
 use crate::host::Host;
-use crate::pdo_pgsql::{PgConnection, PgError, PgSslMode, PgTlsOptions, PgValue};
+use crate::pdo_pgsql::{PgConnection, PgError, PgSslMode, PgTlsOptions, PgValue, RequireAuth};
 use crate::stdlib::BuiltinOutcome;
 use crate::value::{Value, given_type_name};
 use crate::vm::{CallFrame, Vm};
@@ -237,12 +237,19 @@ impl PdoBackend {
         }
     }
 
+    fn quote(&self, text: &str) -> String {
+        match self {
+            Self::Sqlite(_) => format!("'{}'", text.replace('\'', "''")),
+            Self::Postgres(c) => c.quote(text),
+        }
+    }
+
     fn last_insert_id(&mut self, name: Option<&str>) -> Result<String, DbError> {
         match self {
             Self::Sqlite(c) => Ok(c.last_insert_rowid().to_string()),
             Self::Postgres(c) => {
                 let sql = if let Some(seq) = name {
-                    format!("SELECT CURRVAL('{}')", seq.replace('\'', "''"))
+                    format!("SELECT CURRVAL({})", c.quote(seq))
                 } else {
                     "SELECT LASTVAL()".to_string()
                 };
@@ -696,8 +703,10 @@ impl Vm {
             }
             b"quote" => {
                 let raw = self.pdo_arg_string(spec, frames, 0);
-                let escaped = raw.replace('\'', "''");
-                BuiltinOutcome::Value(Value::Bytes(format!("'{escaped}'").into_bytes()))
+                match self.pdo_run(&call_as("quote"), host, |c| Ok(c.quote(&raw))) {
+                    Ok(quoted) => BuiltinOutcome::Value(Value::Bytes(quoted.into_bytes())),
+                    Err(out) => out,
+                }
             }
             b"query" => {
                 let sql = self.pdo_arg_string(spec, frames, 0);
@@ -1176,6 +1185,76 @@ fn denied(e: std::io::Error) -> DbError {
     DbError::new("HY000", format!("SQLSTATE[HY000] [14] {e}"))
 }
 
+/// Options that change nothing here, or ask for what is done anyway.
+fn is_harmless_option(name: &str, value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
+    match name {
+        "application_name"
+        | "fallback_application_name"
+        | "connect_timeout"
+        | "keepalives"
+        | "keepalives_idle"
+        | "keepalives_interval"
+        | "keepalives_count"
+        | "tcp_user_timeout"
+        | "sslsni" => true,
+        "client_encoding" => matches!(value.as_str(), "" | "auto" | "utf8" | "utf-8" | "unicode"),
+        "sslcompression" => value != "1",
+        "gssencmode" | "channel_binding" => matches!(value.as_str(), "" | "disable" | "prefer"),
+        "sslnegotiation" => matches!(value.as_str(), "" | "postgres"),
+        "target_session_attrs" => matches!(value.as_str(), "" | "any"),
+        "load_balance_hosts" => matches!(value.as_str(), "" | "disable"),
+        _ => value.is_empty(),
+    }
+}
+
+/// Split a connection string of libpq: `keyword = value`, where a value may be quoted. As in PHP,
+/// semicolons count as spaces.
+fn parse_conninfo(text: &str) -> Result<Vec<(String, String)>, String> {
+    let is_space = |c: &char| c.is_ascii_whitespace() || *c == ';';
+    let mut chars = text.chars().peekable();
+    let mut out = Vec::new();
+    loop {
+        while chars.next_if(is_space).is_some() {}
+        if chars.peek().is_none() {
+            return Ok(out);
+        }
+        let mut name = String::new();
+        while let Some(c) = chars.next_if(|c| *c != '=' && !is_space(c)) {
+            name.push(c);
+        }
+        while chars.next_if(is_space).is_some() {}
+        if chars.next() != Some('=') {
+            return Err(format!(
+                "missing \"=\" after \"{name}\" in connection info string"
+            ));
+        }
+        while chars.next_if(is_space).is_some() {}
+        let mut value = String::new();
+        if chars.next_if_eq(&'\'').is_some() {
+            loop {
+                match chars.next() {
+                    Some('\'') => break,
+                    Some('\\') => value.extend(chars.next()),
+                    Some(';') => value.push(' '),
+                    Some(c) => value.push(c),
+                    None => {
+                        return Err("unterminated quoted string in connection info string".into());
+                    }
+                }
+            }
+        } else {
+            while let Some(c) = chars.next_if(|c| !is_space(c)) {
+                match c {
+                    '\\' => value.extend(chars.next()),
+                    c => value.push(c),
+                }
+            }
+        }
+        out.push((name.to_ascii_lowercase(), value));
+    }
+}
+
 fn open_backend(
     dsn: &str,
     user: String,
@@ -1223,13 +1302,11 @@ fn open_backend(
         .env_var("PGSSLROOTCERT")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    // Parameters may be separated by semicolons or, as in libpq conninfo strings, by spaces.
-    for part in rest.split([';', ' ']) {
-        let Some((k, v)) = part.trim().split_once('=') else {
-            continue;
-        };
-        let v = v.trim();
-        match k.trim().to_ascii_lowercase().as_str() {
+    let mut require_auth = caps.env_var("PGREQUIREAUTH").unwrap_or_default();
+    let invalid = |why: String| DbError::new("08006", format!("SQLSTATE[08006] [7] {why}"));
+    for (k, v) in parse_conninfo(rest).map_err(invalid)? {
+        let v = v.as_str();
+        match k.as_str() {
             "host" => host = v.to_string(),
             "port" => {
                 port = v.parse().map_err(|_| {
@@ -1242,20 +1319,27 @@ fn open_backend(
             "dbname" => dbname = v.to_string(),
             "user" if eff_user.is_empty() => eff_user = v.to_string(),
             "password" if eff_pass.is_empty() => eff_pass = v.to_string(),
-            "sslmode" => sslmode = v.trim_matches('\'').to_ascii_lowercase(),
+            "user" | "password" => {}
+            "sslmode" => sslmode = v.to_ascii_lowercase(),
             "sslrootcert" => {
-                let p = v.trim_matches('\'');
-                if !p.is_empty() {
-                    sslrootcert = Some(PathBuf::from(p));
+                if !v.is_empty() {
+                    sslrootcert = Some(PathBuf::from(v));
                 }
             }
-            _ => {}
+            "require_auth" => require_auth = v.to_string(),
+            _ if is_harmless_option(&k, v) => {}
+            _ => {
+                // Whoever sets an option relies on it, above all if it is about security.
+                let why = format!("connection option \"{k}\" with this value is not supported");
+                return Err(invalid(why));
+            }
         }
     }
     let parsed_mode = PgSslMode::parse(&sslmode)?;
     let tls_opts = PgTlsOptions {
         mode: parsed_mode,
         root_cert: sslrootcert,
+        require_auth: RequireAuth::parse(&require_auth)?,
     };
     if eff_user.is_empty() {
         eff_user = caps
@@ -1531,4 +1615,34 @@ fn rewrite_sql_placeholders(
         )
     })?;
     Ok((rewritten, params))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_strings_follow_the_grammar_of_libpq() {
+        let parse = |text: &str| {
+            let options = parse_conninfo(text)?;
+            let options = options.iter().map(|(k, v)| format!("{k}={v}"));
+            Ok::<_, String>(options.collect::<Vec<_>>().join("|"))
+        };
+        for (text, expected) in [
+            ("host=a;port=5;dbname=b", "host=a|port=5|dbname=b"),
+            ("host=a port=5", "host=a|port=5"),
+            (
+                "sslmode = verify-full ; host= a",
+                "sslmode=verify-full|host=a",
+            ),
+            ("password='a b=\\'c\\\\' user=x", "password=a b='c\\|user=x"),
+            ("password=a\\ b", "password=a b"),
+            ("user='' host=a", "user=|host=a"),
+            (" ; ", ""),
+        ] {
+            assert_eq!(parse(text).as_deref(), Ok(expected), "{text}");
+        }
+        assert!(parse("host=a sslmode").unwrap_err().starts_with("missing"));
+        assert!(parse("host='a").unwrap_err().starts_with("unterminated"));
+    }
 }

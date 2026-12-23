@@ -1,7 +1,7 @@
 //! Functions about classes, callables, and the end of the script.
 
 use crate::bytecode::CallSpec;
-use crate::heap::normalize_class_name;
+use crate::heap::{ArrayKey, normalize_class_name};
 use crate::host::{Diagnostic, Host};
 use crate::stdlib::BuiltinOutcome;
 use crate::value::Value;
@@ -88,22 +88,28 @@ impl Vm {
                     .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
                 let mut vals = Vec::new();
                 if let Value::Array(aid) = arr_v {
-                    let entries: Vec<Value> = self
-                        .heap
-                        .array(aid)
-                        .raw_entries()
-                        .iter()
-                        .flatten()
-                        .map(|(_, v)| v.clone())
-                        .collect();
-                    for ev in entries {
-                        vals.push(self.heap.clone_deref(&ev));
+                    let live = self.heap.array(aid).raw_entries().iter().flatten();
+                    let entries: Vec<_> = live.cloned().collect();
+                    for (key, v) in entries {
+                        let name = match key {
+                            ArrayKey::Bytes(name) => Some(name),
+                            ArrayKey::Int(_) => None,
+                        };
+                        let after_named = vals.last().is_some_and(|(n, _)| Option::is_some(n));
+                        if name.is_none() && after_named {
+                            self.release_all(vals.into_iter().map(|(_, v)| v));
+                            self.heap.release_array(aid);
+                            self.heap.release_value(&cb);
+                            let msg = "Cannot use positional argument after named argument";
+                            return Err(self.error(frames, msg));
+                        }
+                        vals.push((name, self.heap.clone_deref(&v)));
                     }
                     self.heap.release_array(aid);
                 } else {
                     self.heap.release_value(&arr_v);
                 }
-                let res = self.invoke_callable_returning_value(frames, cb, vals, host)?;
+                let res = self.invoke_callable_named(frames, cb, vals, host)?;
                 Ok(Some(BuiltinOutcome::Value(res)))
             }
             _ => Ok(None),

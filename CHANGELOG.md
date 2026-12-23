@@ -11,8 +11,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - In the restricted profile, file functions act on the file or directory that was checked, which PHPX now holds open. They used to resolve the path a second time, so that a link exchanged in between could lead outside the allowlist.
 - In the restricted profile, a SQLite connection reaches its database and the side files of that database (`-journal`, `-wal`, `-shm`), and no other named file, whatever a journal says. It does not follow links, and stays in the directory that was checked. This needs SQLite 3.31 or later. `PRAGMA database_list` now shows a path below `/proc/self/fd`.
 - SQLite connections refuse the pragmas that change the whole process, and so later requests of the same worker: `hard_heap_limit`, `soft_heap_limit`, `temp_store_directory`, and `data_store_directory`. This applies to both profiles.
+- Parameters of built-in functions that named arguments skip have their default value. They used to be null when the arguments came from an unpacked array, so that `htmlspecialchars(...['string' => $s, 'double_encode' => false])` did not escape quotes.
+- `$$name` never reaches the global scope, whatever `$name` contains.
+- Autoloaders are only asked for valid class names, as in PHP. Others, such as `../../file`, used to reach them, and from there `include`.
+- Request headers whose names contain `_` are dropped, because `X_Real_IP` and `X-Real-IP` have the same key in `$_SERVER`. **Clients of an application that reads such a header must send it with `-`.** Header lines without a colon, with a space before it, or with an invalid name are answered with 400.
+- Stack traces hide what PHP hides: the PDO password and the secrets given to `password_hash()`, `password_verify()`, `hash_hmac()`, `hash_pbkdf2()`, and `hash_equals()`. They also hide `#[SensitiveParameter]` arguments of calls that fail before the function starts.
+- `unserialize()`: data can no longer set the internal state of SPL classes, and `SplFileInfo`, its subclasses, and `WeakMap` are refused, as in PHP. Class names must be valid. A reference into a replaced value no longer ends the process, repeated keys no longer take quadratic time, and time limits apply.
+- PostgreSQL: the client refuses a server that changes the authentication method half-way or skips the proof that SCRAM requires. **It sends the password in clear text only over a verified TLS connection or to the same machine; `require_auth=password` allows it elsewhere.** The option `require_auth` of libpq is available.
+- PostgreSQL: `sslmode=require` with `sslrootcert` verifies the certificate, as in libpq. Connection strings follow libpq's grammar, with spaces around `=` and quoted values. **Options that PHPX does not support are errors.** They used to be ignored, even if they were about security.
+- PostgreSQL: `PDO::quote()` follows the `standard_conforming_strings` of the server.
 
 ### Fixed
+- `call_user_func_array()` passes string keys as named arguments. It used to pass all by position.
+- `unserialize()` accepts `r:` only for objects, as PHP does, and does not ask autoloaders for built-in classes.
 - In the restricted profile, `symlink()` resolves a relative target from the directory of the link, as the operating system does.
 
 ## [0.1.0-rc.2] - 2026-12-23

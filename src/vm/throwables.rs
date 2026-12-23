@@ -73,6 +73,30 @@ impl TraceEntry {
     }
 }
 
+/// Whether a parameter of a PHP function has the attribute `#[SensitiveParameter]`.
+fn is_marked_sensitive(p: &crate::bytecode::ParamSpec) -> bool {
+    p.attributes
+        .iter()
+        .any(|a| normalize_class_name(&a.name) == "sensitiveparameter")
+}
+
+/// Whether PHP marks an argument of a built-in with `#[SensitiveParameter]`.
+fn is_sensitive(class: Option<&[u8]>, function: &[u8], index: usize, name: Option<&[u8]>) -> bool {
+    if let Some(class) = class {
+        return normalize_class_name(class) == "pdo"
+            && function.eq_ignore_ascii_case(b"__construct")
+            && name.map_or(index == 2, |n| n == b"password");
+    }
+    let Some(native) = crate::native::lookup(&function.to_ascii_lowercase()) else {
+        return false;
+    };
+    let param = match name {
+        Some(name) => native.params.iter().find(|p| p.name.as_bytes() == name),
+        None => native.params.get(index),
+    };
+    param.is_some_and(|p| p.sensitive)
+}
+
 impl Vm {
     /// Whether a unit belongs to the prelude.
     pub(crate) fn is_internal(&self, unit: UnitId) -> bool {
@@ -198,10 +222,18 @@ impl Vm {
         target: &Callee,
         args: Vec<Value>,
     ) {
+        let unit = self.units[target.func_ref.unit.0].clone();
+        let params = &unit.functions[target.func_ref.func.0 as usize].params;
+        let args = args.into_iter().enumerate().map(|(i, v)| {
+            let param = params.get(i).or(params.last().filter(|p| p.variadic));
+            let hidden = param.is_some_and(is_marked_sensitive);
+            (None, if hidden { self.hide(v) } else { v })
+        });
+        let args = args.collect();
         let entry = TraceEntry {
             class: target.declaring_class.clone(),
             is_static: target.this_obj.is_none(),
-            args: Some(args.into_iter().map(|v| (None, v)).collect()),
+            args: Some(args),
             ..TraceEntry::function(plain_name(name).to_vec())
         };
         if let Some((_, old)) = self.rejected_call.replace((oid, entry)) {
@@ -282,8 +314,13 @@ impl Vm {
                     continue;
                 };
                 let args: Vec<Value> = frame.regs.clone();
+                let args = args.iter().enumerate().map(|(i, v)| {
+                    let v = self.copy(v);
+                    let hidden = is_sensitive(None, &name, i, None);
+                    (None, if hidden { self.hide(v) } else { v })
+                });
                 TraceEntry {
-                    args: Some(args.iter().map(|v| (None, self.copy(v))).collect()),
+                    args: Some(args.collect()),
                     ..TraceEntry::function(name)
                 }
             } else {
@@ -334,18 +371,17 @@ impl Vm {
             .map(|r| frame.regs[r.0 as usize].clone())
             .filter(|v| matches!(v, Value::Object(_)));
         let mut args = Vec::new();
-        let sensitive = |p: &crate::bytecode::ParamSpec| {
-            p.attributes
-                .iter()
-                .any(|a| normalize_class_name(&a.name) == "sensitiveparameter")
-        };
         for (i, p) in chunk.params.iter().enumerate() {
             if i >= frame.passed && !p.variadic {
                 break;
             }
             let v = self.copy(&frame.regs[p.slot.0 as usize]);
             if !p.variadic {
-                let v = if sensitive(p) { self.hide(v) } else { v };
+                let v = if is_marked_sensitive(p) {
+                    self.hide(v)
+                } else {
+                    v
+                };
                 args.push((None, v));
                 continue;
             }
@@ -360,7 +396,11 @@ impl Vm {
                     ArrayKey::Int(_) => None,
                 };
                 let v = self.copy(v);
-                let v = if sensitive(p) { self.hide(v) } else { v };
+                let v = if is_marked_sensitive(p) {
+                    self.hide(v)
+                } else {
+                    v
+                };
                 args.push((name, v));
             }
             self.heap.release_array(id);
@@ -453,16 +493,21 @@ impl Vm {
             _ => return name.map(TraceEntry::function),
         };
         let spec: &CallSpec = &chunk.call_specs[call_spec as usize];
-        let args = spec.args.iter();
-        entry.args = Some(
-            args.map(|a| {
-                (
-                    a.name.map(|n| unit_bytes(&unit, n).to_vec()),
-                    self.copy(&frame.regs[a.reg.0 as usize]),
-                )
-            })
-            .collect(),
-        );
+        let mut args = Vec::with_capacity(spec.args.len());
+        // Unpacked arguments can be any of those that follow.
+        let mut unpacked = false;
+        for (i, a) in spec.args.iter().enumerate() {
+            unpacked |= a.unpack;
+            let name = a.name.map(|n| unit_bytes(&unit, n).to_vec());
+            let v = self.copy(&frame.regs[a.reg.0 as usize]);
+            let class = entry.class.as_deref();
+            let hidden = match unpacked {
+                true => (i..i + 8).any(|i| is_sensitive(class, &entry.function, i, None)),
+                false => is_sensitive(class, &entry.function, i, name.as_deref()),
+            };
+            args.push((name, if hidden { self.hide(v) } else { v }));
+        }
+        entry.args = Some(args);
         Some(entry)
     }
 

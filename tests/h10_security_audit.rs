@@ -1,9 +1,9 @@
-//! Regression tests for the high-severity findings of the independent security audit.
+//! Regression tests for the findings of the independent security audit.
 #![forbid(unsafe_code)]
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -271,4 +271,199 @@ foreach (['plain', 'journal', 'wal', 'shm'] as $name) {
     assert_eq!(stdout.lines().count(), 4, "{stdout}");
     assert_eq!(names(&out), ["keep"]);
     assert_eq!(fs::read(out.join("keep")).unwrap(), b"keep");
+}
+
+/// Output of `tests/fixtures/security/<name>.php`, which must be that of PHP 8.5.14.
+fn check_fixture(name: &str) {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/security");
+    let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+        .arg(dir.join(format!("{name}.php")))
+        .output()
+        .unwrap();
+    let expected = fs::read_to_string(dir.join(format!("{name}.out"))).unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout);
+    for (want, got) in expected.lines().zip(shown.lines()) {
+        assert_eq!(want, got);
+    }
+    assert_eq!(expected.lines().count(), shown.lines().count(), "{shown}");
+}
+
+/// A parameter that named arguments skip has its default value, not null.
+#[test]
+fn skipped_parameters_of_built_ins_have_their_defaults() {
+    check_fixture("named_arguments");
+}
+
+/// Names that come from data reach neither the global scope nor, unless they are names of
+/// classes, an autoloader.
+#[test]
+fn names_from_data_stay_names() {
+    check_fixture("names");
+}
+
+#[test]
+fn stack_traces_hide_secrets_given_to_built_ins() {
+    check_fixture("sensitive");
+}
+
+/// Serialized data sets no state that built-in classes keep for themselves.
+#[test]
+fn unserialize_accepts_what_php_accepts() {
+    check_fixture("unserialize");
+}
+
+/// Data whose reading used to take quadratic time.
+#[test]
+fn unserialize_takes_linear_time() {
+    let out = run(r#"$n = 60000;
+        $props = $same = '';
+        for ($i = 0; $i < $n; $i++) { $props .= "i:$i;i:1;"; $same .= 'i:0;i:1;'; }
+        $start = hrtime(true);
+        $a = unserialize("O:8:\"stdClass\":$n:{" . $props . '}');
+        $b = unserialize("a:$n:{" . $same . '}');
+        echo count((array) $a), ' ', count($b), ' ', hrtime(true) - $start < 5e9 ? 'fast' : 'slow';"#);
+    assert_eq!(out, "60000 1 fast");
+}
+
+/// `X_Real_IP` and `X-Real-IP` have the same key in `$_SERVER`, and only the second is what a
+/// reverse proxy sets.
+#[test]
+fn header_names_cannot_pass_for_others() {
+    let dir = TempDir::new("headers");
+    let root = dir.0.join("public");
+    fs::create_dir_all(&root).unwrap();
+    let script = "<?php echo json_encode(array_filter($_SERVER, fn ($k) => str_starts_with($k, 'HTTP_X'), 2));";
+    fs::write(root.join("index.php"), script).unwrap();
+    let server = start_http_server(HttpServerConfig {
+        port: 0,
+        doc_root: root,
+        session_dir: dir.0.join("sessions"),
+        ..HttpServerConfig::default()
+    })
+    .unwrap();
+    let send = |headers: &str| {
+        let mut stream = TcpStream::connect(&server.addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let request = format!("GET /index.php HTTP/1.1\r\nHost: x\r\n{headers}\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        answer
+    };
+    for headers in [
+        "X-Real-IP: proxy\r\nX_Real_IP: client\r\n",
+        "X_Real_IP: client\r\nX-Real-IP: proxy\r\nX_Real-IP: client\r\n",
+    ] {
+        let answer = send(headers);
+        assert!(
+            answer.ends_with(r#"{"HTTP_X_REAL_IP":"proxy"}"#),
+            "{answer}"
+        );
+    }
+    assert!(send("X_Other: a\r\n").ends_with("[]"));
+    for headers in [
+        "X-Real-IP : a\r\n",
+        " X-Real-IP: a\r\n",
+        "X-Real-IP: a\r\n b: c\r\n",
+        "X(Real): a\r\n",
+        "no colon\r\n",
+        ": a\r\n",
+    ] {
+        assert!(send(headers).starts_with("HTTP/1.1 400"), "{headers:?}");
+    }
+    server.stop();
+}
+
+/// Run `code` against a server that sends `messages` to whoever connects, one per message it
+/// receives. Returns the output and whether the client sent the password in any form.
+fn with_fake_postgres(options: &str, messages: &[Vec<u8>], code: &str) -> (String, usize) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let messages = messages.to_vec();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let timeout = Some(Duration::from_secs(10));
+        stream.set_read_timeout(timeout).unwrap();
+        let mut answers = 0;
+        for (i, message) in messages.iter().enumerate() {
+            // The first message of a client has no type.
+            let mut head = vec![0; if i == 0 { 4 } else { 5 }];
+            if stream.read_exact(&mut head).is_err() {
+                break;
+            }
+            let size = u32::from_be_bytes(head[head.len() - 4..].try_into().unwrap());
+            let mut body = vec![0; size as usize - 4];
+            stream.read_exact(&mut body).unwrap();
+            answers += i;
+            stream.write_all(message).unwrap();
+        }
+        answers
+    });
+    let code = format!(
+        r#"try {{ $db = new PDO('pgsql:host=127.0.0.1;port={port};sslmode=disable;{options}', 'u', 's3cret'); {code} }}
+        catch (PDOException $e) {{ echo $e->getMessage(); }}"#
+    );
+    (run(&code), server.join().unwrap())
+}
+
+/// A message of a PostgreSQL server.
+fn pg(kind: u8, body: &[u8]) -> Vec<u8> {
+    let size = (body.len() as u32 + 4).to_be_bytes();
+    [&[kind][..], &size, body].concat()
+}
+
+fn pg_auth(code: u32, rest: &[u8]) -> Vec<u8> {
+    pg(b'R', &[&code.to_be_bytes()[..], rest].concat())
+}
+
+#[test]
+fn postgres_servers_cannot_choose_a_weaker_authentication() {
+    let ready = [pg_auth(0, b""), pg(b'Z', b"I")].concat();
+    let scram = pg_auth(10, b"SCRAM-SHA-256\0\0");
+    let clear = pg_auth(3, b"");
+    let md5 = pg_auth(5, b"salt");
+    let connected = "echo 'connected';";
+    let (out, _) = with_fake_postgres("", &[clear.clone(), ready.clone()], connected);
+    assert_eq!(out, "connected");
+    // After SCRAM has started, neither another method nor success without proof.
+    for next in [&clear, &md5, &ready] {
+        let (out, _) = with_fake_postgres("", &[scram.clone(), next.clone()], connected);
+        assert!(out.contains("half-way") || out.contains("proving"), "{out}");
+    }
+    let forged = [pg_auth(12, b"v="), ready.clone()].concat();
+    let (out, _) = with_fake_postgres("", &[scram.clone(), forged], connected);
+    assert!(out.contains("Unexpected AuthenticationSASLFinal"), "{out}");
+    // `require_auth` refuses before anything is sent.
+    for first in [&clear, &md5, &ready] {
+        let options = "require_auth=scram-sha-256";
+        let (out, sent) = with_fake_postgres(options, std::slice::from_ref(first), connected);
+        assert!(out.contains("require_auth does not allow"), "{out}");
+        assert_eq!(sent, 0);
+    }
+}
+
+/// Options that would be ignored are refused, and nobody is contacted.
+#[test]
+fn postgres_options_are_not_ignored() {
+    let out = run(
+        r#"foreach (['sslmode', 'sslmode = bogus', 'ssl_mode=require', 'channel_binding=require', 'sslcert=x', "sslmode='require"] as $o) {
+            try { new PDO("pgsql:host=127.0.0.1 port=1 $o"); } catch (PDOException $e) { echo $e->getMessage(), "\n"; }
+        }"#,
+    );
+    assert_eq!(out.lines().count(), 6, "{out}");
+    assert!(!out.contains("connect failed"), "{out}");
+}
+
+/// Quoted text ends where the server thinks it does.
+#[test]
+fn postgres_literals_follow_the_settings_of_the_server() {
+    let quote = r#"echo $db->quote("a\\' b");"#;
+    for (setting, expected) in [("on", r"'a\'' b'"), ("off", r"'a\\'' b'")] {
+        let status = format!("standard_conforming_strings\0{setting}\0");
+        let ready = [pg_auth(0, b""), pg(b'S', status.as_bytes()), pg(b'Z', b"I")];
+        let (out, _) = with_fake_postgres("", &[ready.concat()], quote);
+        assert_eq!(out, expected);
+    }
 }

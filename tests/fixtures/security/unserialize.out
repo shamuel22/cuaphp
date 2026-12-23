@@ -1,0 +1,96 @@
+enum allowed all
+  \Suit::H
+enum none
+  \Suit::H
+enum listed
+  \Suit::H
+enum other listed
+  \Suit::H
+enum path
+  warn: unserialize(): Error at offset 0 of 18 bytes
+  false
+enum path2
+  warn: unserialize(): Error at offset 0 of 19 bytes
+  false
+enum missing
+  load(Nope)
+  warn: unserialize(): Class 'Nope' not found
+  warn: unserialize(): Error at offset 0 of 13 bytes
+  false
+object path
+  warn: unserialize(): Error at offset 0 of 20 bytes
+  false
+object path none
+  warn: unserialize(): Error at offset 0 of 20 bytes
+  false
+object missing
+  load(Nope)
+  \__PHP_Incomplete_Class::__set_state(array(    '__PHP_Incomplete_Class_Name' => 'Nope', ))
+object space
+  warn: unserialize(): Error at offset 0 of 15 bytes
+  false
+object backslash
+  warn: unserialize(): Error at offset 0 of 16 bytes
+  false
+object backslash2
+  warn: unserialize(): Error at offset 0 of 13 bytes
+  false
+dup key
+  warn: unserialize(): Error at offset 39 of 40 bytes
+  false
+dup key R
+  array (   0 => 5,   1 => 7, )
+dup slot r
+  warn: unserialize(): Error at offset 29 of 30 bytes
+  false
+dup slot R
+  array (   0 => 5,   1 => 5, )
+dup object
+  warn: unserialize(): Error at offset 56 of 57 bytes
+  false
+dup object self
+  warn: unserialize(): Error at offset 56 of 57 bytes
+  false
+dup prop
+  warn: unserialize(): Error at offset 64 of 65 bytes
+  false
+dup prop R
+  (object) array(    'a' => 5,    'b' => 7, )
+dup prop slot
+  warn: unserialize(): Error at offset 54 of 55 bytes
+  false
+typed prop
+  warn: unserialize(): Error at offset 47 of 48 bytes
+  false
+class SplFileInfo
+  Exception: Unserialization of 'SplFileInfo' is not allowed
+class SplFileObject
+  Exception: Unserialization of 'SplFileObject' is not allowed
+class SplTempFileObject
+  Exception: Unserialization of 'SplTempFileObject' is not allowed
+class DirectoryIterator
+  Exception: Unserialization of 'DirectoryIterator' is not allowed
+class GlobIterator
+  Exception: Unserialization of 'GlobIterator' is not allowed
+class WeakMap
+  Exception: Unserialization of 'WeakMap' is not allowed
+class WeakReference
+  Exception: Unserialization of 'WeakReference' is not allowed
+class Closure
+  Exception: Unserialization of 'Closure' is not allowed
+class PDO
+  Exception: Unserialization of 'PDO' is not allowed
+class ReflectionClass
+  Exception: Unserialization of 'ReflectionClass' is not allowed
+sub info
+  Exception: Unserialization of 'MyInfo' is not allowed
+Exception: Serialization of 'MyInfo' is not allowed
+Exception: Serialization of 'WeakMap' is not allowed
+O:4:"MyIt":1:{s:1:"z";i:1;}
+O:13:"LimitIterator":0:{}
+O:25:"RecursiveIteratorIterator":0:{}
+IteratorIterator: Error
+CallbackFilterIterator: Error
+RecursiveIteratorIterator: Error
+AppendIterator: Error
+ArrayIterator 1 1

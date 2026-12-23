@@ -48,10 +48,74 @@ impl PgSslMode {
     }
 }
 
+/// How a server may ask for the password (libpq `require_auth`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthMethod {
+    /// The server asks for nothing.
+    None,
+    Password,
+    Md5,
+    Scram,
+}
+
+/// Authentication methods the connection string accepts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequireAuth(Vec<AuthMethod>);
+
+impl RequireAuth {
+    /// A list such as `scram-sha-256,md5`, or `!password`, which accepts all others.
+    pub fn parse(list: &str) -> Result<Option<Self>, PgError> {
+        use AuthMethod::{Md5, None as Nothing, Password, Scram};
+        if list.trim().is_empty() {
+            return Ok(None);
+        }
+        let invalid = || {
+            let message = format!("invalid or unsupported require_auth value: \"{list}\"");
+            PgError::new("08006", message)
+        };
+        let mut named = Vec::new();
+        let mut negated = None;
+        for item in list.split(',') {
+            let (not, name) = match item.trim().strip_prefix('!') {
+                Some(name) => (true, name),
+                None => (false, item.trim()),
+            };
+            if negated.replace(not).is_some_and(|before| before != not) {
+                return Err(invalid());
+            }
+            named.push(match name {
+                "none" => Nothing,
+                "password" => Password,
+                "md5" => Md5,
+                "scram-sha-256" => Scram,
+                _ => return Err(invalid()),
+            });
+        }
+        if negated == Some(true) {
+            let all = [Nothing, Password, Md5, Scram];
+            named = all.into_iter().filter(|m| !named.contains(m)).collect();
+        }
+        Ok(Some(Self(named)))
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PgTlsOptions {
     pub mode: PgSslMode,
     pub root_cert: Option<PathBuf>,
+    pub require_auth: Option<RequireAuth>,
+}
+
+impl PgTlsOptions {
+    fn verify_mode(&self) -> VerifyMode {
+        match self.mode {
+            PgSslMode::VerifyFull => VerifyMode::VerifyFull,
+            PgSslMode::VerifyCa => VerifyMode::VerifyCa,
+            // As in libpq: whoever names a root certificate wants it checked.
+            PgSslMode::Require if self.root_cert.is_some() => VerifyMode::VerifyCa,
+            _ => VerifyMode::None,
+        }
+    }
 }
 
 impl Default for PgTlsOptions {
@@ -59,6 +123,7 @@ impl Default for PgTlsOptions {
         Self {
             mode: PgSslMode::Prefer,
             root_cert: None,
+            require_auth: None,
         }
     }
 }
@@ -205,6 +270,37 @@ pub struct PgConnection {
     stream: PgStream,
     in_tx: bool,
     dead: bool,
+    /// The server's `standard_conforming_strings`: a backslash in a literal is just that.
+    standard_strings: bool,
+}
+
+/// Whether to answer a server that asks for the password this way.
+fn check_auth_method(
+    method: AuthMethod,
+    required: Option<&RequireAuth>,
+    private: bool,
+) -> Result<(), PgError> {
+    let why = match required {
+        Some(list) if !list.0.contains(&method) => {
+            "PostgreSQL server asked for an authentication method that require_auth does not allow"
+        }
+        None if method == AuthMethod::Password && !private => {
+            "PostgreSQL server asked for the password in clear text on a connection that is not verified; use sslmode=verify-full, or require_auth=password to allow it"
+        }
+        _ => return Ok(()),
+    };
+    Err(PgError::new("08004", why))
+}
+
+/// How far the server has got with authentication.
+#[derive(PartialEq, Eq)]
+enum AuthState {
+    Start,
+    /// The password was sent, as the server asked.
+    Sent,
+    /// SCRAM is under way, and the server has not proved yet that it knows the password.
+    Scram,
+    ScramDone,
 }
 
 impl PgConnection {
@@ -283,9 +379,23 @@ impl PgConnection {
             stream,
             in_tx: false,
             dead: false,
+            standard_strings: false,
         };
 
         let mut scram: Option<ScramState> = None;
+        let mut state = AuthState::Start;
+        // Whether others can read what is sent, or answer in the server's place.
+        let private = match &conn.stream.transport {
+            Transport::Tls(_) => !matches!(tls.verify_mode(), VerifyMode::None),
+            Transport::Plain(tcp) => tcp.peer_addr().is_ok_and(|a| a.ip().is_loopback()),
+        };
+        let accept = |method: AuthMethod, state: &AuthState| {
+            if *state != AuthState::Start {
+                let why = "PostgreSQL server changed the authentication method half-way";
+                return Err(PgError::new("08004", why));
+            }
+            check_auth_method(method, tls.require_auth.as_ref(), private)
+        };
 
         // Authentication & startup response loop until ReadyForQuery ('Z')
         loop {
@@ -302,14 +412,27 @@ impl PgConnection {
                     let auth_code =
                         i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
                     match auth_code {
-                        0 => {} // AuthenticationOk
+                        0 => match state {
+                            AuthState::Start => accept(AuthMethod::None, &state)?,
+                            AuthState::Scram => {
+                                return Err(PgError::new(
+                                    "08P01",
+                                    "PostgreSQL server ended SCRAM authentication without proving its identity",
+                                ));
+                            }
+                            AuthState::Sent | AuthState::ScramDone => {}
+                        },
                         3 => {
+                            accept(AuthMethod::Password, &state)?;
+                            state = AuthState::Sent;
                             // CleartextPassword
                             let mut pw = password.as_bytes().to_vec();
                             pw.push(0);
                             conn.write_message(b'p', &pw, false)?;
                         }
                         5 => {
+                            accept(AuthMethod::Md5, &state)?;
+                            state = AuthState::Sent;
                             // AuthenticationMD5Password: 4-byte salt follows
                             if payload.len() < 8 {
                                 return Err(PgError::new("08P01", "Malformed MD5 auth challenge"));
@@ -328,6 +451,8 @@ impl PgConnection {
                             conn.write_message(b'p', &resp, false)?;
                         }
                         10 => {
+                            accept(AuthMethod::Scram, &state)?;
+                            state = AuthState::Scram;
                             // AuthenticationSASL: NUL-separated list of mechanisms
                             let mechs = &payload[4..];
                             let supports_scram =
@@ -338,8 +463,8 @@ impl PgConnection {
                                     "PostgreSQL server offered no supported SASL mechanism (SCRAM-SHA-256 required)",
                                 ));
                             }
-                            let (state, initial_msg) = ScramState::start()?;
-                            scram = Some(state);
+                            let (exchange, initial_msg) = ScramState::start()?;
+                            scram = Some(exchange);
                             let mut resp = Vec::new();
                             resp.extend_from_slice(b"SCRAM-SHA-256\0");
                             resp.extend_from_slice(&wire_i32(initial_msg.len())?);
@@ -366,6 +491,7 @@ impl PgConnection {
                                 ));
                             };
                             st.verify_server_final(&payload[4..])?;
+                            state = AuthState::ScramDone;
                         }
                         other => {
                             return Err(PgError {
@@ -386,6 +512,16 @@ impl PgConnection {
             }
         }
         Ok(conn)
+    }
+
+    /// Text as an SQL literal, as the server will read it.
+    pub fn quote(&self, text: &str) -> String {
+        let text = text.replace('\'', "''");
+        if self.standard_strings {
+            format!("'{text}'")
+        } else {
+            format!("'{}'", text.replace('\\', "\\\\"))
+        }
     }
 
     /// Make blocking calls fail once `deadline` has passed. The connection is unusable after
@@ -674,6 +810,11 @@ impl PgConnection {
                 uncertain_commit: is_commit,
             });
         }
+        if tag == b'S'
+            && let Some(value) = payload.strip_prefix(b"standard_conforming_strings\0")
+        {
+            self.standard_strings = value == b"on\0";
+        }
         Ok((tag, payload))
     }
 
@@ -747,15 +888,11 @@ fn negotiate_pg_tls(
 
     match reply[0] {
         b'S' => {
-            let verify = match tls.mode {
-                PgSslMode::VerifyCa => VerifyMode::VerifyCa,
-                PgSslMode::VerifyFull => VerifyMode::VerifyFull,
-                _ => VerifyMode::None,
-            };
-            let tls_stream = TlsStream::connect(tcp, host, verify, tls.root_cert.as_deref())
-                .map_err(|e| {
-                    PgError::new("08006", format!("PostgreSQL TLS failed: {}", e.message))
-                })?;
+            let tls_stream =
+                TlsStream::connect(tcp, host, tls.verify_mode(), tls.root_cert.as_deref())
+                    .map_err(|e| {
+                        PgError::new("08006", format!("PostgreSQL TLS failed: {}", e.message))
+                    })?;
             Ok(Transport::Tls(tls_stream))
         }
         b'N' => {
@@ -850,6 +987,9 @@ impl ScramState {
     }
 
     fn verify_server_final(self, server_final_bytes: &[u8]) -> Result<(), PgError> {
+        if self.expected_server_sig.is_empty() {
+            return Err(PgError::new("08P01", "Unexpected AuthenticationSASLFinal"));
+        }
         let server_final = std::str::from_utf8(server_final_bytes)
             .map_err(|_| PgError::new("08P01", "Invalid UTF-8 in SCRAM server-final-message"))?;
         let sig_b64 = server_final
@@ -1034,5 +1174,45 @@ mod tests {
                 .sqlstate,
             "22021"
         );
+    }
+
+    #[test]
+    fn passwords_are_only_sent_as_allowed() {
+        use AuthMethod::{Md5, None as Nothing, Password, Scram};
+        let allowed = |list: &str, private| {
+            let list = RequireAuth::parse(list).unwrap();
+            [Nothing, Password, Md5, Scram]
+                .map(|m| check_auth_method(m, list.as_ref(), private).is_ok())
+        };
+        // In clear text only if nobody can listen, or if the connection string says so.
+        assert_eq!(allowed("", true), [true, true, true, true]);
+        assert_eq!(allowed("", false), [true, false, true, true]);
+        assert_eq!(allowed("password", false), [false, true, false, false]);
+        assert_eq!(allowed("scram-sha-256", true), [false, false, false, true]);
+        assert_eq!(
+            allowed("md5, scram-sha-256", true),
+            [false, false, true, true]
+        );
+        assert_eq!(allowed("!password,!md5", true), [true, false, false, true]);
+        for list in ["password,!md5", "gss", "SCRAM", "password,"] {
+            assert!(RequireAuth::parse(list).is_err(), "{list}");
+        }
+    }
+
+    #[test]
+    fn a_named_root_certificate_is_checked() {
+        let verify = |mode, cert: Option<&str>| {
+            let options = PgTlsOptions {
+                mode,
+                root_cert: cert.map(PathBuf::from),
+                require_auth: None,
+            };
+            options.verify_mode()
+        };
+        assert!(matches!(verify(PgSslMode::Require, None), VerifyMode::None));
+        let with = verify(PgSslMode::Require, Some("ca.pem"));
+        assert!(matches!(with, VerifyMode::VerifyCa));
+        let full = verify(PgSslMode::VerifyFull, Some("ca.pem"));
+        assert!(matches!(full, VerifyMode::VerifyFull));
     }
 }

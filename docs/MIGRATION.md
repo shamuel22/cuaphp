@@ -68,6 +68,8 @@ INI directives PHPX does not implement are ignored in the CLI, as PHP does with 
 
 - Drivers: `pdo_sqlite` and `pdo_pgsql`. There is no MySQL driver, `mysqli`, or `pgsql` extension.
 - If a connection breaks during `COMMIT`, PDO throws with SQLSTATE `08006`, and `inTransaction()` is false. Whether the transaction took effect is unknown. PHPX never retries it. Check with an idempotency key before you do.
+- PostgreSQL connection strings take `host`, `port`, `dbname`, `user`, `password`, `sslmode`, `sslrootcert`, and `require_auth`. Options about naming, keepalives, and timeouts of the connection are ignored. Any other is an error.
+- The password is not sent in clear text (`password` in `pg_hba.conf`) to another machine unless `sslmode` is `verify-ca` or `verify-full`, or `sslrootcert` is set with `require`. Add `require_auth=password` to allow it. SCRAM and MD5 are not affected.
 - Connections are not persistent. Use a pooler such as PgBouncer.
 
 ## 5. Standard library and extensions

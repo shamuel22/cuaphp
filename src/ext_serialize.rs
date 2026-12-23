@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use crate::bytecode::ClassKind;
-use crate::heap::{ArrayId, ArrayKey, ObjectId, ObjectInstance, PhpArray};
+use crate::heap::{ArrayId, ArrayKey, ObjectId, ObjectInstance, PhpArray, normalize_class_name};
 use crate::native::{Call, Fail, NativeDecl, NativeResult, string};
 use crate::tables::PropMap;
 use crate::value::{Value, format_php_float_repr, given_type_name};
@@ -152,7 +152,8 @@ fn write_object(
     let def = vm.class_def(&class).cloned();
     let shown =
         String::from_utf8_lossy(class.split(|b| *b == 0).next().unwrap_or(&class)).into_owned();
-    if class.contains(&0) || vm.heap.native_handle(oid).is_some() {
+    let refused = class.contains(&0) || vm.heap.native_handle(oid).is_some();
+    if refused || is_unserializable(vm, &class) {
         let msg = format!("Serialization of '{shown}' is not allowed");
         return Err(c.throw(vm, b"Exception", msg));
     }
@@ -188,6 +189,11 @@ fn write_object(
     let present = present.filter(|v| !matches!(v, Value::Undefined));
     for (item, v) in items.iter_mut().zip(present) {
         item.1 = v.clone();
+    }
+    if let Some(def) = &def {
+        let key =
+            |k: &ArrayKey| property_key(Some(def.as_ref()), &k.to_value().to_echo_bytes(&vm.heap));
+        items.retain(|(k, _)| !is_internal_state(def, &key(k)));
     }
     if let Some(def) = &def
         && def.methods.contains_key(b"__sleep".as_slice())
@@ -254,8 +260,6 @@ enum Place {
     Root,
     Element(ArrayId, ArrayKey),
     Property(ObjectId, Vec<u8>),
-    /// Data of `__unserialize()`, or a value that has been replaced.
-    Gone,
 }
 
 struct Reader {
@@ -267,6 +271,10 @@ struct Reader {
     pending: Vec<(ObjectId, Option<ArrayId>)>,
     allowed: Option<Vec<Vec<u8>>>,
     max_depth: usize,
+    /// Values that later ones have replaced. `places` may still point into them.
+    replaced: Vec<Value>,
+    /// Array that takes the internal state of built-in classes, which data must not set.
+    ignored: Option<ArrayId>,
 }
 
 enum Bad {
@@ -347,7 +355,6 @@ impl Reader {
             Place::Root => Some(self.root.clone()),
             Place::Element(id, key) => vm.heap.array(*id).get(key).cloned(),
             Place::Property(oid, key) => vm.heap.object(*oid).props.get(key).cloned(),
-            Place::Gone => None,
         }
     }
 
@@ -358,16 +365,21 @@ impl Reader {
             Place::Element(id, key) => vm.heap.array_mut(*id).insert(key.clone(), v),
             Place::Property(oid, key) => {
                 let object = vm.heap.object_mut(*oid);
-                if !object.prop_order.contains(key) {
+                if !object.props.contains_key(key) {
                     object.prop_order.push(key.clone());
                 }
                 object.props.insert(key.clone(), v)
             }
-            Place::Gone => Some(v),
         };
-        if let Some(old) = old {
-            vm.heap.release_value(&old);
-        }
+        self.replaced.extend(old);
+    }
+
+    /// Place for a value that is read and then forgotten.
+    fn ignored(&mut self, vm: &mut Vm) -> Place {
+        let id = *self
+            .ignored
+            .get_or_insert_with(|| vm.heap.alloc_array(PhpArray::new()));
+        Place::Element(id, ArrayKey::Int(vm.heap.array(id).len() as i64))
     }
 }
 
@@ -428,6 +440,8 @@ fn unserialize(vm: &mut Vm, c: &mut Call) -> NativeResult {
         pending: Vec::new(),
         allowed,
         max_depth,
+        replaced: Vec::new(),
+        ignored: None,
     };
     let mut result = read(vm, c, &mut r, Place::Root, 0);
     for (oid, data) in std::mem::take(&mut r.pending) {
@@ -455,6 +469,10 @@ fn unserialize(vm: &mut Vm, c: &mut Call) -> NativeResult {
             vm.heap.release_array(id);
         }
         vm.heap.release_object(oid);
+    }
+    vm.release_all(std::mem::take(&mut r.replaced));
+    if let Some(id) = r.ignored {
+        vm.heap.release_array(id);
     }
     let root = std::mem::replace(&mut r.root, Value::Null);
     match result {
@@ -493,7 +511,12 @@ fn read(vm: &mut Vm, c: &mut Call, r: &mut Reader, place: Place, depth: usize) -
     let start = r.at;
     let result = read_value(vm, c, r, place, depth);
     // An error in a simple value is reported where the value starts.
-    if matches!(result, Err(Bad::Input)) && !matches!(r.text.get(start), Some(b'a' | b'O')) {
+    let nested = match r.text.get(start) {
+        Some(b'a' | b'O') => true,
+        Some(b'r' | b'R') => r.text[..r.at].ends_with(b";"),
+        _ => false,
+    };
+    if matches!(result, Err(Bad::Input)) && !nested {
         r.at = start;
     }
     result
@@ -506,6 +529,9 @@ fn read_value(
     place: Place,
     depth: usize,
 ) -> Result<(), Bad> {
+    if r.places.len().is_multiple_of(1024) {
+        vm.after_wait(c.frames)?;
+    }
     if depth > r.max_depth {
         let msg = format!(
             "Maximum depth of {} exceeded. The depth limit can be changed using the max_depth unserialize() option or the unserialize_max_depth ini setting",
@@ -567,7 +593,11 @@ fn read_value(
             let from = from.ok_or(Bad::Input)?;
             let v = r.stored(vm, &from).ok_or(Bad::Input)?;
             if kind == b'r' {
-                let v = vm.heap.clone_deref(&v);
+                let v = vm.heap.deref_value(&v).clone();
+                if !matches!(v, Value::Object(_)) {
+                    return Err(Bad::Input);
+                }
+                vm.heap.retain_value(&v);
                 r.store(vm, &place, v);
                 return Ok(());
             }
@@ -595,6 +625,10 @@ fn read_value(
             r.expect(b";")?;
             let i = name.iter().position(|b| *b == b':').ok_or(Bad::Input)?;
             let (class, case) = (&name[..i], &name[i + 1..]);
+            // As in PHP, `allowed_classes` is about objects, not enums.
+            if !is_written_class_name(class) {
+                return Err(Bad::Input);
+            }
             let found = vm.ensure_class_loaded(c.frames, class, c.host)?;
             let def = vm
                 .class_def(class)
@@ -640,14 +674,6 @@ fn read_elements(
             ArrayKey::Bytes(b) => ArrayKey::from_value(&Value::Bytes(b)),
             key => key,
         };
-        // A value that is read twice must not leave a place that points to the second one.
-        if vm.heap.array(id).get(&key).is_some() {
-            for p in &mut r.places {
-                if matches!(p, Place::Element(i, k) if *i == id && *k == key) {
-                    *p = Place::Gone;
-                }
-            }
-        }
         read(vm, c, r, Place::Element(id, key), depth + 1)?;
     }
     r.expect(b"}")
@@ -660,7 +686,12 @@ fn read_object(
     place: &Place,
     depth: usize,
 ) -> Result<(), Bad> {
+    let start = r.at - 2;
     let written = r.quoted()?;
+    if !is_written_class_name(&written) {
+        r.at = start;
+        return Err(Bad::Input);
+    }
     r.expect(b":")?;
     let n = r.size()?;
     r.expect(b"{")?;
@@ -668,7 +699,13 @@ fn read_object(
         Some(list) => list.contains(&written.to_ascii_lowercase()),
         None => true,
     };
-    let known = permitted && vm.ensure_class_loaded(c.frames, &written, c.host)?;
+    // Autoloaders are not asked for classes that PHP itself has.
+    let known = permitted
+        && if crate::vm::is_builtin_class(&written) {
+            vm.load_builtin_class(&normalize_class_name(&written), c.host)
+        } else {
+            vm.ensure_class_loaded(c.frames, &written, c.host)?
+        };
     let def = if known {
         vm.class_def(&written).cloned()
     } else {
@@ -686,6 +723,13 @@ fn read_object(
             }
             if crate::vm::uninstantiable_kind(def.kind).is_some() {
                 return Err(Bad::Input);
+            }
+            if is_unserializable(vm, &def.name) {
+                let msg = format!(
+                    "Unserialization of '{}' is not allowed",
+                    String::from_utf8_lossy(&def.name)
+                );
+                return Err(c.throw(vm, b"Exception", msg).into());
             }
             vm.resolve_class_thunks(c.frames, def, c.host)?;
             vm.allocate_instance(def)
@@ -730,6 +774,11 @@ fn read_object(
     for _ in 0..n {
         let name = r.key()?.to_value().to_echo_bytes(&vm.heap);
         let key = property_key(def.as_deref(), &name);
+        if def.as_deref().is_some_and(|d| is_internal_state(d, &key)) {
+            let place = r.ignored(vm);
+            read(vm, c, r, place, depth + 1)?;
+            continue;
+        }
         if let Some(d) = &def
             && let Some(p) = d.properties.iter().find(|p| p.key == key)
             && let Some(hint) = &p.type_hint
@@ -765,6 +814,28 @@ fn read_object(
         r.pending.push((object, None));
     }
     Ok(())
+}
+
+/// Whether serialized data may name this class.
+fn is_written_class_name(name: &[u8]) -> bool {
+    crate::vm::is_class_name(name) && name[0] != b'\\'
+}
+
+/// Classes that stand for something outside the data, such as a file.
+fn is_unserializable(vm: &Vm, class: &[u8]) -> bool {
+    [&b"SplFileInfo"[..], b"WeakMap"]
+        .iter()
+        .any(|c| vm.class_is_instance_of(class, c))
+}
+
+/// Whether a property is one that built-in classes keep for themselves and PHP does not have.
+fn is_internal_state(def: &crate::heap::ClassDef, key: &[u8]) -> bool {
+    def.properties.iter().any(|p| {
+        p.key == key
+            && p.name.starts_with(b"__")
+            && p.visibility == crate::bytecode::Visibility::Private
+            && crate::vm::is_builtin_class(&p.owner_class)
+    })
 }
 
 /// Name a serialized property is stored under in an object.

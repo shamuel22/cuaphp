@@ -630,7 +630,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
         },
     ),
     (
-        "hash_hmac(string $algo, string $data, string $key, bool $binary = false)",
+        "hash_hmac(string $algo, string $data, #[\\SensitiveParameter] string $key, bool $binary = false)",
         |vm, c| {
             known(vm, c, 0, true)?;
             Ok(match hmac_algo(&c.text(0), c.bytes(2), c.bytes(1)) {
@@ -640,7 +640,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
         },
     ),
     (
-        "hash_pbkdf2(string $algo, string $password, string $salt, int $iterations, int $length = 0, bool $binary = false, array $options = [])",
+        "hash_pbkdf2(string $algo, #[\\SensitiveParameter] string $password, string $salt, int $iterations, int $length = 0, bool $binary = false, array $options = [])",
         hash_pbkdf2,
     ),
     ("hash_algos()", |vm, _| {
@@ -658,7 +658,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
         Ok(array_value(vm, out))
     }),
     (
-        "hash_equals(mixed $known_string, mixed $user_string)",
+        "hash_equals(#[\\SensitiveParameter] mixed $known_string, #[\\SensitiveParameter] mixed $user_string)",
         hash_equals,
     ),
     ("md5(string $string, bool $binary = false)", |_, c| {

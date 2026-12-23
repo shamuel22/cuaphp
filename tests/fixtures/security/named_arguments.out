@@ -1,0 +1,29 @@
+html direct: "&quot;&#039;&lt;"
+html array: "&quot;&#039;&lt;&amp;"
+html spread: "&quot;&#039;&lt;&amp;"
+html closure: "&quot;&#039;&lt;"
+html fromCallable: "&quot;&#039;&lt;"
+required missing: ArgumentCountError: htmlspecialchars(): Argument #1 ($string) not passed
+required middle: ArgumentCountError: str_replace(): Argument #2 ($replace) not passed
+explode: ["a","b","c"]
+json: {"a":{"b":1}}
+in_array: false
+undefined var: [Undefined variable $nope] [strlen(): Passing null to parameter #1 ($string) of type string is deprecated] 0
+undefined spread: [Undefined variable $nope] "NULL"
+null given: "null"
+array_slice: {"1":2,"2":3}
+number_format: "1.235"
+user: [1,"B",3]
+user mixed: [1,"B",3]
+user pos after named: Error: Cannot use positional argument after named argument
+user unknown: Error: Unknown named parameter $z
+variadic: [1,{"z":2}]
+static: [9,1]
+magic: Error: Cannot use positional argument after named argument
+int keys: [1,2,"C"]
+builtin unknown: Error: Unknown named parameter $str
+builtin twice: Error: Named parameter $string overwrites previous argument
+user twice: Error: Named parameter $a overwrites previous argument
+forward: [1,"B",3]
+closure: "ab"
+spread twice: Error: Named parameter $string overwrites previous argument

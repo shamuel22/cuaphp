@@ -9,11 +9,11 @@ use crate::vm::{E_WARNING, Vm};
 
 pub(crate) const FUNCTIONS: &[NativeDecl] = &[
     (
-        "password_hash(string $password, string|int|null $algo, array $options = [])",
+        "password_hash(#[\\SensitiveParameter] string $password, string|int|null $algo, array $options = [])",
         password_hash,
     ),
     (
-        "password_verify(string $password, string $hash)",
+        "password_verify(#[\\SensitiveParameter] string $password, string $hash)",
         password_verify,
     ),
     ("password_get_info(string $hash)", password_get_info),

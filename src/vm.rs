@@ -13,9 +13,8 @@ pub(crate) mod throwables;
 pub use crate::budget::ExecutionBudget;
 use crate::budget::{CHECK_INTERVAL, LimitKind, Meter};
 use crate::bytecode::{
-    CallSpec, ClassKind, ConstId, Constant, FetchMode, FuncId, FuncRef, FunctionChunk,
-    GLOBAL_SCOPE, IncludeKind, Instruction, NameRef, Program, Reg, TypeHint, UnitId, Visibility,
-    verify_program,
+    CallSpec, ClassKind, ConstId, Constant, FetchMode, FuncId, FuncRef, FunctionChunk, IncludeKind,
+    Instruction, NameRef, Program, Reg, TypeHint, UnitId, Visibility, verify_program,
 };
 use crate::capability::Capabilities;
 use crate::codecache::{CodeCache, FileId};
@@ -354,14 +353,6 @@ pub struct Vm {
 
 /// Both operands of the running instruction, if they are plain integers.
 #[inline]
-/// Splits a variable's name from the mark of `$GLOBALS['name']`.
-fn global_name(name: &[u8]) -> (bool, &[u8]) {
-    match name.strip_prefix(GLOBAL_SCOPE) {
-        Some(name) => (true, name),
-        None => (false, name),
-    }
-}
-
 fn int_operands(frames: &[CallFrame], lhs: Reg, rhs: Reg) -> Option<(i64, i64)> {
     let regs = &frames.last()?.regs;
     match (&regs[lhs.0 as usize], &regs[rhs.0 as usize]) {
@@ -1990,12 +1981,15 @@ impl Vm {
                     let msg = "Assigning a reference to a static property is not supported";
                     return Err(self.error(frames, msg));
                 }
-                Instruction::BindDynVar { dst_slot, name } => {
+                Instruction::BindDynVar {
+                    dst_slot,
+                    name,
+                    global,
+                } => {
                     let v = self.read_deref(frames, name);
-                    let name = self.stringify(frames, v, host)?;
-                    let (outer, name) = global_name(&name);
-                    let scopes = if outer { 1 } else { frames.len() };
-                    if !outer && name == b"this" {
+                    let name = &self.stringify(frames, v, host)?[..];
+                    let scopes = if global { 1 } else { frames.len() };
+                    if !global && name == b"this" {
                         return Err(self.error(frames, "Cannot re-assign $this"));
                     }
                     let scope = self.scope_of(&frames[..scopes], name);
@@ -2005,23 +1999,25 @@ impl Vm {
                     }
                     self.rebind_slot(frames, dst_slot, Value::Ref(cell));
                 }
-                Instruction::SetDynVarRef { name, src_slot } => {
+                Instruction::SetDynVarRef {
+                    name,
+                    src_slot,
+                    global,
+                } => {
                     let v = self.read_deref(frames, name);
-                    let name = self.stringify(frames, v, host)?;
-                    let (outer, name) = global_name(&name);
-                    if !outer && name == b"this" {
+                    let name = &self.stringify(frames, v, host)?[..];
+                    if !global && name == b"this" {
                         return Err(self.error(frames, "Cannot re-assign $this"));
                     }
                     let cell = self.ensure_var_ref(frames, src_slot);
                     self.heap.retain_ref(cell);
-                    let scopes = if outer { 1 } else { frames.len() };
+                    let scopes = if global { 1 } else { frames.len() };
                     self.bind_var(&mut frames[..scopes], name, cell);
                 }
-                Instruction::UnsetDynVar { name } => {
+                Instruction::UnsetDynVar { name, global } => {
                     let v = self.read_deref(frames, name);
-                    let name = self.stringify(frames, v, host)?;
-                    let (outer, name) = global_name(&name);
-                    let scopes = if outer { 1 } else { frames.len() };
+                    let name = &self.stringify(frames, v, host)?[..];
+                    let scopes = if global { 1 } else { frames.len() };
                     let top = scopes - 1;
                     if frames[top].shares_scope {
                         // Unbound in the including files as well.
@@ -2050,12 +2046,16 @@ impl Vm {
                     };
                     self.heap.release_value(&old);
                 }
-                Instruction::ReadDynVar { dst, name, quiet } => {
+                Instruction::ReadDynVar {
+                    dst,
+                    name,
+                    global,
+                    quiet,
+                } => {
                     let v = self.read_deref(frames, name);
-                    let name = self.stringify(frames, v, host)?;
-                    let (outer, name) = global_name(&name);
-                    let scopes = if outer { 1 } else { frames.len() };
-                    let val = if outer && name.is_empty() {
+                    let name = &self.stringify(frames, v, host)?[..];
+                    let scopes = if global { 1 } else { frames.len() };
+                    let val = if global && name.is_empty() {
                         let all = self.visible_variables(&frames[..1]);
                         Value::Array(self.heap.alloc_array(all))
                     } else {
@@ -2063,7 +2063,7 @@ impl Vm {
                             Value::Undefined => {
                                 if !quiet {
                                     let var = String::from_utf8_lossy(name);
-                                    let kind = if outer { "global " } else { "" };
+                                    let kind = if global { "global " } else { "" };
                                     let msg = format!("Undefined {kind}variable ${var}");
                                     self.emit_warning(host, msg, unit_id, line);
                                 }
@@ -4348,6 +4348,10 @@ impl Vm {
         if self.load_builtin_class(&key, host) || self.load_preloaded_class(frames, &key, host)? {
             return Ok(true);
         }
+        let class_name = class_name.strip_prefix(b"\\").unwrap_or(class_name);
+        if !is_class_name(class_name) {
+            return Ok(false);
+        }
         let loaders = self.autoloaders.clone();
         for cb in &loaders {
             self.heap.retain_value(cb);
@@ -4497,29 +4501,50 @@ impl Vm {
         args: Vec<Value>,
         host: &mut dyn Host,
     ) -> Result<Value, Diagnostic> {
+        let args = args.into_iter().map(|v| (None, v)).collect();
+        self.invoke_callable_named(frames, callee, args, host)
+    }
+
+    /// As [`Self::invoke_callable_returning_value`], with the names of named arguments.
+    pub(crate) fn invoke_callable_named(
+        &mut self,
+        frames: &mut Vec<CallFrame>,
+        callee: Value,
+        args: Vec<(Option<Vec<u8>>, Value)>,
+        host: &mut dyn Host,
+    ) -> Result<Value, Diagnostic> {
         let resolved = match self.resolve_callable(frames, &callee, host) {
             Ok(r) => r,
             Err(diag) => {
-                self.release_all(args);
+                self.release_all(args.into_iter().map(|(_, v)| v));
                 self.heap.release_value(&callee);
                 return Err(diag);
             }
         };
         let result = match resolved {
-            Ok(ResolvedCallable::User(target)) => self.invoke_callee(frames, target, args, host),
+            Ok(ResolvedCallable::User(target)) => self.invoke_named(frames, target, args, host),
             Ok(ResolvedCallable::Magic(target, mname)) => {
                 let mut packed = PhpArray::new();
-                for a in args {
-                    packed.push(a);
+                for (name, v) in args {
+                    match name {
+                        Some(name) => drop(packed.insert(ArrayKey::Bytes(name), v)),
+                        None => drop(packed.push(v)),
+                    }
                 }
                 let packed = Value::Array(self.heap.alloc_array(packed));
                 self.invoke_callee(frames, target, vec![Value::Bytes(mname), packed], host)
             }
             Ok(ResolvedCallable::Builtin(name)) => {
-                self.invoke_builtin_with_values(frames, &name, args, host)
+                match crate::native::place_named_args(&name, args) {
+                    Ok(args) => self.invoke_builtin_with_values(frames, &name, args, host),
+                    Err((msg, args)) => {
+                        self.release_all(args);
+                        Err(self.error(frames, msg))
+                    }
+                }
             }
             Err(reason) => {
-                self.release_all(args);
+                self.release_all(args.into_iter().map(|(_, v)| v));
                 Err(self.raise_error(frames, b"TypeError", reason))
             }
         };
@@ -6958,6 +6983,13 @@ fn builtin_class_ancestors(class: &str) -> &'static [&'static str] {
         "reflectionattribute" => &["reflector"],
         _ => &[],
     }
+}
+
+/// Whether a name consists of the characters PHP accepts in class names. Autoloaders turn names
+/// into paths, so nothing else may reach them.
+pub(crate) fn is_class_name(name: &[u8]) -> bool {
+    let part = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\\') || *b >= 0x80;
+    !name.is_empty() && name.iter().all(part)
 }
 
 pub(crate) fn is_builtin_class(name: &[u8]) -> bool {

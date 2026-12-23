@@ -33,8 +33,12 @@ trait __SplMembers
         foreach ($members as $name => $value) {
             $scope = static::class;
             if (is_string($name) && $name !== '' && $name[0] === "\0") {
-                [, $class, $name] = explode("\0", $name, 3);
-                $scope = $class === '*' ? $scope : $class;
+                [, $class, $name] = explode("\0", $name, 3) + ['', '', ''];
+                $scope = is_a($this, $class) ? $class : $scope;
+            }
+            // The state of the built-in class itself has been checked and set by now.
+            if (strcasecmp($scope, self::class) === 0 && property_exists(self::class, $name)) {
+                continue;
             }
             $set = function () use ($name, $value) {
                 $this->$name = $value;
