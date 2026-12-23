@@ -4,10 +4,10 @@
 
 | Version | Security fixes |
 |---|---|
-| `0.1.0-rc.3` and later release candidates | The latest one only |
-| `0.1.0-rc.2` and earlier versions | No. `0.1.0-rc.2` has 43 known medium-severity defects, and `0.1.0-rc.1` also four of high severity |
+| `0.1.0-rc.4` and later release candidates | The latest one only |
+| `0.1.0-rc.3` and earlier versions | No. `0.1.0-rc.3` has 2 known medium-severity defects (`str_replace`/`str_ireplace` time budget and `--snapshot` timeout), `0.1.0-rc.2` has 43 medium-severity defects, and `0.1.0-rc.1` also four of high severity |
 
-PHPX `0.1.0-rc.3` is a **release candidate**, not a stable release. It has not run for 24 hours under load, has been measured on one machine only, and no person or company outside the project has audited it. Do not entrust it with production data without your own tests. Its supported profile is stated in [README.md](README.md), and how fixes are made in [docs/SERVICE.md](docs/SERVICE.md#maintenance-policy).
+PHPX `0.1.0-rc.4` is a **release candidate**, not a stable release. It has not completed its 24-hour soak under load yet, and no person or company outside the project has audited it. Do not entrust it with production data without your own tests. Its supported profile is stated in [README.md](README.md), and how fixes are made in [docs/SERVICE.md](docs/SERVICE.md#maintenance-policy).
 
 ## Reporting a Vulnerability
 
@@ -32,12 +32,12 @@ We will acknowledge receipt as promptly as possible, coordinate a verified fix w
 
 ## Security Audit of the Engine
 
-After `0.1.0-rc.1`, the whole repository was audited with AI models (Claude Opus 5.6, following Cloudflare's [security-audit-skill](https://github.com/cloudflare/security-audit-skill)). One set of agents reviewed the code, and others checked every finding against it. **This does not replace an audit by an outside person or company.** Most findings were confirmed by reading the code, not by running it. There was no fuzzing, the C libraries were not audited, and a last pass over the interactions between components has not been made.
+After `0.1.0-rc.1`, the whole repository was audited with AI models (Claude Opus 5.6, following Cloudflare's [security-audit-skill](https://github.com/cloudflare/security-audit-skill)): unit-by-unit review, independent second-pass verification, and a final runtime cross-component review on `0.1.0-rc.3`. **This does not replace an audit by an outside person or company.** There was no long-running sanitizer fuzzing, and the system C libraries were not audited.
 
 - **Critical:** none found.
 - **High:** four, all fixed in `0.1.0-rc.2` with regression tests. The [changelog](CHANGELOG.md) describes them.
-- **Medium:** 43, all fixed in `0.1.0-rc.3`.
-- **Low:** a few are fixed, and most are open. Most of them let a request or a script exceed a time or memory budget. Others concern what a script of the restricted profile can learn about, or in one case do to, files outside its allowlist. Details are published with each fix.
+- **Medium:** 43 fixed in `0.1.0-rc.3`, plus two found in the cross-component review fixed in `0.1.0-rc.4` (0 open).
+- **Low:** the highest-impact items (including worker-aborting memory copies, exception-chain formatting, compiled-regex cache caps, PDO DSN exposure, and NUL-prefixed property access) are fixed in `0.1.0-rc.4`; remaining low-severity findings are deferred to `0.2.0`. Details are published with each fix.
 
 Until those are closed and PHPX is stable, do not expose it to clients you do not trust without limits in front of it, and do not use the restricted profile to separate parties that do not trust each other.
 
@@ -49,7 +49,7 @@ Until those are closed and PHPX is stable, do not expose it to clients you do no
 |---|---:|---|---|
 | `phpx-openssl` | 31 | OpenSSL 3 | One TLS client connection per value. It owns its socket and closes it after OpenSSL has let go of it. TLS 1.2 or later. |
 | `phpx-pdo-sqlite` | 69 | SQLite 3 | One connection per value. Statements never leave a call. Text and blobs are copied in both directions. `fts3_tokenizer()`, which works with raw pointers, is refused. In the restricted profile, a file system layer of our own passes calls on to that of SQLite. |
-| `phpx-pcre2` | 12 | PCRE2 | One compiled pattern per value. Match data never leaves a call. While it matches, PCRE2 calls back a function of ours that asks whether the time is up. |
+| `phpx-pcre2` | 13 | PCRE2 | One compiled pattern per value. Match data never leaves a call. While it matches, PCRE2 calls back a function of ours that asks whether the time is up. |
 | `phpx-zlib` | 9 | zlib | Nothing: each call takes and returns bytes. |
 | `phpx-os` | 12 | glibc | Numbers, one path that is copied, and the memory allocator. Clocks, limits, and signals. |
 

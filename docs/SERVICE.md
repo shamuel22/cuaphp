@@ -43,9 +43,9 @@ Moving the link changes nothing until the signal. A release whose `index.php` (o
 To go back to an earlier version of PHPX itself, keep the previous binary. Session files, databases, and code need no conversion between versions, unless the [changelog](../CHANGELOG.md) says so. The code cache of another version is never used.
 
 ```bash
-install -m 755 phpx-0.1.0-rc.3 /usr/local/lib/phpx/       # one file per version
-/usr/local/lib/phpx/phpx-0.1.0-rc.3 -r 'echo "ok\n";'     # it runs on this machine
-ln -sfn phpx-0.1.0-rc.3 /usr/local/lib/phpx/current
+install -m 755 phpx-0.1.0-rc.4 /usr/local/lib/phpx/       # one file per version
+/usr/local/lib/phpx/phpx-0.1.0-rc.4 -r 'echo "ok\n";'     # it runs on this machine
+ln -sfn phpx-0.1.0-rc.4 /usr/local/lib/phpx/current
 systemctl restart phpx                                    # drains, then starts the new one
 ```
 

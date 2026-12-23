@@ -6,7 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-Found by a last pass of the security audit, over the interactions between components.
+## [0.1.0-rc.4] - 2026-12-23
+
+A security release closing the final cross-component audit pass on `0.1.0-rc.3` (two medium-severity defects — including a correction to `0.1.0-rc.3`'s text-search note, which did not cover `str_replace()` / `str_ireplace()` — plus ten low-severity memory, DoS, and data-exposure fixes). Upgrade from `0.1.0-rc.3`. It is still not a stable release: the 24-hour soak of this exact binary has not completed yet.
 
 ### Security
 - `str_replace()` and `str_ireplace()` take linear time whatever the text, and check the time limit. `0.1.0-rc.3` had fixed the other searches, but not these.
