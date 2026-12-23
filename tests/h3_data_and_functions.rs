@@ -283,3 +283,40 @@ echo $sum, "\n";
         start.elapsed()
     );
 }
+
+#[test]
+fn foreach_by_ref_preserves_pointer_across_shift_unshift_and_splice() {
+    let code = br#"<?php
+$a = [1, 2, 3, 4];
+$s1 = [];
+foreach ($a as &$v) { $s1[] = $v; array_shift($a); }
+echo implode(",", $s1), ":", count($a), "|";
+
+$a = [1, 2, 3];
+$s2 = [];
+foreach ($a as &$v) {
+    $s2[] = $v;
+    if ($v === 2) array_unshift($a, 0, 0, 0, 0, 0, 0, 0, 0);
+}
+echo implode(",", $s2), ":", count($a), "|";
+
+$a = [0, 1, 2, 3, 4]; $done = 0; $s3 = [];
+foreach ($a as &$v) { $s3[] = $v; if (!$done && $v === 3) { $done = 1; array_splice($a, 1, 2); } }
+echo implode(",", $s3), "|";
+
+$a = [0, 1, 2, 3, 4]; $done = 0; $s4 = [];
+foreach ($a as &$v) { $s4[] = $v; if (!$done && $v === 0) { $done = 1; array_splice($a, 2, 2, ['x', 'y']); } }
+echo implode(",", $s4), "|";
+
+$a = [0, 1, 2, 3, 4]; $done = 0; $s5 = [];
+foreach ($a as &$v) { $s5[] = $v; if (!$done && $v === 2) { $done = 1; array_splice($a, 1, 3, ['x', 'y']); } }
+echo implode(",", $s5), "\n";
+"#;
+    let src = source_from_bytes("foreach_ref_shift_unshift_splice.php", code.to_vec());
+    let mut host = BufferHost::default();
+    execute_source(&src, &mut host, ExecutionBudget::default()).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&host.stdout),
+        "1,2,3,4:0|1,2,3:11|0,1,2,3,4|0,1,x,y,4|0,1,2,4\n"
+    );
+}

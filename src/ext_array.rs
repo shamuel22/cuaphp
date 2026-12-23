@@ -535,11 +535,44 @@ fn array_multisort(vm: &mut Vm, c: &mut Call) -> NativeResult {
 
 // --- Taking apart and putting together ---
 
+/// Keep active `foreach ($a as &$v)` iterators aligned when `array_shift`, `array_unshift`, or
+/// `array_splice` compacts and shifts `id` in place (matching PHP 8.5).
+fn adjust_foreach_refs(
+    vm: &Vm,
+    frames: &mut [crate::vm::CallFrame],
+    id: ArrayId,
+    start: usize,
+    removed: usize,
+    inserted: usize,
+) {
+    let end = start + removed;
+    for frame in frames.iter_mut() {
+        let Some(cold) = frame.cold.as_deref_mut() else {
+            continue;
+        };
+        for target in &mut cold.foreach_stack {
+            if let crate::heap::ForeachTarget::RefArray { ref_id, pos } = target
+                && matches!(vm.heap.ref_val(*ref_id), Value::Array(aid) if *aid == id)
+            {
+                let live_pos = vm.heap.array(id).live_count_before(*pos);
+                *pos = if live_pos < start || (live_pos == start && removed > 0) {
+                    live_pos
+                } else if live_pos >= end {
+                    live_pos - removed + inserted
+                } else {
+                    start + inserted
+                };
+            }
+        }
+    }
+}
+
 fn array_shift(vm: &mut Vm, c: &mut Call) -> NativeResult {
     if array_arg(c, 0).is_none_or(|id| vm.heap.array(id).is_empty()) {
         return Ok(Value::Null);
     }
     let id = c.own_array(vm, 0)?;
+    adjust_foreach_refs(vm, c.frames, id, 0, 1, 0);
     let Some(raw) = vm.heap.array_mut(id).shift() else {
         return Ok(Value::Null);
     };
@@ -564,6 +597,7 @@ fn array_unshift(vm: &mut Vm, c: &mut Call) -> NativeResult {
     for arg in &mut c.args[1..] {
         prefix.push(std::mem::replace(arg, Value::Null));
     }
+    adjust_foreach_refs(vm, c.frames, id, 0, 0, add);
     vm.heap.array_mut(id).unshift(prefix);
     Ok(Value::Int(vm.heap.array(id).len() as i64))
 }
@@ -623,6 +657,7 @@ fn array_splice(vm: &mut Vm, c: &mut Call) -> NativeResult {
             }
         }
     }
+    adjust_foreach_refs(vm, c.frames, id, start, end - start, replacement.len());
     let drained = vm
         .heap
         .array_mut(id)

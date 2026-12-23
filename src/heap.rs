@@ -321,6 +321,17 @@ impl PhpArray {
         }
     }
 
+    /// Number of live entries strictly before internal slot position `pos`.
+    pub fn live_count_before(&self, pos: usize) -> usize {
+        match &self.storage {
+            Storage::Packed(items) => pos.min(items.len()),
+            Storage::Mixed { entries, .. } => entries[..pos.min(entries.len())]
+                .iter()
+                .filter(|e| e.is_some())
+                .count(),
+        }
+    }
+
     /// First live slot index `>= from`, or `None` if past the end.
     #[inline]
     pub fn next_live(&self, from: usize) -> Option<usize> {

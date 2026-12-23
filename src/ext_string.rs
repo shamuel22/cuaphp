@@ -382,11 +382,11 @@ fn strtr(vm: &mut Vm, c: &mut Call) -> NativeResult {
 
 // --- Searching ---
 
-fn folded(b: &[u8], fold: bool) -> Vec<u8> {
+fn folded(b: &[u8], fold: bool) -> std::borrow::Cow<'_, [u8]> {
     if fold {
-        b.to_ascii_lowercase()
+        std::borrow::Cow::Owned(b.to_ascii_lowercase())
     } else {
-        b.to_vec()
+        std::borrow::Cow::Borrowed(b)
     }
 }
 
