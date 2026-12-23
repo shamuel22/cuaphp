@@ -4,10 +4,10 @@
 
 | Version | Security fixes |
 |---|---|
-| `0.1.0-rc.1` and later release candidates | The latest one only |
-| Earlier versions | No |
+| `0.1.0-rc.2` and later release candidates | The latest one only |
+| `0.1.0-rc.1` and earlier versions | No. `0.1.0-rc.1` has four known high-severity defects |
 
-PHPX `0.1.0-rc.1` is a **release candidate**, not a stable release. It has not run for 24 hours under load, has been measured on one machine only, and nobody outside the project has audited it. Do not entrust it with production data without your own tests. Its supported profile is stated in [README.md](README.md), and how fixes are made in [docs/SERVICE.md](docs/SERVICE.md#maintenance-policy).
+PHPX `0.1.0-rc.2` is a **release candidate**, not a stable release. It has not run for 24 hours under load, has been measured on one machine only, and no person or company outside the project has audited it. Do not entrust it with production data without your own tests. Its supported profile is stated in [README.md](README.md), and how fixes are made in [docs/SERVICE.md](docs/SERVICE.md#maintenance-policy).
 
 ## Reporting a Vulnerability
 
@@ -30,6 +30,16 @@ We will acknowledge receipt as promptly as possible, coordinate a verified fix w
 - **Isolation Boundaries:** An in-process VM alone is not a sandbox for hostile untrusted code. Multi-tenant isolation requires OS-level boundaries alongside PHPX's request isolation and resource budgets.
 - **Service:** `docs/SERVICE.md` states what the worker processes, budgets, and restricted profile guarantee, and what they do not.
 
+## Security Audit of the Engine
+
+After `0.1.0-rc.1`, the whole repository was audited with AI models (Claude Opus 5.6, following Cloudflare's [security-audit-skill](https://github.com/cloudflare/security-audit-skill)). One set of agents reviewed the code, and others checked every finding against it. **This does not replace an audit by an outside person or company.** Most findings were confirmed by reading the code, not by running it. There was no fuzzing, the C libraries were not audited, and a last pass over the interactions between components has not been made.
+
+- **Critical:** none found.
+- **High:** four, all fixed in `0.1.0-rc.2` with regression tests. The [changelog](CHANGELOG.md) describes them.
+- **Medium and low:** open. They are mostly requests that take more time or memory than the budgets allow, and ways around the file allowlist of the restricted profile. Details are published with each fix.
+
+Until then, do not expose PHPX to clients you do not trust without limits in front of it, and do not use the restricted profile to separate parties that do not trust each other.
+
 ## Native Code Audit
 
 `unsafe` code exists only in five small crates, each of which exposes a safe interface. The engine (`src/`) forbids it (`#![forbid(unsafe_code)]`). Every `unsafe` block states why it is sound, and Clippy rejects one that does not (`undocumented_unsafe_blocks`).
@@ -37,12 +47,12 @@ We will acknowledge receipt as promptly as possible, coordinate a verified fix w
 | Crate | `unsafe` blocks | Library | What crosses the boundary |
 |---|---:|---|---|
 | `phpx-openssl` | 30 | OpenSSL 3 | One TLS client connection per value. It owns its socket and closes it after OpenSSL has let go of it. TLS 1.2 or later. |
-| `phpx-pdo-sqlite` | 44 | SQLite 3 | One connection per value. Statements never leave a call. Text and blobs are copied in both directions. |
+| `phpx-pdo-sqlite` | 46 | SQLite 3 | One connection per value. Statements never leave a call. Text and blobs are copied in both directions. `fts3_tokenizer()`, which works with raw pointers, is refused. |
 | `phpx-pcre2` | 11 | PCRE2 | One compiled pattern per value. Match data never leaves a call. |
 | `phpx-zlib` | 9 | zlib | Nothing: each call takes and returns bytes. |
 | `phpx-os` | 12 | glibc | Numbers, one path that is copied, and the memory allocator. Clocks, limits, and signals. |
 
-The project itself audited these crates before release `0.1.0-rc.1`. That is not an independent audit. For every block we checked the lifetime and ownership of each pointer, integer conversions of lengths, error paths, use from several threads, and callbacks. Findings, all fixed:
+The project itself audited these crates before release `0.1.0-rc.1`, apart from the audit above. For every block we checked the lifetime and ownership of each pointer, integer conversions of lengths, error paths, use from several threads, and callbacks. Findings, all fixed:
 
 - `phpx-openssl`: the socket's timeout was ignored inside TLS, so a silent PostgreSQL server could hold a worker until the supervisor killed it. Errors left by an earlier call could be reported for the next one.
 - `phpx-zlib`: inputs over 4 GiB were cut off without an error.

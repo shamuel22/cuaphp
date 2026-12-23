@@ -6,11 +6,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0-rc.2] - 2026-12-23
+
+A security release. Upgrade from `0.1.0-rc.1`, which stays vulnerable to the four defects below. It is still not a stable release: the 24-hour soak has not been completed, and medium-severity findings of the audit remain open ([SECURITY.md](SECURITY.md#security-audit-of-the-engine)).
+
 ### Fixed
 - Embed the public-domain IANA `2026f` main-format time zone database (`src/date/tzdb.zlib`, built by `tools/tzdb/build_tzdb.py`) so `date` / `DateTimeZone` match PHP 8.5 consistently across Linux distributions (closing the Ubuntu 24.04 rearguard `tzdata` `Africa/Casablanca` DST discrepancy caught during clean second-machine verification) and run even without host `/usr/share/zoneinfo`.
 
 ### Security
-Fixes for the high-severity findings of the independent security audit:
+Fixes for the four high-severity findings of the [security audit](SECURITY.md#security-audit-of-the-engine) of `0.1.0-rc.1`, which was made with AI models. Each has a regression test:
 - A time zone offset with non-ASCII bytes is now an ordinary invalid zone. It used to end the process, and with it the HTTP worker.
 - The HTTP request line must be exactly `method target version`, separated by single spaces and in visible ASCII; anything else is answered with 400, and an unknown HTTP version with 505. It used to be split on any Unicode whitespace, so that a request could name another script than the one a reverse proxy had checked. Clients must percent-encode non-ASCII characters in URLs.
 - User code that runs while `$_SESSION` is encoded or decoded can no longer redirect the session's files. Only a valid session ID can name a file, and data is written only while the session that was locked is still open.

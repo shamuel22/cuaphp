@@ -9,10 +9,10 @@ PHPX targets observable behavioral parity with pinned official PHP releases. We 
 | **PHP Version** | PHP `8.5.14` (CLI SAPI, 64-bit integers, NTS) |
 | **Platform** | Linux `x86_64` |
 | **Execution Path** | Independent Rust runtime (zero Zend / `libphp` in execution path) |
-| **PHPX version** | `0.1.0-rc.1` (versioned independently from PHP) |
+| **PHPX version** | `0.1.0-rc.2` (versioned independently from PHP) |
 | **Included** | Command-line scripts. The *Classic Supervised HTTP* service: `phpx serve`, one request at a time per worker process, in the `classic` or `restricted` profile |
 | **Extensions** | Core, ctype, date, filter, hash, json, mbstring, pcre, PDO, pdo_pgsql, pdo_sqlite, Reflection, session, SPL, standard, zlib. Several are partial: see the counts and gaps below |
-| **Status** | Release candidate. Every case of the suites in this repository passes. Not done: the 24-hour soak, and a test of the exact binary on a second machine |
+| **Status** | Release candidate. Every case of the suites in this repository passes. Not done: the 24-hour soak, a test of the exact binary on a second machine, and fixes for the medium and low findings of the [security audit](SECURITY.md#security-audit-of-the-engine) |
 
 **Not included:** other operating systems and architectures, the development server `phpx -S` in production, other databases, ZTS, frameworks, and Composer. They may work, but nobody has verified them.
 
@@ -20,14 +20,14 @@ PHPX targets observable behavioral parity with pinned official PHP releases. We 
 
 | Check | Result | Repeat it with |
 |---|---|---|
-| Rust tests, debug and release | 159 of 159 | `cargo test --workspace --locked` |
+| Rust tests, debug and release | 166 of 166 | `cargo test --workspace --locked` |
 | Recorded-output language tests, included above | 22 fixtures, each identical to PHP 8.5.14 | `cargo test --test language_fixtures` |
 | Differential cases | 20 of 20 | `tools/compat/compare.py` |
 | HTTP and PDO parity, through `phpx -S` and `phpx serve` | 10 of 10 each | `tools/compat/verify_h6_parity.py` |
 | The same suites with each optimization and all together | 7 combinations, all pass | `tools/compat/matrix.py` |
 | Official PHPT corpus | 6,713 of 14,069 pass | `tools/compat/phpt_corpus.py` |
 | Runs without PHP | No `libphp`, no `PATH` | CI, step *Verify PHP-less binary execution* |
-| Soak | Passed: 59,852 requests in 5 minutes, not 24 hours | [Report](reports/h9-soak-5min.json), [how to run it](docs/SOAK.md) |
+| Soak | Passed: 52,688 requests in 5 minutes, not 24 hours | [Report](reports/h9-soak-5min-rc2.json), [how to run it](docs/SOAK.md) |
 
 ## Consolidated Test Outcome Taxonomy
 
@@ -101,7 +101,7 @@ Not part of the corpus: tests of extensions PHPX does not have (cURL, DOM, GD, i
 python3 tools/compat/phpt_corpus.py --php .local/php-8.5.14/bin/php --engine target/release/phpx --src <php-src>
 ```
 
-Eight tests that passed before this version do not pass now, for these reasons:
+Eight tests that passed before `0.1.0-rc.1` do not pass now, for these reasons:
 
 - `ext/mbstring`: `bug25140`, `bug60306`, `bug81693`, `oom_mb_str_split_length`, and `oom_mb_substr_length` use encodings that PHPX used to ignore and now refuses.
 - `ext/tokenizer`: `003` and `no_inline_html_split`. The extension was an imitation and has been removed.

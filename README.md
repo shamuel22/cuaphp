@@ -26,10 +26,10 @@
   <a href="#contributing">Contributing</a>
 </p>
 
-**PHPX `0.1.0-rc.1` is a release candidate for one profile: PHP 8.5 command-line scripts and the supervised HTTP service (`phpx serve`), on Linux x86-64.** Within it, plain PHP applications with sessions and PDO (SQLite, PostgreSQL) run without any PHP installed. Laravel, Symfony, WordPress, and Composer do not run yet, and PHP is faster at running code. Everything else on this page that is not in that profile is a goal.
+**PHPX `0.1.0-rc.2` is a release candidate for one profile: PHP 8.5 command-line scripts and the supervised HTTP service (`phpx serve`), on Linux x86-64.** Within it, plain PHP applications with sessions and PDO (SQLite, PostgreSQL) run without any PHP installed. Laravel, Symfony, WordPress, and Composer do not run yet, and PHP is faster at running code. Everything else on this page that is not in that profile is a goal.
 
 > [!IMPORTANT]
-> **A candidate is not a stable release.** It passes its own tests and 6,713 of the 14,069 tests of PHP's official suite that we froze as a corpus. It has not yet passed the 24-hour load test, and has been tested on few machines. Read [Compatibility](COMPATIBILITY.md) and the [migration guide](docs/MIGRATION.md) before you rely on it.
+> **A candidate is not a stable release.** It passes its own tests and 6,713 of the 14,069 tests of PHP's official suite that we froze as a corpus. It has not yet passed the 24-hour load test, has been tested on few machines, and has open medium-severity [security findings](SECURITY.md). Read [Compatibility](COMPATIBILITY.md) and the [migration guide](docs/MIGRATION.md) before you rely on it.
 
 ## Try it
 
@@ -271,7 +271,7 @@ Ordered by dependencies. There is no promised release date. A box is checked whe
 - [x] **Startup optimization.** Code cache, preloading and bootstrap snapshots.
 - [ ] **Execution speed.** Faster interpreter, profiling and experimental JIT.
 - [ ] **Portability.** Embedding, standalone binaries and WebAssembly.
-- [ ] **Stability.** Release candidate, audit and documentation are done. The 24-hour load test and a second machine are pending.
+- [ ] **Stability.** Release candidate and documentation are done. The 24-hour load test, a second machine, and the open findings of the security audit are pending.
 
 Every milestone will preserve the tests for earlier features.
 

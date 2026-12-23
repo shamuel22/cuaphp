@@ -2,9 +2,9 @@
 
 ## Resume Context
 
-- **Active milestone:** H9, release candidate `0.1.0-rc.1`. The candidate is complete. A stable `0.1.0` still needs a 24-hour soak and a second machine.
-- **Session date:** 2026-12-22
-- **Last verified commit:** tag `v0.1.0-rc.1` (159 workspace tests, differential and HTTP parity with each optimization on and off, 6,713 of 14,069 PHPT tests)
+- **Active milestone:** H9, release candidate `0.1.0-rc.2`, a security release. A stable `0.1.0` still needs a 24-hour soak, a second machine, and fixes for the open findings of the security audit.
+- **Session date:** 2026-12-23
+- **Last verified version:** `0.1.0-rc.2` (166 workspace tests, differential and HTTP parity with each optimization on and off, 6,713 of 14,069 PHPT tests)
 - **What works (with evidence):**
   - **16 built-in PHP modules (`phpx -m`):** `Core`, `ctype`, `date`, `filter`, `hash`, `json`, `mbstring`, `pcre` (`libpcre2-8`), `PDO`, `pdo_pgsql` (safe-Rust wire v3.0), `pdo_sqlite` (`libsqlite3`), `Reflection`, `session`, `SPL`, `standard`, `zlib` (`libz`).
   - **Engine hooks & modern syntax:** `static function`/`static fn`, casts `(int)`/`(float)`/`(string)`/`(bool)`/`(array)`/`(object)`, bitwise ops (`&`, `|`, `^`, `~`, `<<`, `>>`), `**`, `<=>`, `?:`, `??=`, heredoc/nowdoc, hex/bin/oct/sci numbers, shebang `#!`, `<?=`, `const`, `ob_start`/`ob_get_clean`, `ArrayAccess`, `Countable`, `__toString()`, `JsonSerializable`, `__invoke()`, `IteratorAggregate`.
@@ -19,12 +19,14 @@
   - **Opus 5.6 audit P0/P1 round:** see the `Fixed` section of `CHANGELOG.md`; 25 regression tests in `tests/h7_opus_audit_p1.rs` (zero-leak heap checks + PHP 8.5 golden outputs).
   - **Remaining engine & PDO contracts closed (`tests/h7_remaining_contracts.rs`):** user classes extending `Exception`/`RuntimeException` (custom constructors + `parent::__construct`, `instanceof`, `previous` chaining, callbacks, `Generator::throw()`), shared variable scope in `include`/`require` (including `$this`) + `global $x`, array destructuring (`[$a, $b] = ...`, `list(...)`, keyed, skipped, nested), argument unpacking (`...$args` across functions, methods, constructors, built-ins, named keys, generators), property array append & nested writes (`$this->items[] = $x`, `$obj->map['k'][] = $v`), user `Iterator`/`IteratorAggregate` in `foreach`, `PDOStatement::bindParam()` by reference, and real PostgreSQL SCRAM-SHA-256 + TLS (`sslmode=require`/`verify-ca`/`verify-full` via audited `crates/phpx-openssl`).
   - **Verification:** `101/101` Rust workspace tests PASS (debug and release), `20/20` Stage 4 differential PASS, `10/10` official `php-src/run-tests.php` PASS, `10/10` HTTP/PDO Invoice parity vs PHP `8.5.14` PASS, real PostgreSQL 18 TLS + SCRAM-SHA-256 PASS, and all `5/5` Brief §8 Invoice scenarios PASS on SQLite & real PostgreSQL 18.
+  - **Security audit of `0.1.0-rc.1`** (`SECURITY.md`): made with AI models. The four high-severity findings are fixed, with regression tests in `tests/h10_security_audit.rs` and `crates/phpx-pdo-sqlite`. Medium and low findings are open.
   - **H7 service:** supervisor and workers, budgets, restricted profile, drain, reload, rollback (`docs/SERVICE.md`, ADR-002; `tests/h7_service.rs`, `tests/h7_budgets.rs`).
   - **H8 optimizations:** code cache, preload, and bootstrap snapshot, off by default (`docs/OPTIMIZATIONS.md`; `tests/h8_optimizations.rs`, `tools/compat/matrix.py`). Benchmarks in `reports/h8-benchmarks.md`: PHPX starts faster than PHP but runs code much slower.
 - **Known gaps:** execution speed; Reflection; fibers and property hooks; tokenizer, DOM, cURL, and Phar; multipart uploads; and the gaps listed in `COMPATIBILITY.md`.
 - **Next objectives:**
-  1. Run the 24-hour soak (`docs/SOAK.md`) with the released binary, and the test suite on a second machine.
-  2. Rewrite Reflection, then `Fiber` and the tokenizer. They keep most libraries that were tried from working (`docs/MIGRATION.md`).
+  1. Fix the open medium-severity findings, starting with path checks in the restricted profile and with built-ins that do not check their budgets.
+  2. Run the 24-hour soak (`docs/SOAK.md`) with the released binary, and the test suite on a second machine.
+  3. Rewrite Reflection, then `Fiber` and the tokenizer. They keep most libraries that were tried from working (`docs/MIGRATION.md`).
 - **Exact reproduction command (from repo root):**
   ```bash
   cargo fmt --all -- --check && \
@@ -40,4 +42,4 @@
 - **Reference PHP CLI:** `PHP 8.5.14 (cli)` · SHA-256 `20b0ccb22d91001b18ce1616d10160ca186d2f435ad09746cfeac0555c25ba86`
 - **php-src commit:** `190cfe4561e2cb241c255bb77e81eb51312faf2b` (tag `php-8.5.14`)
 - **PostgreSQL verified locally:** PostgreSQL `18` (`/usr/lib/postgresql/18/bin/`)
-- **Rust toolchain & candidate build:** `rustc 1.97.1` / `cargo 1.97.1` · `phpx 0.1.0-rc.1` (`--release --locked`, core `#![forbid(unsafe_code)]`)
+- **Rust toolchain & candidate build:** `rustc 1.97.1` / `cargo 1.97.1` · `phpx 0.1.0-rc.2` (`--release --locked`, core `#![forbid(unsafe_code)]`)

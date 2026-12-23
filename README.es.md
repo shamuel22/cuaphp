@@ -26,10 +26,10 @@
   <a href="#contribuir">Contribuir</a>
 </p>
 
-**PHPX `0.1.0-rc.1` es una versión candidata para un único perfil: scripts de línea de comandos de PHP 8.5 y el servicio HTTP supervisado (`phpx serve`), en Linux x86-64.** Dentro de él, las aplicaciones de PHP sin framework, con sesiones y PDO (SQLite, PostgreSQL), funcionan sin tener PHP instalado. Laravel, Symfony, WordPress y Composer todavía no funcionan, y PHP ejecuta el código más rápido. Todo lo demás que aparece en esta página y no está en ese perfil es un objetivo.
+**PHPX `0.1.0-rc.2` es una versión candidata para un único perfil: scripts de línea de comandos de PHP 8.5 y el servicio HTTP supervisado (`phpx serve`), en Linux x86-64.** Dentro de él, las aplicaciones de PHP sin framework, con sesiones y PDO (SQLite, PostgreSQL), funcionan sin tener PHP instalado. Laravel, Symfony, WordPress y Composer todavía no funcionan, y PHP ejecuta el código más rápido. Todo lo demás que aparece en esta página y no está en ese perfil es un objetivo.
 
 > [!IMPORTANT]
-> **Una versión candidata no es una versión estable.** Supera sus propias pruebas y 6.713 de las 14.069 pruebas de la suite oficial de PHP que fijamos como corpus. Todavía no ha superado la prueba de carga de 24 horas y se ha probado en pocas máquinas. Lee [Compatibilidad](COMPATIBILITY.md) y la [guía de migración](docs/MIGRATION.md) (en inglés) antes de depender de ella.
+> **Una versión candidata no es una versión estable.** Supera sus propias pruebas y 6.713 de las 14.069 pruebas de la suite oficial de PHP que fijamos como corpus. Todavía no ha superado la prueba de carga de 24 horas, se ha probado en pocas máquinas y tiene [hallazgos de seguridad](SECURITY.md) de gravedad media sin corregir. Lee [Compatibilidad](COMPATIBILITY.md) y la [guía de migración](docs/MIGRATION.md) (en inglés) antes de depender de ella.
 
 ## Pruébalo
 
@@ -271,7 +271,7 @@ Organizada por dependencias. No existe una fecha de publicación comprometida. U
 - [x] **Optimización del arranque.** Caché de código, precarga y snapshots del estado inicial.
 - [ ] **Velocidad de ejecución.** Intérprete más rápido, perfiles y JIT experimental.
 - [ ] **Portabilidad.** Biblioteca embebible, binarios autónomos y WebAssembly.
-- [ ] **Estabilidad.** La versión candidata, la auditoría y la documentación están hechas. Faltan la prueba de carga de 24 horas y una segunda máquina.
+- [ ] **Estabilidad.** La versión candidata y la documentación están hechas. Faltan la prueba de carga de 24 horas, una segunda máquina y los hallazgos abiertos de la auditoría de seguridad.
 
 Cada entrega conservará las pruebas de las funcionalidades anteriores.
 
