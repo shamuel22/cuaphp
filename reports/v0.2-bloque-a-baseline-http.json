@@ -1,0 +1,3457 @@
+{
+ "command": "tools/bench/serve.py --fpm .local/php-8.5.14-fpm/sbin/php-fpm --php .local/php-8.5.14/bin/php --engine target/release/cphp --loadgen target/release/examples/loadgen --rounds 3 --seconds 2 --warmup 2 --workers 4 --json .local/bench-baseline-http.json",
+ "settings": {
+  "rounds": 3,
+  "seconds": 2.0,
+  "warmup": 2.0,
+  "workers": 4
+ },
+ "machine": {
+  "cpu": "11th Gen Intel(R) Core(TM) i5-1145G7 @ 2.60GHz",
+  "threads": 8,
+  "governor": "powersave",
+  "memory": "31442884 kB",
+  "kernel": "7.0.0-56-generic",
+  "load_average_at_end": [
+   5.478515625,
+   5.08642578125,
+   3.90966796875
+  ],
+  "php": "PHP 8.5.14 (cli) (built: Dec 21 2026 17:48:40) (NTS)",
+  "cuaphp": "PHP 8.5.14 (cli) (cuaPHP 0.1.0-rc.5, safe Rust core)",
+  "cuaphp_sha256": "0f4c6d8173124e4a595df255fe45591220afef4eede1907f938303c0c30ed135",
+  "commit": "7cd9ab31cfd9e071b7b9c7e9c14e1b0541ca007e",
+  "tree_modified": false
+ },
+ "servers": {
+  "php-fpm-opcache": "/home/lu/phpx/.local/php-8.5.14-fpm/sbin/php-fpm -n -d opcache.enable=1 -d opcache.memory_consumption=128 -y $WORK/php-fpm-opcache.conf",
+  "php-fpm-preload": "/home/lu/phpx/.local/php-8.5.14-fpm/sbin/php-fpm -n -d opcache.enable=1 -d opcache.memory_consumption=128 -d opcache.preload=$WORK/app/preload.php -y $WORK/php-fpm-preload.conf",
+  "cphp": "/home/lu/phpx/target/release/cphp serve --root=$WORK/app/public --port=56875 --workers=4 --max-requests=100000000 --no-access-log --queue=512",
+  "cuaphp-code-cache": "/home/lu/phpx/target/release/cphp --code-cache=$WORK/cache serve --root=$WORK/app/public --port=37721 --workers=4 --max-requests=100000000 --no-access-log --queue=512",
+  "cuaphp-preload": "/home/lu/phpx/target/release/cphp --code-cache=$WORK/cache --preload=$WORK/app/preload.php serve --root=$WORK/app/public --port=36719 --workers=4 --max-requests=100000000 --no-access-log --queue=512",
+  "cuaphp-snapshot": "/home/lu/phpx/target/release/cphp --code-cache=$WORK/cache --bootstrap=$WORK/app/bootstrap.php --snapshot serve --root=$WORK/app/public --port=56363 --workers=4 --max-requests=100000000 --no-access-log --queue=512",
+  "nginx": "nginx -p $WORK -e $WORK/nginx.log -c $WORK/nginx.conf"
+ },
+ "results": [
+  {
+   "path": "app",
+   "engine": "php-fpm-opcache",
+   "connections": 1,
+   "rate": null,
+   "rps_median": 7445.6,
+   "rps_min": 6539.5,
+   "rps_max": 7577.7,
+   "p50_us_median": 126,
+   "p95_us_median": 179,
+   "p99_us_median": 237,
+   "requests": 43128,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.112,
+   "memory_after_kib": {
+    "Rss": 73536,
+    "Pss": 15658
+   },
+   "rounds": [
+    {
+     "ok": 15156,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 7577.7,
+     "p50_us": 125,
+     "p95_us": 168,
+     "p99_us": 220,
+     "max_us": 753,
+     "server_cpu_s": 1.6
+    },
+    {
+     "ok": 14892,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 7445.6,
+     "p50_us": 126,
+     "p95_us": 179,
+     "p99_us": 237,
+     "max_us": 3035,
+     "server_cpu_s": 1.6
+    },
+    {
+     "ok": 13080,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 6539.5,
+     "p50_us": 143,
+     "p95_us": 210,
+     "p99_us": 270,
+     "max_us": 1658,
+     "server_cpu_s": 1.62
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "php-fpm-preload",
+   "connections": 1,
+   "rate": null,
+   "rps_median": 9952.4,
+   "rps_min": 9065.0,
+   "rps_max": 10131.7,
+   "p50_us_median": 95,
+   "p95_us_median": 136,
+   "p99_us_median": 184,
+   "requests": 58301,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.075,
+   "memory_after_kib": {
+    "Rss": 71312,
+    "Pss": 14725
+   },
+   "rounds": [
+    {
+     "ok": 19906,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 9952.4,
+     "p50_us": 95,
+     "p95_us": 136,
+     "p99_us": 184,
+     "max_us": 3480,
+     "server_cpu_s": 1.45
+    },
+    {
+     "ok": 20264,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 10131.7,
+     "p50_us": 93,
+     "p95_us": 132,
+     "p99_us": 172,
+     "max_us": 641,
+     "server_cpu_s": 1.49
+    },
+    {
+     "ok": 18131,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 9065.0,
+     "p50_us": 103,
+     "p95_us": 155,
+     "p99_us": 224,
+     "max_us": 2021,
+     "server_cpu_s": 1.46
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cphp",
+   "connections": 1,
+   "rate": null,
+   "rps_median": 141.3,
+   "rps_min": 134.7,
+   "rps_max": 141.4,
+   "p50_us_median": 6947,
+   "p95_us_median": 8013,
+   "p99_us_median": 9596,
+   "requests": 836,
+   "failed": 0,
+   "server_cpu_ms_per_request": 7.356,
+   "memory_after_kib": {
+    "Rss": 56508,
+    "Pss": 15234
+   },
+   "rounds": [
+    {
+     "ok": 283,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 141.3,
+     "p50_us": 6947,
+     "p95_us": 8013,
+     "p99_us": 9244,
+     "max_us": 11938,
+     "server_cpu_s": 2.04
+    },
+    {
+     "ok": 283,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 141.4,
+     "p50_us": 6943,
+     "p95_us": 7932,
+     "p99_us": 9596,
+     "max_us": 11176,
+     "server_cpu_s": 2.07
+    },
+    {
+     "ok": 270,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.005,
+     "rps": 134.7,
+     "p50_us": 7332,
+     "p95_us": 8071,
+     "p99_us": 9793,
+     "max_us": 10273,
+     "server_cpu_s": 2.04
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-code-cache",
+   "connections": 1,
+   "rate": null,
+   "rps_median": 506.8,
+   "rps_min": 418.6,
+   "rps_max": 514.6,
+   "p50_us_median": 1913,
+   "p95_us_median": 2305,
+   "p99_us_median": 3035,
+   "requests": 2882,
+   "failed": 0,
+   "server_cpu_ms_per_request": 2.051,
+   "memory_after_kib": {
+    "Rss": 54296,
+    "Pss": 13201
+   },
+   "rounds": [
+    {
+     "ok": 1030,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 514.6,
+     "p50_us": 1899,
+     "p95_us": 2165,
+     "p99_us": 3035,
+     "max_us": 3905,
+     "server_cpu_s": 1.97
+    },
+    {
+     "ok": 1014,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 506.8,
+     "p50_us": 1913,
+     "p95_us": 2305,
+     "p99_us": 2953,
+     "max_us": 3611,
+     "server_cpu_s": 1.99
+    },
+    {
+     "ok": 838,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 418.6,
+     "p50_us": 2258,
+     "p95_us": 3007,
+     "p99_us": 4220,
+     "max_us": 7498,
+     "server_cpu_s": 1.95
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-preload",
+   "connections": 1,
+   "rate": null,
+   "rps_median": 714.4,
+   "rps_min": 658.9,
+   "rps_max": 732.5,
+   "p50_us_median": 1328,
+   "p95_us_median": 1797,
+   "p99_us_median": 2404,
+   "requests": 4213,
+   "failed": 0,
+   "server_cpu_ms_per_request": 1.398,
+   "memory_after_kib": {
+    "Rss": 54488,
+    "Pss": 13653
+   },
+   "rounds": [
+    {
+     "ok": 1465,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 732.5,
+     "p50_us": 1316,
+     "p95_us": 1612,
+     "p99_us": 2287,
+     "max_us": 5663,
+     "server_cpu_s": 1.96
+    },
+    {
+     "ok": 1429,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 714.4,
+     "p50_us": 1328,
+     "p95_us": 1847,
+     "p99_us": 2479,
+     "max_us": 3695,
+     "server_cpu_s": 1.95
+    },
+    {
+     "ok": 1319,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 658.9,
+     "p50_us": 1477,
+     "p95_us": 1797,
+     "p99_us": 2404,
+     "max_us": 3232,
+     "server_cpu_s": 1.98
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-snapshot",
+   "connections": 1,
+   "rate": null,
+   "rps_median": 2056.0,
+   "rps_min": 1930.0,
+   "rps_max": 2122.1,
+   "p50_us_median": 463,
+   "p95_us_median": 585,
+   "p99_us_median": 724,
+   "requests": 12219,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.469,
+   "memory_after_kib": {
+    "Rss": 55140,
+    "Pss": 14320
+   },
+   "rounds": [
+    {
+     "ok": 4113,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 2056.0,
+     "p50_us": 463,
+     "p95_us": 631,
+     "p99_us": 889,
+     "max_us": 2991,
+     "server_cpu_s": 1.9
+    },
+    {
+     "ok": 4245,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 2122.1,
+     "p50_us": 455,
+     "p95_us": 577,
+     "p99_us": 723,
+     "max_us": 2897,
+     "server_cpu_s": 1.91
+    },
+    {
+     "ok": 3861,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 1930.0,
+     "p50_us": 511,
+     "p95_us": 585,
+     "p99_us": 724,
+     "max_us": 1102,
+     "server_cpu_s": 1.92
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "php-fpm-opcache",
+   "connections": 8,
+   "rate": null,
+   "rps_median": 16462.8,
+   "rps_min": 14654.0,
+   "rps_max": 16906.1,
+   "p50_us_median": 488,
+   "p95_us_median": 602,
+   "p99_us_median": 821,
+   "requests": 96072,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.222,
+   "memory_after_kib": {
+    "Rss": 73536,
+    "Pss": 15658
+   },
+   "rounds": [
+    {
+     "ok": 32935,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 16462.8,
+     "p50_us": 488,
+     "p95_us": 602,
+     "p99_us": 821,
+     "max_us": 4705,
+     "server_cpu_s": 7.29
+    },
+    {
+     "ok": 33821,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 16906.1,
+     "p50_us": 479,
+     "p95_us": 585,
+     "p99_us": 757,
+     "max_us": 3555,
+     "server_cpu_s": 7.35
+    },
+    {
+     "ok": 29316,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 14654.0,
+     "p50_us": 499,
+     "p95_us": 825,
+     "p99_us": 1978,
+     "max_us": 7336,
+     "server_cpu_s": 6.66
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "php-fpm-preload",
+   "connections": 8,
+   "rate": null,
+   "rps_median": 22286.4,
+   "rps_min": 21987.7,
+   "rps_max": 24600.3,
+   "p50_us_median": 333,
+   "p95_us_median": 508,
+   "p99_us_median": 752,
+   "requests": 137773,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.147,
+   "memory_after_kib": {
+    "Rss": 71312,
+    "Pss": 14725
+   },
+   "rounds": [
+    {
+     "ok": 49209,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 24600.3,
+     "p50_us": 321,
+     "p95_us": 405,
+     "p99_us": 514,
+     "max_us": 2855,
+     "server_cpu_s": 7.08
+    },
+    {
+     "ok": 44581,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 22286.4,
+     "p50_us": 337,
+     "p95_us": 508,
+     "p99_us": 752,
+     "max_us": 3442,
+     "server_cpu_s": 6.69
+    },
+    {
+     "ok": 43983,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 21987.7,
+     "p50_us": 333,
+     "p95_us": 538,
+     "p99_us": 896,
+     "max_us": 5493,
+     "server_cpu_s": 6.53
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cphp",
+   "connections": 8,
+   "rate": null,
+   "rps_median": 313.5,
+   "rps_min": 310.7,
+   "rps_max": 323.5,
+   "p50_us_median": 24652,
+   "p95_us_median": 32604,
+   "p99_us_median": 34079,
+   "requests": 1920,
+   "failed": 0,
+   "server_cpu_ms_per_request": 12.906,
+   "memory_after_kib": {
+    "Rss": 56672,
+    "Pss": 15398
+   },
+   "rounds": [
+    {
+     "ok": 654,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.022,
+     "rps": 323.5,
+     "p50_us": 23502,
+     "p95_us": 31985,
+     "p99_us": 33901,
+     "max_us": 34829,
+     "server_cpu_s": 8.27
+    },
+    {
+     "ok": 635,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.025,
+     "rps": 313.5,
+     "p50_us": 24652,
+     "p95_us": 32604,
+     "p99_us": 34416,
+     "max_us": 36512,
+     "server_cpu_s": 8.25
+    },
+    {
+     "ok": 631,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.031,
+     "rps": 310.7,
+     "p50_us": 24861,
+     "p95_us": 32648,
+     "p99_us": 34079,
+     "max_us": 34617,
+     "server_cpu_s": 8.26
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-code-cache",
+   "connections": 8,
+   "rate": null,
+   "rps_median": 1045.4,
+   "rps_min": 978.2,
+   "rps_max": 1054.6,
+   "p50_us_median": 7529,
+   "p95_us_median": 10186,
+   "p99_us_median": 11223,
+   "requests": 6175,
+   "failed": 0,
+   "server_cpu_ms_per_request": 3.987,
+   "memory_after_kib": {
+    "Rss": 54452,
+    "Pss": 13356
+   },
+   "rounds": [
+    {
+     "ok": 2097,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.006,
+     "rps": 1045.4,
+     "p50_us": 7529,
+     "p95_us": 10186,
+     "p99_us": 11052,
+     "max_us": 13866,
+     "server_cpu_s": 8.26
+    },
+    {
+     "ok": 2115,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.005,
+     "rps": 1054.6,
+     "p50_us": 7429,
+     "p95_us": 9920,
+     "p99_us": 11223,
+     "max_us": 15660,
+     "server_cpu_s": 8.22
+    },
+    {
+     "ok": 1963,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.007,
+     "rps": 978.2,
+     "p50_us": 8028,
+     "p95_us": 10954,
+     "p99_us": 13470,
+     "max_us": 18913,
+     "server_cpu_s": 8.14
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-preload",
+   "connections": 8,
+   "rate": null,
+   "rps_median": 1456.8,
+   "rps_min": 1348.7,
+   "rps_max": 1498.5,
+   "p50_us_median": 5407,
+   "p95_us_median": 7142,
+   "p99_us_median": 8548,
+   "requests": 8628,
+   "failed": 0,
+   "server_cpu_ms_per_request": 2.845,
+   "memory_after_kib": {
+    "Rss": 54720,
+    "Pss": 13885
+   },
+   "rounds": [
+    {
+     "ok": 2919,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.004,
+     "rps": 1456.8,
+     "p50_us": 5407,
+     "p95_us": 7142,
+     "p99_us": 8548,
+     "max_us": 20744,
+     "server_cpu_s": 8.23
+    },
+    {
+     "ok": 3004,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.005,
+     "rps": 1498.5,
+     "p50_us": 5299,
+     "p95_us": 6933,
+     "p99_us": 7750,
+     "max_us": 10845,
+     "server_cpu_s": 8.27
+    },
+    {
+     "ok": 2705,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.006,
+     "rps": 1348.7,
+     "p50_us": 5738,
+     "p95_us": 8216,
+     "p99_us": 9934,
+     "max_us": 16102,
+     "server_cpu_s": 8.05
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-snapshot",
+   "connections": 8,
+   "rate": null,
+   "rps_median": 4349.3,
+   "rps_min": 4059.2,
+   "rps_max": 4451.4,
+   "p50_us_median": 1742,
+   "p95_us_median": 2549,
+   "p99_us_median": 3733,
+   "requests": 25740,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.976,
+   "memory_after_kib": {
+    "Rss": 55328,
+    "Pss": 14508
+   },
+   "rounds": [
+    {
+     "ok": 8705,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 4349.3,
+     "p50_us": 1737,
+     "p95_us": 2549,
+     "p99_us": 4311,
+     "max_us": 14966,
+     "server_cpu_s": 8.32
+    },
+    {
+     "ok": 8909,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 4451.4,
+     "p50_us": 1742,
+     "p95_us": 2424,
+     "p99_us": 2828,
+     "max_us": 4493,
+     "server_cpu_s": 8.6
+    },
+    {
+     "ok": 8126,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 4059.2,
+     "p50_us": 1857,
+     "p95_us": 2900,
+     "p99_us": 3733,
+     "max_us": 7031,
+     "server_cpu_s": 8.21
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "php-fpm-opcache",
+   "connections": 32,
+   "rate": null,
+   "rps_median": 15503.9,
+   "rps_min": 15379.6,
+   "rps_max": 16771.4,
+   "p50_us_median": 2008,
+   "p95_us_median": 2488,
+   "p99_us_median": 3230,
+   "requests": 95435,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.226,
+   "memory_after_kib": {
+    "Rss": 73536,
+    "Pss": 15658
+   },
+   "rounds": [
+    {
+     "ok": 30794,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 15379.6,
+     "p50_us": 2008,
+     "p95_us": 2777,
+     "p99_us": 3842,
+     "max_us": 7814,
+     "server_cpu_s": 7.05
+    },
+    {
+     "ok": 33600,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.003,
+     "rps": 16771.4,
+     "p50_us": 1871,
+     "p95_us": 2239,
+     "p99_us": 2606,
+     "max_us": 4809,
+     "server_cpu_s": 7.33
+    },
+    {
+     "ok": 31041,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 15503.9,
+     "p50_us": 2010,
+     "p95_us": 2488,
+     "p99_us": 3230,
+     "max_us": 5038,
+     "server_cpu_s": 7.16
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "php-fpm-preload",
+   "connections": 32,
+   "rate": null,
+   "rps_median": 22843.3,
+   "rps_min": 20447.2,
+   "rps_max": 23634.5,
+   "p50_us_median": 1332,
+   "p95_us_median": 1822,
+   "p99_us_median": 2345,
+   "requests": 133997,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.147,
+   "memory_after_kib": {
+    "Rss": 71312,
+    "Pss": 14725
+   },
+   "rounds": [
+    {
+     "ok": 40949,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.003,
+     "rps": 20447.2,
+     "p50_us": 1421,
+     "p95_us": 2292,
+     "p99_us": 3281,
+     "max_us": 7198,
+     "server_cpu_s": 6.11
+    },
+    {
+     "ok": 45726,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 22843.3,
+     "p50_us": 1332,
+     "p95_us": 1822,
+     "p99_us": 2345,
+     "max_us": 7145,
+     "server_cpu_s": 6.75
+    },
+    {
+     "ok": 47322,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 23634.5,
+     "p50_us": 1304,
+     "p95_us": 1675,
+     "p99_us": 2269,
+     "max_us": 6741,
+     "server_cpu_s": 6.86
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cphp",
+   "connections": 32,
+   "rate": null,
+   "rps_median": 296.1,
+   "rps_min": 290.2,
+   "rps_max": 300.5,
+   "p50_us_median": 106116,
+   "p95_us_median": 122314,
+   "p99_us_median": 125449,
+   "requests": 1866,
+   "failed": 0,
+   "server_cpu_ms_per_request": 14.014,
+   "memory_after_kib": {
+    "Rss": 57264,
+    "Pss": 15990
+   },
+   "rounds": [
+    {
+     "ok": 611,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.106,
+     "rps": 290.2,
+     "p50_us": 109161,
+     "p95_us": 122314,
+     "p99_us": 125449,
+     "max_us": 131683,
+     "server_cpu_s": 8.72
+    },
+    {
+     "ok": 624,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.107,
+     "rps": 296.1,
+     "p50_us": 106116,
+     "p95_us": 126731,
+     "p99_us": 142946,
+     "max_us": 149521,
+     "server_cpu_s": 8.7
+    },
+    {
+     "ok": 631,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.1,
+     "rps": 300.5,
+     "p50_us": 104641,
+     "p95_us": 118229,
+     "p99_us": 123468,
+     "max_us": 128607,
+     "server_cpu_s": 8.73
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-code-cache",
+   "connections": 32,
+   "rate": null,
+   "rps_median": 939.4,
+   "rps_min": 894.6,
+   "rps_max": 947.0,
+   "p50_us_median": 33894,
+   "p95_us_median": 39180,
+   "p99_us_median": 41832,
+   "requests": 5647,
+   "failed": 0,
+   "server_cpu_ms_per_request": 4.563,
+   "memory_after_kib": {
+    "Rss": 55076,
+    "Pss": 13980
+   },
+   "rounds": [
+    {
+     "ok": 1907,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.03,
+     "rps": 939.4,
+     "p50_us": 33910,
+     "p95_us": 38794,
+     "p99_us": 41333,
+     "max_us": 45620,
+     "server_cpu_s": 8.66
+    },
+    {
+     "ok": 1926,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.034,
+     "rps": 947.0,
+     "p50_us": 33187,
+     "p95_us": 39180,
+     "p99_us": 41832,
+     "max_us": 45746,
+     "server_cpu_s": 8.71
+    },
+    {
+     "ok": 1814,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.028,
+     "rps": 894.6,
+     "p50_us": 33894,
+     "p95_us": 46518,
+     "p99_us": 56925,
+     "max_us": 65072,
+     "server_cpu_s": 8.4
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-preload",
+   "connections": 32,
+   "rate": null,
+   "rps_median": 1286.3,
+   "rps_min": 1129.1,
+   "rps_max": 1378.4,
+   "p50_us_median": 24330,
+   "p95_us_median": 29897,
+   "p99_us_median": 33230,
+   "requests": 7670,
+   "failed": 0,
+   "server_cpu_ms_per_request": 3.325,
+   "memory_after_kib": {
+    "Rss": 55328,
+    "Pss": 14493
+   },
+   "rounds": [
+    {
+     "ok": 2600,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.021,
+     "rps": 1286.3,
+     "p50_us": 24330,
+     "p95_us": 29897,
+     "p99_us": 33230,
+     "max_us": 35868,
+     "server_cpu_s": 8.68
+    },
+    {
+     "ok": 2283,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.022,
+     "rps": 1129.1,
+     "p50_us": 25826,
+     "p95_us": 45853,
+     "p99_us": 67808,
+     "max_us": 80206,
+     "server_cpu_s": 7.85
+    },
+    {
+     "ok": 2787,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.022,
+     "rps": 1378.4,
+     "p50_us": 23092,
+     "p95_us": 25754,
+     "p99_us": 27650,
+     "max_us": 29350,
+     "server_cpu_s": 8.97
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-snapshot",
+   "connections": 32,
+   "rate": null,
+   "rps_median": 3315.3,
+   "rps_min": 3094.8,
+   "rps_max": 3321.8,
+   "p50_us_median": 9373,
+   "p95_us_median": 11955,
+   "p99_us_median": 14155,
+   "requests": 19539,
+   "failed": 0,
+   "server_cpu_ms_per_request": 1.262,
+   "memory_after_kib": {
+    "Rss": 55920,
+    "Pss": 15100
+   },
+   "rounds": [
+    {
+     "ok": 6213,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.008,
+     "rps": 3094.8,
+     "p50_us": 9822,
+     "p95_us": 13453,
+     "p99_us": 20166,
+     "max_us": 26669,
+     "server_cpu_s": 7.94
+    },
+    {
+     "ok": 6669,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.008,
+     "rps": 3321.8,
+     "p50_us": 9373,
+     "p95_us": 11825,
+     "p99_us": 13533,
+     "max_us": 15660,
+     "server_cpu_s": 8.46
+    },
+    {
+     "ok": 6657,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.008,
+     "rps": 3315.3,
+     "p50_us": 9281,
+     "p95_us": 11955,
+     "p99_us": 14155,
+     "max_us": 21036,
+     "server_cpu_s": 8.25
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "php-fpm-opcache",
+   "connections": 64,
+   "rate": 188,
+   "rps_median": 161.0,
+   "rps_min": 161.0,
+   "rps_max": 161.0,
+   "p50_us_median": 569,
+   "p95_us_median": 1121,
+   "p99_us_median": 1451,
+   "requests": 1128,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.381,
+   "memory_after_kib": {
+    "Rss": 73536,
+    "Pss": 15658
+   },
+   "rounds": [
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.336,
+     "rps": 161.0,
+     "p50_us": 833,
+     "p95_us": 1121,
+     "p99_us": 1451,
+     "max_us": 11484,
+     "server_cpu_s": 0.16
+    },
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.335,
+     "rps": 161.0,
+     "p50_us": 520,
+     "p95_us": 1005,
+     "p99_us": 1227,
+     "max_us": 6013,
+     "server_cpu_s": 0.13
+    },
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.335,
+     "rps": 161.0,
+     "p50_us": 569,
+     "p95_us": 1396,
+     "p99_us": 3249,
+     "max_us": 9367,
+     "server_cpu_s": 0.14
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "php-fpm-preload",
+   "connections": 64,
+   "rate": 188,
+   "rps_median": 161.0,
+   "rps_min": 161.0,
+   "rps_max": 161.0,
+   "p50_us_median": 578,
+   "p95_us_median": 933,
+   "p99_us_median": 1060,
+   "requests": 1128,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.31,
+   "memory_after_kib": {
+    "Rss": 71312,
+    "Pss": 14725
+   },
+   "rounds": [
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.335,
+     "rps": 161.0,
+     "p50_us": 578,
+     "p95_us": 915,
+     "p99_us": 1025,
+     "max_us": 8786,
+     "server_cpu_s": 0.11
+    },
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.336,
+     "rps": 161.0,
+     "p50_us": 703,
+     "p95_us": 955,
+     "p99_us": 1060,
+     "max_us": 5735,
+     "server_cpu_s": 0.12
+    },
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.336,
+     "rps": 161.0,
+     "p50_us": 491,
+     "p95_us": 933,
+     "p99_us": 1138,
+     "max_us": 7606,
+     "server_cpu_s": 0.12
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cphp",
+   "connections": 64,
+   "rate": 188,
+   "rps_median": 161.0,
+   "rps_min": 161.0,
+   "rps_max": 161.0,
+   "p50_us_median": 9049,
+   "p95_us_median": 11050,
+   "p99_us_median": 16183,
+   "requests": 1128,
+   "failed": 0,
+   "server_cpu_ms_per_request": 9.291,
+   "memory_after_kib": {
+    "Rss": 57284,
+    "Pss": 16010
+   },
+   "rounds": [
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.335,
+     "rps": 161.0,
+     "p50_us": 9229,
+     "p95_us": 30963,
+     "p99_us": 45938,
+     "max_us": 59187,
+     "server_cpu_s": 3.93
+    },
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.335,
+     "rps": 161.0,
+     "p50_us": 7698,
+     "p95_us": 10551,
+     "p99_us": 16183,
+     "max_us": 20636,
+     "server_cpu_s": 3.1
+    },
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.335,
+     "rps": 161.0,
+     "p50_us": 9049,
+     "p95_us": 11050,
+     "p99_us": 13576,
+     "max_us": 16234,
+     "server_cpu_s": 3.45
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-code-cache",
+   "connections": 64,
+   "rate": 188,
+   "rps_median": 161.0,
+   "rps_min": 161.0,
+   "rps_max": 161.0,
+   "p50_us_median": 2497,
+   "p95_us_median": 4188,
+   "p99_us_median": 5822,
+   "requests": 1128,
+   "failed": 0,
+   "server_cpu_ms_per_request": 2.544,
+   "memory_after_kib": {
+    "Rss": 55080,
+    "Pss": 13984
+   },
+   "rounds": [
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.335,
+     "rps": 161.0,
+     "p50_us": 2609,
+     "p95_us": 4188,
+     "p99_us": 5822,
+     "max_us": 9727,
+     "server_cpu_s": 0.96
+    },
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.336,
+     "rps": 161.0,
+     "p50_us": 2416,
+     "p95_us": 3299,
+     "p99_us": 4524,
+     "max_us": 6606,
+     "server_cpu_s": 0.86
+    },
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.335,
+     "rps": 161.0,
+     "p50_us": 2497,
+     "p95_us": 9860,
+     "p99_us": 17991,
+     "max_us": 25509,
+     "server_cpu_s": 1.05
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-preload",
+   "connections": 64,
+   "rate": 188,
+   "rps_median": 161.0,
+   "rps_min": 160.8,
+   "rps_max": 161.0,
+   "p50_us_median": 1882,
+   "p95_us_median": 3220,
+   "p99_us_median": 4803,
+   "requests": 1128,
+   "failed": 0,
+   "server_cpu_ms_per_request": 1.933,
+   "memory_after_kib": {
+    "Rss": 55328,
+    "Pss": 14493
+   },
+   "rounds": [
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.336,
+     "rps": 161.0,
+     "p50_us": 2247,
+     "p95_us": 4392,
+     "p99_us": 5455,
+     "max_us": 11177,
+     "server_cpu_s": 0.85
+    },
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.336,
+     "rps": 161.0,
+     "p50_us": 1812,
+     "p95_us": 2767,
+     "p99_us": 4555,
+     "max_us": 13339,
+     "server_cpu_s": 0.66
+    },
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.338,
+     "rps": 160.8,
+     "p50_us": 1882,
+     "p95_us": 3220,
+     "p99_us": 4803,
+     "max_us": 10558,
+     "server_cpu_s": 0.67
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-snapshot",
+   "connections": 64,
+   "rate": 188,
+   "rps_median": 161.0,
+   "rps_min": 161.0,
+   "rps_max": 161.0,
+   "p50_us_median": 977,
+   "p95_us_median": 2217,
+   "p99_us_median": 2817,
+   "requests": 1128,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.993,
+   "memory_after_kib": {
+    "Rss": 55920,
+    "Pss": 15100
+   },
+   "rounds": [
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.335,
+     "rps": 161.0,
+     "p50_us": 1027,
+     "p95_us": 2142,
+     "p99_us": 2474,
+     "max_us": 7026,
+     "server_cpu_s": 0.43
+    },
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.335,
+     "rps": 161.0,
+     "p50_us": 927,
+     "p95_us": 2274,
+     "p99_us": 2817,
+     "max_us": 12487,
+     "server_cpu_s": 0.36
+    },
+    {
+     "ok": 376,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.335,
+     "rps": 161.0,
+     "p50_us": 977,
+     "p95_us": 2217,
+     "p99_us": 5356,
+     "max_us": 13456,
+     "server_cpu_s": 0.33
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "php-fpm-opcache",
+   "connections": 64,
+   "rate": 17829,
+   "rps_median": 16342.6,
+   "rps_min": 15960.0,
+   "rps_max": 16786.9,
+   "p50_us_median": 61484,
+   "p95_us_median": 165381,
+   "p99_us_median": 178521,
+   "requests": 106974,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.223,
+   "memory_after_kib": {
+    "Rss": 73536,
+    "Pss": 15658
+   },
+   "rounds": [
+    {
+     "ok": 35658,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.234,
+     "rps": 15960.0,
+     "p50_us": 94014,
+     "p95_us": 225599,
+     "p99_us": 232647,
+     "max_us": 233972,
+     "server_cpu_s": 8.11
+    },
+    {
+     "ok": 35658,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.182,
+     "rps": 16342.6,
+     "p50_us": 61484,
+     "p95_us": 165381,
+     "p99_us": 178521,
+     "max_us": 181832,
+     "server_cpu_s": 7.91
+    },
+    {
+     "ok": 35658,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.124,
+     "rps": 16786.9,
+     "p50_us": 57139,
+     "p95_us": 118153,
+     "p99_us": 123000,
+     "max_us": 124239,
+     "server_cpu_s": 7.85
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "php-fpm-preload",
+   "connections": 64,
+   "rate": 17829,
+   "rps_median": 17794.9,
+   "rps_min": 17794.5,
+   "rps_max": 17796.0,
+   "p50_us_median": 239,
+   "p95_us_median": 673,
+   "p99_us_median": 4173,
+   "requests": 106974,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.129,
+   "memory_after_kib": {
+    "Rss": 71312,
+    "Pss": 14725
+   },
+   "rounds": [
+    {
+     "ok": 35658,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.004,
+     "rps": 17796.0,
+     "p50_us": 239,
+     "p95_us": 673,
+     "p99_us": 4173,
+     "max_us": 9532,
+     "server_cpu_s": 4.46
+    },
+    {
+     "ok": 35658,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.004,
+     "rps": 17794.5,
+     "p50_us": 255,
+     "p95_us": 1684,
+     "p99_us": 5066,
+     "max_us": 8494,
+     "server_cpu_s": 4.9
+    },
+    {
+     "ok": 35658,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.004,
+     "rps": 17794.9,
+     "p50_us": 235,
+     "p95_us": 319,
+     "p99_us": 890,
+     "max_us": 6268,
+     "server_cpu_s": 4.45
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cphp",
+   "connections": 64,
+   "rate": 17829,
+   "rps_median": 296.6,
+   "rps_min": 294.8,
+   "rps_max": 310.0,
+   "p50_us_median": 2075735,
+   "p95_us_median": 3936775,
+   "p99_us_median": 4091598,
+   "requests": 3782,
+   "failed": 0,
+   "server_cpu_ms_per_request": 14.138,
+   "memory_after_kib": {
+    "Rss": 58496,
+    "Pss": 17222
+   },
+   "rounds": [
+    {
+     "ok": 1298,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.187,
+     "rps": 310.0,
+     "p50_us": 2075735,
+     "p95_us": 3929156,
+     "p99_us": 4086135,
+     "max_us": 4113713,
+     "server_cpu_s": 17.62
+    },
+    {
+     "ok": 1236,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.192,
+     "rps": 294.8,
+     "p50_us": 2076629,
+     "p95_us": 3938860,
+     "p99_us": 4091598,
+     "max_us": 4122644,
+     "server_cpu_s": 17.9
+    },
+    {
+     "ok": 1248,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.208,
+     "rps": 296.6,
+     "p50_us": 2063977,
+     "p95_us": 3936775,
+     "p99_us": 4106927,
+     "max_us": 4137768,
+     "server_cpu_s": 17.95
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-code-cache",
+   "connections": 64,
+   "rate": 17829,
+   "rps_median": 892.4,
+   "rps_min": 869.5,
+   "rps_max": 902.1,
+   "p50_us_median": 1928304,
+   "p95_us_median": 3675955,
+   "p99_us_median": 3829384,
+   "requests": 10827,
+   "failed": 0,
+   "server_cpu_ms_per_request": 4.83,
+   "memory_after_kib": {
+    "Rss": 56296,
+    "Pss": 15201
+   },
+   "rounds": [
+    {
+     "ok": 3529,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.059,
+     "rps": 869.5,
+     "p50_us": 1928304,
+     "p95_us": 3680057,
+     "p99_us": 3830814,
+     "max_us": 3860690,
+     "server_cpu_s": 16.3
+    },
+    {
+     "ok": 3663,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.061,
+     "rps": 902.1,
+     "p50_us": 1945444,
+     "p95_us": 3675442,
+     "p99_us": 3823147,
+     "max_us": 3855133,
+     "server_cpu_s": 18.13
+    },
+    {
+     "ok": 3635,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.073,
+     "rps": 892.4,
+     "p50_us": 1907335,
+     "p95_us": 3675955,
+     "p99_us": 3829384,
+     "max_us": 3869072,
+     "server_cpu_s": 17.86
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-preload",
+   "connections": 64,
+   "rate": 17829,
+   "rps_median": 1162.2,
+   "rps_min": 1069.1,
+   "rps_max": 1183.8,
+   "p50_us_median": 1874439,
+   "p95_us_median": 3612715,
+   "p99_us_median": 3751751,
+   "requests": 13827,
+   "failed": 0,
+   "server_cpu_ms_per_request": 3.491,
+   "memory_after_kib": {
+    "Rss": 56536,
+    "Pss": 15701
+   },
+   "rounds": [
+    {
+     "ok": 4334,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.054,
+     "rps": 1069.1,
+     "p50_us": 1816179,
+     "p95_us": 3636696,
+     "p99_us": 3778858,
+     "max_us": 3810669,
+     "server_cpu_s": 14.56
+    },
+    {
+     "ok": 4791,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.047,
+     "rps": 1183.8,
+     "p50_us": 1895206,
+     "p95_us": 3569682,
+     "p99_us": 3747318,
+     "max_us": 3778203,
+     "server_cpu_s": 17.05
+    },
+    {
+     "ok": 4702,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.046,
+     "rps": 1162.2,
+     "p50_us": 1874439,
+     "p95_us": 3612715,
+     "p99_us": 3751751,
+     "max_us": 3781939,
+     "server_cpu_s": 16.66
+    }
+   ]
+  },
+  {
+   "path": "app",
+   "engine": "cuaphp-snapshot",
+   "connections": 64,
+   "rate": 17829,
+   "rps_median": 2565.0,
+   "rps_min": 2241.3,
+   "rps_max": 2721.6,
+   "p50_us_median": 1724645,
+   "p95_us_median": 3286658,
+   "p99_us_median": 3413939,
+   "requests": 30239,
+   "failed": 0,
+   "server_cpu_ms_per_request": 1.334,
+   "memory_after_kib": {
+    "Rss": 57108,
+    "Pss": 16288
+   },
+   "rounds": [
+    {
+     "ok": 9003,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.017,
+     "rps": 2241.3,
+     "p50_us": 1863568,
+     "p95_us": 3362958,
+     "p99_us": 3490389,
+     "max_us": 3511802,
+     "server_cpu_s": 11.65
+    },
+    {
+     "ok": 10303,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.017,
+     "rps": 2565.0,
+     "p50_us": 1685983,
+     "p95_us": 3286658,
+     "p99_us": 3413939,
+     "max_us": 3439109,
+     "server_cpu_s": 13.98
+    },
+    {
+     "ok": 10933,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.017,
+     "rps": 2721.6,
+     "p50_us": 1724645,
+     "p95_us": 3240821,
+     "p99_us": 3376285,
+     "max_us": 3403977,
+     "server_cpu_s": 14.72
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "php-fpm-opcache",
+   "connections": 1,
+   "rate": null,
+   "rps_median": 12797.7,
+   "rps_min": 10667.5,
+   "rps_max": 15606.2,
+   "p50_us_median": 72,
+   "p95_us_median": 117,
+   "p99_us_median": 166,
+   "requests": 78147,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.045,
+   "memory_after_kib": {
+    "Rss": 73808,
+    "Pss": 15679
+   },
+   "rounds": [
+    {
+     "ok": 31214,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 15606.2,
+     "p50_us": 60,
+     "p95_us": 85,
+     "p99_us": 108,
+     "max_us": 646,
+     "server_cpu_s": 1.18
+    },
+    {
+     "ok": 25597,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 12797.7,
+     "p50_us": 72,
+     "p95_us": 117,
+     "p99_us": 166,
+     "max_us": 2609,
+     "server_cpu_s": 1.19
+    },
+    {
+     "ok": 21336,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 10667.5,
+     "p50_us": 77,
+     "p95_us": 146,
+     "p99_us": 350,
+     "max_us": 3755,
+     "server_cpu_s": 1.12
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "cphp",
+   "connections": 1,
+   "rate": null,
+   "rps_median": 3656.3,
+   "rps_min": 2788.8,
+   "rps_max": 3717.2,
+   "p50_us_median": 267,
+   "p95_us_median": 331,
+   "p99_us_median": 377,
+   "requests": 20326,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.267,
+   "memory_after_kib": {
+    "Rss": 58476,
+    "Pss": 17090
+   },
+   "rounds": [
+    {
+     "ok": 7313,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 3656.3,
+     "p50_us": 267,
+     "p95_us": 331,
+     "p99_us": 377,
+     "max_us": 1098,
+     "server_cpu_s": 1.82
+    },
+    {
+     "ok": 7435,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 3717.2,
+     "p50_us": 263,
+     "p95_us": 326,
+     "p99_us": 373,
+     "max_us": 856,
+     "server_cpu_s": 1.84
+    },
+    {
+     "ok": 5578,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 2788.8,
+     "p50_us": 324,
+     "p95_us": 510,
+     "p99_us": 962,
+     "max_us": 3635,
+     "server_cpu_s": 1.77
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "cuaphp-snapshot",
+   "connections": 1,
+   "rate": null,
+   "rps_median": 1661.2,
+   "rps_min": 1534.7,
+   "rps_max": 1714.6,
+   "p50_us_median": 576,
+   "p95_us_median": 746,
+   "p99_us_median": 1267,
+   "requests": 9823,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.584,
+   "memory_after_kib": {
+    "Rss": 57932,
+    "Pss": 16654
+   },
+   "rounds": [
+    {
+     "ok": 3323,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 1661.2,
+     "p50_us": 576,
+     "p95_us": 746,
+     "p99_us": 1267,
+     "max_us": 1976,
+     "server_cpu_s": 1.92
+    },
+    {
+     "ok": 3430,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 1714.6,
+     "p50_us": 568,
+     "p95_us": 686,
+     "p99_us": 875,
+     "max_us": 3227,
+     "server_cpu_s": 1.94
+    },
+    {
+     "ok": 3070,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 1534.7,
+     "p50_us": 605,
+     "p95_us": 888,
+     "p99_us": 1452,
+     "max_us": 3876,
+     "server_cpu_s": 1.88
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "php-fpm-opcache",
+   "connections": 8,
+   "rate": null,
+   "rps_median": 32622.5,
+   "rps_min": 31972.8,
+   "rps_max": 34395.7,
+   "p50_us_median": 234,
+   "p95_us_median": 370,
+   "p99_us_median": 713,
+   "requests": 198008,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.073,
+   "memory_after_kib": {
+    "Rss": 73808,
+    "Pss": 15684
+   },
+   "rounds": [
+    {
+     "ok": 63954,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 31972.8,
+     "p50_us": 237,
+     "p95_us": 370,
+     "p99_us": 713,
+     "max_us": 4282,
+     "server_cpu_s": 4.67
+    },
+    {
+     "ok": 65254,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 32622.5,
+     "p50_us": 234,
+     "p95_us": 361,
+     "p99_us": 685,
+     "max_us": 4302,
+     "server_cpu_s": 4.71
+    },
+    {
+     "ok": 68800,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 34395.7,
+     "p50_us": 196,
+     "p95_us": 377,
+     "p99_us": 943,
+     "max_us": 5006,
+     "server_cpu_s": 5.09
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "cphp",
+   "connections": 8,
+   "rate": null,
+   "rps_median": 7076.1,
+   "rps_min": 5873.0,
+   "rps_max": 7145.0,
+   "p50_us_median": 1038,
+   "p95_us_median": 1788,
+   "p99_us_median": 3131,
+   "requests": 40216,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.566,
+   "memory_after_kib": {
+    "Rss": 58488,
+    "Pss": 17106
+   },
+   "rounds": [
+    {
+     "ok": 14298,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 7145.0,
+     "p50_us": 1034,
+     "p95_us": 1747,
+     "p99_us": 2983,
+     "max_us": 7681,
+     "server_cpu_s": 8.03
+    },
+    {
+     "ok": 14160,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 7076.1,
+     "p50_us": 1038,
+     "p95_us": 1788,
+     "p99_us": 3131,
+     "max_us": 8054,
+     "server_cpu_s": 7.92
+    },
+    {
+     "ok": 11758,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 5873.0,
+     "p50_us": 1134,
+     "p95_us": 2887,
+     "p99_us": 4931,
+     "max_us": 13093,
+     "server_cpu_s": 6.81
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "cuaphp-snapshot",
+   "connections": 8,
+   "rate": null,
+   "rps_median": 3654.6,
+   "rps_min": 3650.6,
+   "rps_max": 3662.5,
+   "p50_us_median": 2044,
+   "p95_us_median": 3290,
+   "p99_us_median": 4561,
+   "requests": 21956,
+   "failed": 0,
+   "server_cpu_ms_per_request": 1.11,
+   "memory_after_kib": {
+    "Rss": 57964,
+    "Pss": 16690
+   },
+   "rounds": [
+    {
+     "ok": 7307,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 3650.6,
+     "p50_us": 2043,
+     "p95_us": 3408,
+     "p99_us": 4848,
+     "max_us": 7958,
+     "server_cpu_s": 8.04
+    },
+    {
+     "ok": 7315,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 3654.6,
+     "p50_us": 2062,
+     "p95_us": 3237,
+     "p99_us": 4409,
+     "max_us": 8466,
+     "server_cpu_s": 8.21
+    },
+    {
+     "ok": 7334,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 3662.5,
+     "p50_us": 2044,
+     "p95_us": 3290,
+     "p99_us": 4561,
+     "max_us": 9897,
+     "server_cpu_s": 8.12
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "php-fpm-opcache",
+   "connections": 32,
+   "rate": null,
+   "rps_median": 34801.8,
+   "rps_min": 32405.0,
+   "rps_max": 35081.1,
+   "p50_us_median": 845,
+   "p95_us_median": 1360,
+   "p99_us_median": 2301,
+   "requests": 204686,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.072,
+   "memory_after_kib": {
+    "Rss": 73808,
+    "Pss": 15684
+   },
+   "rounds": [
+    {
+     "ok": 64844,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 32405.0,
+     "p50_us": 856,
+     "p95_us": 1682,
+     "p99_us": 2945,
+     "max_us": 11625,
+     "server_cpu_s": 4.7
+    },
+    {
+     "ok": 69642,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 34801.8,
+     "p50_us": 839,
+     "p95_us": 1360,
+     "p99_us": 2301,
+     "max_us": 5895,
+     "server_cpu_s": 5.03
+    },
+    {
+     "ok": 70200,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 35081.1,
+     "p50_us": 845,
+     "p95_us": 1251,
+     "p99_us": 2220,
+     "max_us": 5617,
+     "server_cpu_s": 5.07
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "cphp",
+   "connections": 32,
+   "rate": null,
+   "rps_median": 4803.3,
+   "rps_min": 4198.3,
+   "rps_max": 4896.4,
+   "p50_us_median": 6206,
+   "p95_us_median": 9312,
+   "p99_us_median": 12897,
+   "requests": 27909,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.764,
+   "memory_after_kib": {
+    "Rss": 58488,
+    "Pss": 17106
+   },
+   "rounds": [
+    {
+     "ok": 9643,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.008,
+     "rps": 4803.3,
+     "p50_us": 6183,
+     "p95_us": 9312,
+     "p99_us": 12897,
+     "max_us": 18805,
+     "server_cpu_s": 7.39
+    },
+    {
+     "ok": 8452,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.013,
+     "rps": 4198.3,
+     "p50_us": 6736,
+     "p95_us": 13013,
+     "p99_us": 20088,
+     "max_us": 31904,
+     "server_cpu_s": 6.45
+    },
+    {
+     "ok": 9814,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.004,
+     "rps": 4896.4,
+     "p50_us": 6206,
+     "p95_us": 8782,
+     "p99_us": 10800,
+     "max_us": 12900,
+     "server_cpu_s": 7.47
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "cuaphp-snapshot",
+   "connections": 32,
+   "rate": null,
+   "rps_median": 2779.1,
+   "rps_min": 2776.0,
+   "rps_max": 2854.3,
+   "p50_us_median": 11025,
+   "p95_us_median": 14752,
+   "p99_us_median": 17864,
+   "requests": 16908,
+   "failed": 0,
+   "server_cpu_ms_per_request": 1.393,
+   "memory_after_kib": {
+    "Rss": 57956,
+    "Pss": 16682
+   },
+   "rounds": [
+    {
+     "ok": 5581,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.01,
+     "rps": 2776.0,
+     "p50_us": 11048,
+     "p95_us": 14818,
+     "p99_us": 18406,
+     "max_us": 22189,
+     "server_cpu_s": 7.86
+    },
+    {
+     "ok": 5588,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.011,
+     "rps": 2779.1,
+     "p50_us": 11025,
+     "p95_us": 14752,
+     "p99_us": 17864,
+     "max_us": 26734,
+     "server_cpu_s": 7.75
+    },
+    {
+     "ok": 5739,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.011,
+     "rps": 2854.3,
+     "p50_us": 10849,
+     "p95_us": 14011,
+     "p99_us": 15641,
+     "max_us": 17632,
+     "server_cpu_s": 7.95
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "php-fpm-opcache",
+   "connections": 64,
+   "rate": 2193,
+   "rps_median": 2161.7,
+   "rps_min": 2161.7,
+   "rps_max": 2161.7,
+   "p50_us_median": 189,
+   "p95_us_median": 299,
+   "p99_us_median": 1248,
+   "requests": 13158,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.062,
+   "memory_after_kib": {
+    "Rss": 73808,
+    "Pss": 15684
+   },
+   "rounds": [
+    {
+     "ok": 4386,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.029,
+     "rps": 2161.7,
+     "p50_us": 191,
+     "p95_us": 347,
+     "p99_us": 1281,
+     "max_us": 5382,
+     "server_cpu_s": 0.27
+    },
+    {
+     "ok": 4386,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.029,
+     "rps": 2161.7,
+     "p50_us": 189,
+     "p95_us": 299,
+     "p99_us": 1248,
+     "max_us": 6735,
+     "server_cpu_s": 0.29
+    },
+    {
+     "ok": 4386,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.029,
+     "rps": 2161.7,
+     "p50_us": 189,
+     "p95_us": 291,
+     "p99_us": 1095,
+     "max_us": 6692,
+     "server_cpu_s": 0.25
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "cphp",
+   "connections": 64,
+   "rate": 2193,
+   "rps_median": 2161.7,
+   "rps_min": 2161.7,
+   "rps_max": 2161.7,
+   "p50_us_median": 343,
+   "p95_us_median": 655,
+   "p99_us_median": 2067,
+   "requests": 13158,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.285,
+   "memory_after_kib": {
+    "Rss": 58488,
+    "Pss": 17106
+   },
+   "rounds": [
+    {
+     "ok": 4386,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.029,
+     "rps": 2161.7,
+     "p50_us": 365,
+     "p95_us": 655,
+     "p99_us": 2381,
+     "max_us": 7300,
+     "server_cpu_s": 1.33
+    },
+    {
+     "ok": 4386,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.029,
+     "rps": 2161.7,
+     "p50_us": 343,
+     "p95_us": 684,
+     "p99_us": 2067,
+     "max_us": 6252,
+     "server_cpu_s": 1.25
+    },
+    {
+     "ok": 4386,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.029,
+     "rps": 2161.7,
+     "p50_us": 334,
+     "p95_us": 577,
+     "p99_us": 1639,
+     "max_us": 8359,
+     "server_cpu_s": 1.17
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "cuaphp-snapshot",
+   "connections": 64,
+   "rate": 2193,
+   "rps_median": 2161.7,
+   "rps_min": 2161.6,
+   "rps_max": 2161.7,
+   "p50_us_median": 784,
+   "p95_us_median": 1916,
+   "p99_us_median": 3872,
+   "requests": 13158,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.739,
+   "memory_after_kib": {
+    "Rss": 57972,
+    "Pss": 16698
+   },
+   "rounds": [
+    {
+     "ok": 4386,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.029,
+     "rps": 2161.7,
+     "p50_us": 831,
+     "p95_us": 1983,
+     "p99_us": 3909,
+     "max_us": 8160,
+     "server_cpu_s": 3.48
+    },
+    {
+     "ok": 4386,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.029,
+     "rps": 2161.6,
+     "p50_us": 784,
+     "p95_us": 1916,
+     "p99_us": 3872,
+     "max_us": 6813,
+     "server_cpu_s": 3.26
+    },
+    {
+     "ok": 4386,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.029,
+     "rps": 2161.7,
+     "p50_us": 718,
+     "p95_us": 1776,
+     "p99_us": 3776,
+     "max_us": 12573,
+     "server_cpu_s": 2.98
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "php-fpm-opcache",
+   "connections": 64,
+   "rate": 26098,
+   "rps_median": 26063.2,
+   "rps_min": 26062.3,
+   "rps_max": 26063.3,
+   "p50_us_median": 278,
+   "p95_us_median": 4059,
+   "p99_us_median": 6643,
+   "requests": 156588,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.073,
+   "memory_after_kib": {
+    "Rss": 73808,
+    "Pss": 15684
+   },
+   "rounds": [
+    {
+     "ok": 52196,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.003,
+     "rps": 26062.3,
+     "p50_us": 198,
+     "p95_us": 2805,
+     "p99_us": 5858,
+     "max_us": 9654,
+     "server_cpu_s": 3.67
+    },
+    {
+     "ok": 52196,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.003,
+     "rps": 26063.2,
+     "p50_us": 278,
+     "p95_us": 4059,
+     "p99_us": 6643,
+     "max_us": 8657,
+     "server_cpu_s": 3.88
+    },
+    {
+     "ok": 52196,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.003,
+     "rps": 26063.3,
+     "p50_us": 337,
+     "p95_us": 11956,
+     "p99_us": 14358,
+     "max_us": 16045,
+     "server_cpu_s": 3.85
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "cphp",
+   "connections": 64,
+   "rate": 26098,
+   "rps_median": 3397.5,
+   "rps_min": 2619.0,
+   "rps_max": 3480.3,
+   "p50_us_median": 1762230,
+   "p95_us_median": 3318412,
+   "p99_us_median": 3462557,
+   "requests": 38138,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.873,
+   "memory_after_kib": {
+    "Rss": 58508,
+    "Pss": 17126
+   },
+   "rounds": [
+    {
+     "ok": 13972,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.015,
+     "rps": 3480.3,
+     "p50_us": 1723313,
+     "p95_us": 3307344,
+     "p99_us": 3449892,
+     "max_us": 3479196,
+     "server_cpu_s": 12.13
+    },
+    {
+     "ok": 13633,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.013,
+     "rps": 3397.5,
+     "p50_us": 1762230,
+     "p95_us": 3318412,
+     "p99_us": 3462557,
+     "max_us": 3490113,
+     "server_cpu_s": 11.91
+    },
+    {
+     "ok": 10533,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.022,
+     "rps": 2619.0,
+     "p50_us": 1903970,
+     "p95_us": 3420769,
+     "p99_us": 3582305,
+     "max_us": 3617951,
+     "server_cpu_s": 9.27
+    }
+   ]
+  },
+  {
+   "path": "json",
+   "engine": "cuaphp-snapshot",
+   "connections": 64,
+   "rate": 26098,
+   "rps_median": 2039.0,
+   "rps_min": 2013.7,
+   "rps_max": 2154.5,
+   "p50_us_median": 1803715,
+   "p95_us_median": 3535671,
+   "p99_us_median": 3675173,
+   "requests": 24982,
+   "failed": 0,
+   "server_cpu_ms_per_request": 1.497,
+   "memory_after_kib": {
+    "Rss": 57972,
+    "Pss": 16698
+   },
+   "rounds": [
+    {
+     "ok": 8667,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.023,
+     "rps": 2154.5,
+     "p50_us": 1803715,
+     "p95_us": 3526149,
+     "p99_us": 3661154,
+     "max_us": 3690530,
+     "server_cpu_s": 12.92
+    },
+    {
+     "ok": 8104,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.025,
+     "rps": 2013.7,
+     "p50_us": 1991392,
+     "p95_us": 3535671,
+     "p99_us": 3685165,
+     "max_us": 3713869,
+     "server_cpu_s": 12.23
+    },
+    {
+     "ok": 8211,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.027,
+     "rps": 2039.0,
+     "p50_us": 1755455,
+     "p95_us": 3537132,
+     "p99_us": 3675173,
+     "max_us": 3712288,
+     "server_cpu_s": 12.26
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "php-fpm-opcache",
+   "connections": 1,
+   "rate": null,
+   "rps_median": 3594.2,
+   "rps_min": 3420.5,
+   "rps_max": 3622.1,
+   "p50_us_median": 253,
+   "p95_us_median": 410,
+   "p99_us_median": 643,
+   "requests": 21276,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.236,
+   "memory_after_kib": {
+    "Rss": 80400,
+    "Pss": 16700
+   },
+   "rounds": [
+    {
+     "ok": 7245,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 3622.1,
+     "p50_us": 253,
+     "p95_us": 382,
+     "p99_us": 605,
+     "max_us": 4076,
+     "server_cpu_s": 1.68
+    },
+    {
+     "ok": 7189,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 3594.2,
+     "p50_us": 252,
+     "p95_us": 410,
+     "p99_us": 643,
+     "max_us": 2452,
+     "server_cpu_s": 1.68
+    },
+    {
+     "ok": 6842,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 3420.5,
+     "p50_us": 264,
+     "p95_us": 419,
+     "p99_us": 654,
+     "max_us": 4175,
+     "server_cpu_s": 1.66
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "cphp",
+   "connections": 1,
+   "rate": null,
+   "rps_median": 1701.9,
+   "rps_min": 1402.2,
+   "rps_max": 1791.8,
+   "p50_us_median": 530,
+   "p95_us_median": 791,
+   "p99_us_median": 1728,
+   "requests": 9793,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.561,
+   "memory_after_kib": {
+    "Rss": 62972,
+    "Pss": 17402
+   },
+   "rounds": [
+    {
+     "ok": 3584,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 1791.8,
+     "p50_us": 517,
+     "p95_us": 725,
+     "p99_us": 1454,
+     "max_us": 4889,
+     "server_cpu_s": 1.88
+    },
+    {
+     "ok": 3404,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 1701.9,
+     "p50_us": 530,
+     "p95_us": 791,
+     "p99_us": 1728,
+     "max_us": 5367,
+     "server_cpu_s": 1.83
+    },
+    {
+     "ok": 2805,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 1402.2,
+     "p50_us": 607,
+     "p95_us": 1190,
+     "p99_us": 2486,
+     "max_us": 6901,
+     "server_cpu_s": 1.78
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "cuaphp-snapshot",
+   "connections": 1,
+   "rate": null,
+   "rps_median": 1131.7,
+   "rps_min": 1125.3,
+   "rps_max": 1160.2,
+   "p50_us_median": 802,
+   "p95_us_median": 1227,
+   "p99_us_median": 2274,
+   "requests": 6836,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.837,
+   "memory_after_kib": {
+    "Rss": 62840,
+    "Pss": 17278
+   },
+   "rounds": [
+    {
+     "ok": 2251,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 1125.3,
+     "p50_us": 815,
+     "p95_us": 1227,
+     "p99_us": 2274,
+     "max_us": 5315,
+     "server_cpu_s": 1.92
+    },
+    {
+     "ok": 2321,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 1160.2,
+     "p50_us": 802,
+     "p95_us": 1173,
+     "p99_us": 1908,
+     "max_us": 4415,
+     "server_cpu_s": 1.92
+    },
+    {
+     "ok": 2264,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.0,
+     "rps": 1131.7,
+     "p50_us": 796,
+     "p95_us": 1230,
+     "p99_us": 2758,
+     "max_us": 6419,
+     "server_cpu_s": 1.88
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "php-fpm-opcache",
+   "connections": 8,
+   "rate": null,
+   "rps_median": 9762.2,
+   "rps_min": 9621.0,
+   "rps_max": 9819.0,
+   "p50_us_median": 753,
+   "p95_us_median": 1200,
+   "p99_us_median": 2361,
+   "requests": 58425,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.367,
+   "memory_after_kib": {
+    "Rss": 80400,
+    "Pss": 16700
+   },
+   "rounds": [
+    {
+     "ok": 19645,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 9819.0,
+     "p50_us": 751,
+     "p95_us": 1142,
+     "p99_us": 2361,
+     "max_us": 6457,
+     "server_cpu_s": 7.16
+    },
+    {
+     "ok": 19531,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 9762.2,
+     "p50_us": 753,
+     "p95_us": 1200,
+     "p99_us": 2441,
+     "max_us": 5849,
+     "server_cpu_s": 7.13
+    },
+    {
+     "ok": 19249,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 9621.0,
+     "p50_us": 776,
+     "p95_us": 1270,
+     "p99_us": 2071,
+     "max_us": 5276,
+     "server_cpu_s": 7.17
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "cphp",
+   "connections": 8,
+   "rate": null,
+   "rps_median": 4041.2,
+   "rps_min": 3998.7,
+   "rps_max": 4234.0,
+   "p50_us_median": 1802,
+   "p95_us_median": 3210,
+   "p99_us_median": 4875,
+   "requests": 24566,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.963,
+   "memory_after_kib": {
+    "Rss": 62984,
+    "Pss": 17414
+   },
+   "rounds": [
+    {
+     "ok": 8475,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 4234.0,
+     "p50_us": 1738,
+     "p95_us": 2992,
+     "p99_us": 4428,
+     "max_us": 8531,
+     "server_cpu_s": 8.09
+    },
+    {
+     "ok": 8003,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 3998.7,
+     "p50_us": 1824,
+     "p95_us": 3290,
+     "p99_us": 4875,
+     "max_us": 9543,
+     "server_cpu_s": 7.79
+    },
+    {
+     "ok": 8088,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.001,
+     "rps": 4041.2,
+     "p50_us": 1802,
+     "p95_us": 3210,
+     "p99_us": 4941,
+     "max_us": 10839,
+     "server_cpu_s": 7.78
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "cuaphp-snapshot",
+   "connections": 8,
+   "rate": null,
+   "rps_median": 2700.8,
+   "rps_min": 2695.0,
+   "rps_max": 2701.1,
+   "p50_us_median": 2771,
+   "p95_us_median": 4523,
+   "p99_us_median": 6132,
+   "requests": 16212,
+   "failed": 0,
+   "server_cpu_ms_per_request": 1.482,
+   "memory_after_kib": {
+    "Rss": 62836,
+    "Pss": 17274
+   },
+   "rounds": [
+    {
+     "ok": 5397,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.003,
+     "rps": 2695.0,
+     "p50_us": 2771,
+     "p95_us": 4549,
+     "p99_us": 6278,
+     "max_us": 10238,
+     "server_cpu_s": 7.98
+    },
+    {
+     "ok": 5408,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 2700.8,
+     "p50_us": 2777,
+     "p95_us": 4416,
+     "p99_us": 6132,
+     "max_us": 8507,
+     "server_cpu_s": 8.05
+    },
+    {
+     "ok": 5407,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.002,
+     "rps": 2701.1,
+     "p50_us": 2769,
+     "p95_us": 4523,
+     "p99_us": 6083,
+     "max_us": 10381,
+     "server_cpu_s": 7.99
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "php-fpm-opcache",
+   "connections": 32,
+   "rate": null,
+   "rps_median": 9482.1,
+   "rps_min": 8957.6,
+   "rps_max": 9582.5,
+   "p50_us_median": 3143,
+   "p95_us_median": 4917,
+   "p99_us_median": 6614,
+   "requests": 56194,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.377,
+   "memory_after_kib": {
+    "Rss": 80400,
+    "Pss": 16700
+   },
+   "rounds": [
+    {
+     "ok": 17952,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.004,
+     "rps": 8957.6,
+     "p50_us": 3209,
+     "p95_us": 5754,
+     "p99_us": 9454,
+     "max_us": 13818,
+     "server_cpu_s": 6.86
+    },
+    {
+     "ok": 19049,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.009,
+     "rps": 9482.1,
+     "p50_us": 3137,
+     "p95_us": 4917,
+     "p99_us": 6507,
+     "max_us": 10975,
+     "server_cpu_s": 7.14
+    },
+    {
+     "ok": 19193,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.003,
+     "rps": 9582.5,
+     "p50_us": 3143,
+     "p95_us": 4656,
+     "p99_us": 6614,
+     "max_us": 10330,
+     "server_cpu_s": 7.19
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "cphp",
+   "connections": 32,
+   "rate": null,
+   "rps_median": 3197.5,
+   "rps_min": 3170.6,
+   "rps_max": 3205.8,
+   "p50_us_median": 9576,
+   "p95_us_median": 13278,
+   "p99_us_median": 16363,
+   "requests": 19225,
+   "failed": 0,
+   "server_cpu_ms_per_request": 1.224,
+   "memory_after_kib": {
+    "Rss": 62992,
+    "Pss": 17422
+   },
+   "rounds": [
+    {
+     "ok": 6421,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.008,
+     "rps": 3197.5,
+     "p50_us": 9578,
+     "p95_us": 13077,
+     "p99_us": 16363,
+     "max_us": 22993,
+     "server_cpu_s": 7.9
+    },
+    {
+     "ok": 6438,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.008,
+     "rps": 3205.8,
+     "p50_us": 9389,
+     "p95_us": 13278,
+     "p99_us": 16485,
+     "max_us": 20021,
+     "server_cpu_s": 7.86
+    },
+    {
+     "ok": 6366,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.008,
+     "rps": 3170.6,
+     "p50_us": 9576,
+     "p95_us": 13424,
+     "p99_us": 15978,
+     "max_us": 21095,
+     "server_cpu_s": 7.77
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "cuaphp-snapshot",
+   "connections": 32,
+   "rate": null,
+   "rps_median": 2155.4,
+   "rps_min": 2119.1,
+   "rps_max": 2235.7,
+   "p50_us_median": 14246,
+   "p95_us_median": 19883,
+   "p99_us_median": 22539,
+   "requests": 13100,
+   "failed": 0,
+   "server_cpu_ms_per_request": 1.804,
+   "memory_after_kib": {
+    "Rss": 62848,
+    "Pss": 17287
+   },
+   "rounds": [
+    {
+     "ok": 4263,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.012,
+     "rps": 2119.1,
+     "p50_us": 14496,
+     "p95_us": 20077,
+     "p99_us": 24254,
+     "max_us": 26679,
+     "server_cpu_s": 7.71
+    },
+    {
+     "ok": 4499,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.012,
+     "rps": 2235.7,
+     "p50_us": 13756,
+     "p95_us": 18065,
+     "p99_us": 22264,
+     "max_us": 24753,
+     "server_cpu_s": 8.04
+    },
+    {
+     "ok": 4338,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.013,
+     "rps": 2155.4,
+     "p50_us": 14246,
+     "p95_us": 19883,
+     "p99_us": 22539,
+     "max_us": 26697,
+     "server_cpu_s": 7.88
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "php-fpm-opcache",
+   "connections": 64,
+   "rate": 1620,
+   "rps_median": 1588.9,
+   "rps_min": 1588.9,
+   "rps_max": 1588.9,
+   "p50_us_median": 364,
+   "p95_us_median": 693,
+   "p99_us_median": 2017,
+   "requests": 9720,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.251,
+   "memory_after_kib": {
+    "Rss": 80400,
+    "Pss": 16700
+   },
+   "rounds": [
+    {
+     "ok": 3240,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.039,
+     "rps": 1588.9,
+     "p50_us": 364,
+     "p95_us": 693,
+     "p99_us": 2017,
+     "max_us": 8369,
+     "server_cpu_s": 0.83
+    },
+    {
+     "ok": 3240,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.039,
+     "rps": 1588.9,
+     "p50_us": 364,
+     "p95_us": 714,
+     "p99_us": 2263,
+     "max_us": 5341,
+     "server_cpu_s": 0.8
+    },
+    {
+     "ok": 3240,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.039,
+     "rps": 1588.9,
+     "p50_us": 363,
+     "p95_us": 653,
+     "p99_us": 1707,
+     "max_us": 4875,
+     "server_cpu_s": 0.81
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "cphp",
+   "connections": 64,
+   "rate": 1620,
+   "rps_median": 1588.9,
+   "rps_min": 1588.6,
+   "rps_max": 1589.0,
+   "p50_us_median": 610,
+   "p95_us_median": 1345,
+   "p99_us_median": 3171,
+   "requests": 9720,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.565,
+   "memory_after_kib": {
+    "Rss": 62992,
+    "Pss": 17422
+   },
+   "rounds": [
+    {
+     "ok": 3240,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.039,
+     "rps": 1589.0,
+     "p50_us": 618,
+     "p95_us": 1327,
+     "p99_us": 3324,
+     "max_us": 8175,
+     "server_cpu_s": 1.84
+    },
+    {
+     "ok": 3240,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.039,
+     "rps": 1588.9,
+     "p50_us": 610,
+     "p95_us": 1598,
+     "p99_us": 3171,
+     "max_us": 7049,
+     "server_cpu_s": 1.85
+    },
+    {
+     "ok": 3240,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.04,
+     "rps": 1588.6,
+     "p50_us": 606,
+     "p95_us": 1345,
+     "p99_us": 2930,
+     "max_us": 6832,
+     "server_cpu_s": 1.8
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "cuaphp-snapshot",
+   "connections": 64,
+   "rate": 1620,
+   "rps_median": 1588.9,
+   "rps_min": 1588.8,
+   "rps_max": 1588.9,
+   "p50_us_median": 1055,
+   "p95_us_median": 2475,
+   "p99_us_median": 4514,
+   "requests": 9720,
+   "failed": 0,
+   "server_cpu_ms_per_request": 1.055,
+   "memory_after_kib": {
+    "Rss": 62860,
+    "Pss": 17299
+   },
+   "rounds": [
+    {
+     "ok": 3240,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.039,
+     "rps": 1588.8,
+     "p50_us": 1142,
+     "p95_us": 3731,
+     "p99_us": 7939,
+     "max_us": 13116,
+     "server_cpu_s": 3.67
+    },
+    {
+     "ok": 3240,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.039,
+     "rps": 1588.9,
+     "p50_us": 1042,
+     "p95_us": 1891,
+     "p99_us": 3282,
+     "max_us": 6896,
+     "server_cpu_s": 3.23
+    },
+    {
+     "ok": 3240,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.039,
+     "rps": 1588.9,
+     "p50_us": 1055,
+     "p95_us": 2475,
+     "p99_us": 4514,
+     "max_us": 8167,
+     "server_cpu_s": 3.35
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "php-fpm-opcache",
+   "connections": 64,
+   "rate": 7810,
+   "rps_median": 7777.2,
+   "rps_min": 7264.4,
+   "rps_max": 7777.4,
+   "p50_us_median": 461,
+   "p95_us_median": 1897,
+   "p99_us_median": 4615,
+   "requests": 46860,
+   "failed": 0,
+   "server_cpu_ms_per_request": 0.362,
+   "memory_after_kib": {
+    "Rss": 80400,
+    "Pss": 16700
+   },
+   "rounds": [
+    {
+     "ok": 15620,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.15,
+     "rps": 7264.4,
+     "p50_us": 189577,
+     "p95_us": 265558,
+     "p99_us": 273026,
+     "max_us": 274557,
+     "server_cpu_s": 6.48
+    },
+    {
+     "ok": 15620,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.008,
+     "rps": 7777.4,
+     "p50_us": 444,
+     "p95_us": 1816,
+     "p99_us": 3114,
+     "max_us": 6999,
+     "server_cpu_s": 5.18
+    },
+    {
+     "ok": 15620,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 2.008,
+     "rps": 7777.2,
+     "p50_us": 461,
+     "p95_us": 1897,
+     "p99_us": 4615,
+     "max_us": 7795,
+     "server_cpu_s": 5.31
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "cphp",
+   "connections": 64,
+   "rate": 7810,
+   "rps_median": 2423.3,
+   "rps_min": 2255.1,
+   "rps_max": 2500.5,
+   "p50_us_median": 1397168,
+   "p95_us_median": 2653266,
+   "p99_us_median": 2751378,
+   "requests": 28869,
+   "failed": 0,
+   "server_cpu_ms_per_request": 1.313,
+   "memory_after_kib": {
+    "Rss": 62992,
+    "Pss": 17422
+   },
+   "rounds": [
+    {
+     "ok": 9072,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.023,
+     "rps": 2255.1,
+     "p50_us": 1472885,
+     "p95_us": 2732890,
+     "p99_us": 2839721,
+     "max_us": 2861534,
+     "server_cpu_s": 12.05
+    },
+    {
+     "ok": 9743,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.021,
+     "rps": 2423.3,
+     "p50_us": 1397168,
+     "p95_us": 2653266,
+     "p99_us": 2751378,
+     "max_us": 2773584,
+     "server_cpu_s": 12.74
+    },
+    {
+     "ok": 10054,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.021,
+     "rps": 2500.5,
+     "p50_us": 1369944,
+     "p95_us": 2607681,
+     "p99_us": 2711611,
+     "max_us": 2733813,
+     "server_cpu_s": 13.11
+    }
+   ]
+  },
+  {
+   "path": "db",
+   "engine": "cuaphp-snapshot",
+   "connections": 64,
+   "rate": 7810,
+   "rps_median": 1753.4,
+   "rps_min": 1729.7,
+   "rps_max": 1814.9,
+   "p50_us_median": 1586741,
+   "p95_us_median": 2992091,
+   "p99_us_median": 3102555,
+   "requests": 21331,
+   "failed": 0,
+   "server_cpu_ms_per_request": 1.92,
+   "memory_after_kib": {
+    "Rss": 62880,
+    "Pss": 17318
+   },
+   "rounds": [
+    {
+     "ok": 7057,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.025,
+     "rps": 1753.4,
+     "p50_us": 1630307,
+     "p95_us": 2992091,
+     "p99_us": 3102555,
+     "max_us": 3121072,
+     "server_cpu_s": 13.58
+    },
+    {
+     "ok": 7309,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.027,
+     "rps": 1814.9,
+     "p50_us": 1586741,
+     "p95_us": 2937018,
+     "p99_us": 3067342,
+     "max_us": 3091503,
+     "server_cpu_s": 14.08
+    },
+    {
+     "ok": 6965,
+     "wrong": 0,
+     "failed": 0,
+     "seconds": 4.027,
+     "rps": 1729.7,
+     "p50_us": 1528619,
+     "p95_us": 2995422,
+     "p99_us": 3113851,
+     "max_us": 3134705,
+     "server_cpu_s": 13.29
+    }
+   ]
+  }
+ ]
+}
