@@ -5,7 +5,7 @@ Every mode must reach the result of the engine without options: all differential
 checks, and (with --phpt) every test of the frozen PHPT baseline. Modes that share nothing run
 side by side.
 
-usage: matrix.py --php .local/php-8.5.14/bin/php --engine target/release/phpx [--phpt <php-src>]
+usage: matrix.py --php .local/php-8.5.14/bin/php --engine target/release/cphp [--phpt <php-src>]
 """
 
 import argparse
@@ -50,7 +50,7 @@ def main():
     parser.add_argument("--jobs", type=int, default=3)
     args = parser.parse_args()
     failed = []
-    with tempfile.TemporaryDirectory(prefix="phpx-matrix-") as work:
+    with tempfile.TemporaryDirectory(prefix="cuaphp-matrix-") as work:
         chosen = {n: o for n, o in modes(work).items() if not args.only or n in args.only}
         for name, options in chosen.items():
             wrapper = Path(work, name)

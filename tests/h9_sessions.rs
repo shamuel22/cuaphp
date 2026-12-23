@@ -6,10 +6,10 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 
-use phpx::host::BufferHost;
-use phpx::http::{HttpServerConfig, RunningHttpServer, start_http_server};
-use phpx::vm::ExecutionBudget;
-use phpx::{execute_source, source_from_bytes};
+use cuaphp::host::BufferHost;
+use cuaphp::http::{HttpServerConfig, RunningHttpServer, start_http_server};
+use cuaphp::vm::ExecutionBudget;
+use cuaphp::{execute_source, source_from_bytes};
 
 const APP: &str = r#"<?php
 class User { public function __construct(public string $name, private DateTime $since) {} function age() { return $this->since->format('Y'); } }
@@ -42,7 +42,7 @@ struct Site {
 
 impl Site {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("phpx_h9_{name}_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cuaphp_h9_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("public")).unwrap();
         fs::write(dir.join("public/index.php"), APP).unwrap();
@@ -66,7 +66,7 @@ impl Site {
         let cookie = if id.is_empty() {
             String::new()
         } else {
-            format!("Cookie: PHPXSESSID={id}\r\n")
+            format!("Cookie: CPHPSESSID={id}\r\n")
         };
         write!(
             stream,
@@ -97,7 +97,7 @@ impl Drop for Site {
 }
 
 fn cookies(head: &str) -> Vec<&str> {
-    let of = |l: &'_ str| l.split_once("PHPXSESSID=").map(|_| ());
+    let of = |l: &'_ str| l.split_once("CPHPSESSID=").map(|_| ());
     head.lines()
         .filter(|l| l.starts_with("Set-Cookie: ") && of(l).is_some())
         .map(|l| {

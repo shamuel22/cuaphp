@@ -5,10 +5,10 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use phpx::host::BufferHost;
-use phpx::http::{HttpServerConfig, start_http_server};
-use phpx::vm::ExecutionBudget;
-use phpx::{execute_source, source_from_bytes};
+use cuaphp::host::BufferHost;
+use cuaphp::http::{HttpServerConfig, start_http_server};
+use cuaphp::vm::ExecutionBudget;
+use cuaphp::{execute_source, source_from_bytes};
 
 fn run_php(code: &[u8]) -> (i32, String, String) {
     let src = source_from_bytes("h6_ext_audit.php", code.to_vec());
@@ -43,12 +43,12 @@ echo hash('sha256', 'abc'), "\n";
 echo hash_hmac('sha256', 'msg', 'secret'), "\n";
 echo hash_equals('abc', 'abc') ? 'eq' : 'ne', ':', hash_equals('abc', 'abd') ? 'eq' : 'ne', "\n";
 echo strlen(random_bytes(16)), ':', (random_int(10, 20) >= 10 ? 'ok' : 'bad'), "\n";
-echo base64_decode(base64_encode('phpx-rocks')), ':', hex2bin(bin2hex('hi')), "\n";
+echo base64_decode(base64_encode('cuaphp-rocks')), ':', hex2bin(bin2hex('hi')), "\n";
 
 // 3. ext-mbstring & ext-ctype & ext-filter
 echo mb_strlen('ñandú'), ':', mb_substr('ñandú', 1, 3), ':', mb_strtoupper('ñandú'), "\n";
 echo ctype_digit('12345') ? 'd' : 'n', ':', ctype_alpha('abc') ? 'a' : 'n', "\n";
-echo filter_var('dev@phpx.io', FILTER_VALIDATE_EMAIL), ':', filter_var('bad@@', FILTER_VALIDATE_EMAIL) === false ? 'no' : 'yes', "\n";
+echo filter_var('dev@cuaphp.io', FILTER_VALIDATE_EMAIL), ':', filter_var('bad@@', FILTER_VALIDATE_EMAIL) === false ? 'no' : 'yes', "\n";
 
 // 4. ext-zlib
 $gz = gzencode('hello world hello world hello world');
@@ -78,10 +78,10 @@ echo $dt->format('Y-m-d H:i'), ' -> ', $dt2->format('Y-m-d H:i'), "\n";
     );
     assert_eq!(lines[6], "eq:ne");
     assert_eq!(lines[7], "16:ok");
-    assert_eq!(lines[8], "phpx-rocks:hi");
+    assert_eq!(lines[8], "cuaphp-rocks:hi");
     assert_eq!(lines[9], "5:and:ÑANDÚ");
     assert_eq!(lines[10], "d:a");
-    assert_eq!(lines[11], "dev@phpx.io:no");
+    assert_eq!(lines[11], "dev@cuaphp.io:no");
     assert_eq!(lines[12], "hello world hello world hello world");
     assert_eq!(lines[13], "2026-12-21 10:30 -> 2026-12-23 11:30");
 }
@@ -214,8 +214,8 @@ fn opus_audit_p0_http_path_traversal_dos_and_header_splitting_blocked() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("phpx_http_sec_{uniq}"));
-    let sess = std::env::temp_dir().join(format!("phpx_http_sec_sess_{uniq}"));
+    let root = std::env::temp_dir().join(format!("cuaphp_http_sec_{uniq}"));
+    let sess = std::env::temp_dir().join(format!("cuaphp_http_sec_sess_{uniq}"));
     fs::create_dir_all(&root).unwrap();
     fs::write(
         root.join("index.php"),

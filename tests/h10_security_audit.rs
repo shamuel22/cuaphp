@@ -8,14 +8,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use phpx::http::{HttpServerConfig, start_http_server};
+use cuaphp::http::{HttpServerConfig, start_http_server};
 
 /// Fresh directory for one test, removed when dropped.
 struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("phpx_h10_{name}_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cuaphp_h10_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
@@ -30,10 +30,10 @@ impl Drop for TempDir {
 
 /// Standard output of a script that must end normally.
 fn run(code: &str) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let out = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .args(["-r", code])
         .output()
-        .expect("run phpx");
+        .expect("run cphp");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{:?}: {stderr}", out.status);
     String::from_utf8_lossy(&out.stdout).into_owned()
@@ -211,7 +211,7 @@ fn restricted_file_functions_stay_in_their_directory() {
     fs::write(out.join("keep"), "keep").unwrap();
     std::os::unix::fs::symlink(&out, rw.join("out")).unwrap();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/restricted");
-    let run = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let run = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .arg("--profile=restricted")
         .arg(format!("--allow-write={}", rw.display()))
         .arg(fixtures.join("files.php"))
@@ -259,7 +259,7 @@ foreach (['plain', 'journal', 'wal', 'shm'] as $name) {
 "#,
     )
     .unwrap();
-    let run = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let run = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .arg("--profile=restricted")
         .arg(format!("--allow-write={}", rw.display()))
         .args([&script, &rw])
@@ -276,7 +276,7 @@ foreach (['plain', 'journal', 'wal', 'shm'] as $name) {
 /// Output of `tests/fixtures/security/<name>.php`, which must be that of PHP 8.5.14.
 fn check_fixture(name: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/security");
-    let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let out = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .arg(dir.join(format!("{name}.php")))
         .output()
         .unwrap();
@@ -472,11 +472,11 @@ fn postgres_literals_follow_the_settings_of_the_server() {
 /// but not with a signal.
 fn attempt(options: &[&str], code: &str) -> (String, Duration) {
     let started = std::time::Instant::now();
-    let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let out = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .args(options)
         .args(["-r", code])
         .output()
-        .expect("run phpx");
+        .expect("run cphp");
     assert!(out.status.code().is_some(), "{:?}: {code}", out.status);
     let text = [out.stdout, out.stderr].concat();
     (
@@ -611,7 +611,7 @@ fn restricted_scripts_cannot_lift_their_limits() {
     let run = |profile: &str, code: &str| {
         fs::write(&script, format!("<?php {code}")).unwrap();
         let started = std::time::Instant::now();
-        let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+        let out = Command::new(env!("CARGO_BIN_EXE_cphp"))
             .args([
                 profile,
                 "-d",
@@ -731,7 +731,7 @@ fn a_snapshot_keeps_the_time_limit_of_its_bootstrap_file() {
         &["--bootstrap=boot.php", "--snapshot"],
     ] {
         let started = std::time::Instant::now();
-        let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+        let out = Command::new(env!("CARGO_BIN_EXE_cphp"))
             .current_dir(&dir.0)
             .args(["-d", "display_errors=1", "--max-wall-time=20"])
             .args(options)
@@ -772,7 +772,7 @@ fn exception_chain_to_string_respects_memory_limit() {
         }
         $e = unserialize($pre . 'N;' . $suf);
     "#;
-    let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let out = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .args(["-d", "memory_limit=16M", "-r"])
         .arg(format!("{build_chain} echo strlen((string)$e);"))
         .output()
@@ -781,7 +781,7 @@ fn exception_chain_to_string_respects_memory_limit() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("Allowed memory size"), "{stderr}");
 
-    let uncaught = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let uncaught = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .args(["-d", "memory_limit=16M", "-r"])
         .arg(format!("{build_chain} throw $e;"))
         .output()
@@ -795,7 +795,7 @@ fn exception_chain_to_string_respects_memory_limit() {
 /// cloning — and trying to lower `memory_limit` below live usage — must not abort the worker.
 #[test]
 fn large_copies_and_lowering_memory_limit_do_not_abort() {
-    let lower = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let lower = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .args(["-d", "memory_limit=128M", "-r"])
         .arg(
             r#"
@@ -824,7 +824,7 @@ fn large_copies_and_lowering_memory_limit_do_not_abort() {
         "{warn}"
     );
 
-    let restore = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let restore = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .args(["-d", "memory_limit=16M", "-r"])
         .arg(
             r#"
@@ -881,7 +881,7 @@ fn large_copies_and_lowering_memory_limit_do_not_abort() {
             "$o = new stdClass(); $o->s = str_repeat('x', 24*1024*1024); $a = [clone $o, clone $o, clone $o, clone $o, clone $o, clone $o];",
         ),
     ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+        let out = Command::new(env!("CARGO_BIN_EXE_cphp"))
             .args(["-d", &format!("memory_limit={limit}"), "-r", code])
             .output()
             .unwrap();

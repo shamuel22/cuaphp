@@ -1178,7 +1178,7 @@ impl Vm {
                 ))))
             }
             b"zend_version" => Ok(Some(BuiltinOutcome::Value(Value::Bytes(
-                format!("phpx-{}", env!("CARGO_PKG_VERSION")).into_bytes(),
+                format!("cuaphp-{}", env!("CARGO_PKG_VERSION")).into_bytes(),
             )))),
             b"getcwd" => {
                 let cwd = std::env::current_dir()
@@ -1468,12 +1468,12 @@ pub(crate) const DISPATCHED_FUNCTIONS: &[&str] = &[
     "zend_version()",
 ];
 
-/// Whether PHPX implements a global function of this lowercase name.
+/// Whether cuaPHP implements a global function of this lowercase name.
 pub(crate) fn is_builtin_function(lower: &[u8]) -> bool {
     crate::native::lookup(lower).is_some()
 }
 
-/// Every global function PHPX implements, sorted.
+/// Every global function cuaPHP implements, sorted.
 pub fn builtin_function_names() -> Vec<&'static str> {
     let mut all: Vec<_> = crate::native::names().collect();
     all.sort_unstable();

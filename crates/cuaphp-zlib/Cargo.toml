@@ -1,14 +1,14 @@
 [package]
-name = "phpx-zlib"
-version = "0.1.0-rc.4"
+name = "cuaphp-zlib"
+version = "0.1.0-rc.5"
 edition = "2024"
 rust-version = "1.97.1"
 license = "MIT"
-description = "Audited minimal FFI boundary to system libz for PHPX ext-zlib"
-repository = "https://github.com/shamuel22/phpx"
+description = "Audited minimal FFI boundary to system libz for cuaPHP ext-zlib"
+repository = "https://github.com/shamuel22/cuaphp"
 
 [lib]
-name = "phpx_zlib"
+name = "cuaphp_zlib"
 path = "src/lib.rs"
 
 [lints.rust]

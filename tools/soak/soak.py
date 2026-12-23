@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Soak test of `phpx serve`: mixed traffic, errors, crashes, deployments, and a clean shutdown.
+"""Soak test of `cphp serve`: mixed traffic, errors, crashes, deployments, and a clean shutdown.
 
 The limits below are part of the program, so they are fixed before a run starts. A run passes if
 
@@ -10,7 +10,7 @@ The limits below are part of the program, so they are fixed before a run starts.
 - after a deployment and after going back, the right release answers;
 - the service ends by itself with exit status 0 on SIGTERM.
 
-usage: soak.py --engine target/release/phpx --minutes 5 --json report.json
+usage: soak.py --engine target/release/cphp --minutes 5 --json report.json
                [--clients 6] [--workers 3] [--max-requests 400]
 """
 
@@ -202,8 +202,12 @@ class Soak:
             if what == "kill":
                 workers = descendants(self.service.pid)[1:]
                 if workers:
-                    self.events["kill"] += 1
-                    os.kill(random.choice(workers), signal.SIGKILL)
+                    try:
+                        os.kill(random.choice(workers), signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    else:
+                        self.events["kill"] += 1
                 continue
             name = "two" if what == "deploy" else "one"
             self.releases = {"one", "two"}
@@ -321,7 +325,7 @@ def main():
     parser.add_argument("--event-seconds", type=float, default=EVENT_SECONDS)
     parser.add_argument("--sample-seconds", type=float, default=1)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="phpx-soak-", dir=os.environ.get("SOAK_DIR")) as work:
+    with tempfile.TemporaryDirectory(prefix="cuaphp-soak-", dir=os.environ.get("SOAK_DIR")) as work:
         soak = Soak(args, work)
         try:
             report = soak.run()

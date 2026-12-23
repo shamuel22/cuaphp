@@ -11,10 +11,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const BIN: &str = env!("CARGO_BIN_EXE_phpx");
+const BIN: &str = env!("CARGO_BIN_EXE_cphp");
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("phpx_h7_{name}_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("cuaphp_h7_{name}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     fs::canonicalize(dir).unwrap()
@@ -33,7 +33,7 @@ impl Service {
             .arg(format!("--root={}", root.display()))
             .arg(format!("--session-dir={}.sessions", root.display()))
             .args(options)
-            .env("PHPX_TEST_SECRET", "hidden")
+            .env("CUAPHP_TEST_SECRET", "hidden")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()
@@ -171,7 +171,7 @@ impl Response {
     }
 
     fn worker(&self) -> String {
-        self.header("X-PHPX-Worker")
+        self.header("X-CuaPHP-Worker")
             .unwrap_or_else(|| panic!("no worker header: {self:?}"))
     }
 
@@ -799,9 +799,9 @@ $out = [];
 $out[] = @file_get_contents('/etc/hostname') === false;
 $out[] = @file_put_contents(__DIR__ . '/x', '1') === false;
 $out[] = file_put_contents("$data/x", '1') === 1;
-$out[] = getenv('PHPX_TEST_SECRET') === false;
+$out[] = getenv('CUAPHP_TEST_SECRET') === false;
 $out[] = @file_get_contents('/proc/self/environ') === false;
-foreach (['sqlite:/tmp/phpx_denied.db', 'sqlite:file:/tmp/x?mode=rwc', 'pgsql:host=127.0.0.1;port=1'] as $dsn) {{
+foreach (['sqlite:/tmp/cuaphp_denied.db', 'sqlite:file:/tmp/x?mode=rwc', 'pgsql:host=127.0.0.1;port=1'] as $dsn) {{
     try {{ new PDO($dsn); $out[] = false; }}
     catch (PDOException $e) {{ $out[] = str_contains($e->getMessage(), 'restricted profile denies'); }}
 }}
@@ -827,7 +827,7 @@ echo json_encode($out);
     let expected = format!("[{}]", ["true"; 10].join(","));
     assert_eq!(r.body, expected, "{}", s.log());
     let environ = fs::read(format!("/proc/{}/environ", r.worker_pid())).unwrap();
-    assert!(!String::from_utf8_lossy(&environ).contains("PHPX_TEST_SECRET"));
+    assert!(!String::from_utf8_lossy(&environ).contains("CUAPHP_TEST_SECRET"));
 }
 
 /// Naming a startup file or a router allows that file, not what is next to it.

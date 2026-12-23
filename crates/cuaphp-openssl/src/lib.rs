@@ -1,7 +1,7 @@
-//! Minimal, audited OpenSSL TLS client FFI boundary for PHPX.
+//! Minimal, audited OpenSSL TLS client FFI boundary for cuaPHP.
 //!
 //! All `unsafe` FFI calls to system `libssl`/`libcrypto` are isolated inside this crate so the
-//! core `phpx` crate maintains `#![forbid(unsafe_code)]`.
+//! core `cphp` crate maintains `#![forbid(unsafe_code)]`.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_long, c_ulong, c_void};
 use std::io::{self, Read, Write};

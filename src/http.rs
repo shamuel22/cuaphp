@@ -281,7 +281,7 @@ impl Default for HttpServerConfig {
 
 /// Per-user directory, so that another user cannot prepare it in advance.
 pub fn default_session_dir() -> PathBuf {
-    std::env::temp_dir().join(format!("phpx_sessions_{}", phpx_os::effective_uid()))
+    std::env::temp_dir().join(format!("cuaphp_sessions_{}", cuaphp_os::effective_uid()))
 }
 
 /// Create the session directory private to this user, or refuse one owned by someone else.
@@ -289,7 +289,7 @@ pub(crate) fn prepare_session_dir(dir: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     fs::create_dir_all(dir)?;
     let meta = fs::symlink_metadata(dir)?;
-    if !meta.is_dir() || meta.uid() != phpx_os::effective_uid() {
+    if !meta.is_dir() || meta.uid() != cuaphp_os::effective_uid() {
         return Err(std::io::Error::other(format!(
             "session directory {} is not a directory owned by the current user",
             dir.display()
@@ -708,7 +708,7 @@ fn populate_superglobals(vm: &mut Vm, req: Request, env: &RequestEnv, script: &P
     set("SERVER_PROTOCOL", text(&req.protocol));
     set(
         "SERVER_SOFTWARE",
-        text(concat!("PHPX/", env!("CARGO_PKG_VERSION"))),
+        text(concat!("cuaPHP/", env!("CARGO_PKG_VERSION"))),
     );
     set("SERVER_NAME", text(&env.host));
     set("SERVER_PORT", text(&env.port.to_string()));

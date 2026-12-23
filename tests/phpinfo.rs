@@ -5,10 +5,10 @@ use std::net::TcpStream;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use phpx::host::BufferHost;
-use phpx::http::{HttpServerConfig, start_http_server};
-use phpx::vm::ExecutionBudget;
-use phpx::{execute_source, source_from_bytes};
+use cuaphp::host::BufferHost;
+use cuaphp::http::{HttpServerConfig, start_http_server};
+use cuaphp::vm::ExecutionBudget;
+use cuaphp::{execute_source, source_from_bytes};
 
 #[test]
 fn phpinfo_cli_plain_text_and_output_buffering() {
@@ -38,7 +38,7 @@ fn phpinfo_http_html_and_xss_escaping() {
         port: 0,
         doc_root: root.clone(),
         router: Some(root.join("index.php")),
-        session_dir: std::env::temp_dir().join("phpx_test_phpinfo_sess"),
+        session_dir: std::env::temp_dir().join("cuaphp_test_phpinfo_sess"),
         ..HttpServerConfig::default()
     };
     let server = start_http_server(cfg).expect("spawn server");
@@ -63,7 +63,7 @@ fn phpinfo_http_html_and_xss_escaping() {
     assert!(text.contains("<!DOCTYPE html>"));
     assert!(text.contains("PHP Version 8.5.14"));
     assert!(text.contains("data:image/png;base64,"));
-    assert!(text.contains("https://github.com/shamuel22/phpx"));
+    assert!(text.contains("https://github.com/shamuel22/cuaphp"));
     assert!(!text.contains("Zero Zend"));
     assert!(!text.contains("#![forbid(unsafe_code)]"));
     assert!(text.contains("pdo_pgsql"));

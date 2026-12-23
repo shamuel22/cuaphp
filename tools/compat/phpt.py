@@ -129,7 +129,7 @@ def run_phpt_file(phpt_path: Path, php: str, engine: str | None) -> dict:
     title = sections["TEST"].decode("utf-8", "replace").strip()
     expected = normalize_phpt_output(sections["EXPECT"])
 
-    with tempfile.TemporaryDirectory(prefix="phpx_phpt_") as tmpdir:
+    with tempfile.TemporaryDirectory(prefix="cuaphp_phpt_") as tmpdir:
         script = Path(tmpdir) / (phpt_path.stem + ".php")
         script.write_bytes(sections["FILE"])
 

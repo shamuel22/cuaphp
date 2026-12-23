@@ -219,7 +219,7 @@ mod tests {
 
     #[test]
     fn roundtrip_gzip_zlib_and_deflate() {
-        let msg = b"PHPX safe-Rust runtime with audited zlib FFI boundary!".repeat(20);
+        let msg = b"cuaPHP safe-Rust runtime with audited zlib FFI boundary!".repeat(20);
         for fmt in [ZlibFormat::Gzip, ZlibFormat::Zlib, ZlibFormat::RawDeflate] {
             let enc = compress(&msg, fmt, 6).expect("compress");
             assert!(enc.len() < msg.len());

@@ -1,6 +1,6 @@
 //! Built-in `phpinfo()` renderer (CLI plain text and HTTP HTML).
 //!
-//! Renders honest, live PHPX runtime state with strict HTML escaping on all
+//! Renders honest, live cuaPHP runtime state with strict HTML escaping on all
 //! dynamic/request-derived values (`$_SERVER`, `$_GET`, `$_POST`, `$_COOKIE`).
 
 use std::fmt::Write as _;
@@ -11,12 +11,12 @@ use crate::heap::{ArrayKey, Heap};
 use crate::value::Value;
 use crate::vm::Vm;
 
-const PHPX_LOGO_PNG: &[u8] = include_bytes!("../assets/logo-phpinfo.png");
-static PHPX_LOGO_DATA_URI: OnceLock<String> = OnceLock::new();
+const CUAPHP_LOGO_PNG: &[u8] = include_bytes!("../assets/logo-phpinfo.png");
+static CUAPHP_LOGO_DATA_URI: OnceLock<String> = OnceLock::new();
 
-fn phpx_logo_data_uri() -> &'static str {
-    PHPX_LOGO_DATA_URI.get_or_init(|| {
-        let b64 = String::from_utf8(base64_encode(PHPX_LOGO_PNG)).unwrap_or_default();
+fn cuaphp_logo_data_uri() -> &'static str {
+    CUAPHP_LOGO_DATA_URI.get_or_init(|| {
+        let b64 = String::from_utf8(base64_encode(CUAPHP_LOGO_PNG)).unwrap_or_default();
         format!("data:image/png;base64,{b64}")
     })
 }
@@ -30,7 +30,7 @@ pub const INFO_VARIABLES: i64 = 32;
 pub const INFO_LICENSE: i64 = 64;
 pub const INFO_ALL: i64 = -1;
 
-/// Names of the extensions PHPX implements: the one source for `phpx -m`,
+/// Names of the extensions cuaPHP implements: the one source for `cphp -m`,
 /// `extension_loaded()` and `phpinfo()`.
 pub fn extension_names() -> impl Iterator<Item = &'static str> {
     LOADED_MODULES.iter().map(|(name, _, _)| *name)
@@ -40,7 +40,7 @@ pub const LOADED_MODULES: &[(&str, &str, &str)] = &[
     (
         "Core",
         "enabled",
-        "PHPX Register Bytecode VM (Safe Rust Core)",
+        "cuaPHP Register Bytecode VM (Safe Rust Core)",
     ),
     ("ctype", "enabled", "Pure safe-Rust character type checks"),
     (
@@ -59,7 +59,7 @@ pub const LOADED_MODULES: &[(&str, &str, &str)] = &[
     (
         "pcre",
         "enabled",
-        "libpcre2-8 via audited FFI boundary (phpx-pcre2)",
+        "libpcre2-8 via audited FFI boundary (cuaphp-pcre2)",
     ),
     ("PDO", "enabled", "PDO drivers: sqlite, pgsql"),
     (
@@ -70,7 +70,7 @@ pub const LOADED_MODULES: &[(&str, &str, &str)] = &[
     (
         "pdo_sqlite",
         "enabled",
-        "libsqlite3 via audited FFI boundary (phpx-pdo-sqlite)",
+        "libsqlite3 via audited FFI boundary (cuaphp-pdo-sqlite)",
     ),
     (
         "Reflection",
@@ -95,7 +95,7 @@ pub const LOADED_MODULES: &[(&str, &str, &str)] = &[
     (
         "zlib",
         "enabled",
-        "libz via audited FFI boundary (phpx-zlib)",
+        "libz via audited FFI boundary (cuaphp-zlib)",
     ),
 ];
 
@@ -182,14 +182,14 @@ pub fn render_phpinfo(vm: &Vm, flags: i64) -> String {
 
 fn render_text(vm: &Vm, sapi: &str, flags: i64) -> String {
     let mut out = String::with_capacity(4096);
-    let phpx_ver = env!("CARGO_PKG_VERSION");
+    let cuaphp_ver = env!("CARGO_PKG_VERSION");
     let system = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
 
     out.push_str("phpinfo()\n");
     if (flags & INFO_GENERAL) != 0 {
         let _ = writeln!(out, "PHP Version => 8.5.14");
         let _ = writeln!(out);
-        let _ = writeln!(out, "Runtime => PHPX {phpx_ver} (Safe Rust)");
+        let _ = writeln!(out, "Runtime => cuaPHP {cuaphp_ver} (Safe Rust)");
         let _ = writeln!(out, "System => {system}");
         let _ = writeln!(out, "Server API => {sapi}");
         let _ = writeln!(out, "Core Engine => Register Bytecode VM (Safe Rust Core)");
@@ -213,7 +213,7 @@ fn render_text(vm: &Vm, sapi: &str, flags: i64) -> String {
             "session.save_path => {}",
             vm.http.session_dir.display()
         );
-        let _ = writeln!(out, "session.name => PHPXSESSID");
+        let _ = writeln!(out, "session.name => CPHPSESSID");
         let _ = writeln!(out, "session.cookie_httponly => On");
     }
 
@@ -242,10 +242,10 @@ fn render_text(vm: &Vm, sapi: &str, flags: i64) -> String {
 
     if (flags & INFO_LICENSE) != 0 {
         let _ = writeln!(out);
-        let _ = writeln!(out, "PHPX License");
+        let _ = writeln!(out, "cuaPHP License");
         let _ = writeln!(
             out,
-            "MIT License — Independent Rust PHP 8.5 runtime (https://github.com/shamuel22/phpx)"
+            "MIT License — Independent Rust PHP 8.5 runtime (https://github.com/shamuel22/cuaphp)"
         );
     }
 
@@ -262,10 +262,10 @@ fn push_kv_row(out: &mut String, key: &str, val: &str) {
 }
 
 fn render_html(vm: &Vm, sapi: &str, flags: i64) -> String {
-    let phpx_ver = env!("CARGO_PKG_VERSION");
+    let cuaphp_ver = env!("CARGO_PKG_VERSION");
     let system = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     let session_dir = vm.http.session_dir.display().to_string();
-    let logo_uri = phpx_logo_data_uri();
+    let logo_uri = cuaphp_logo_data_uri();
 
     let mut out = String::with_capacity(42_000);
     out.push_str(
@@ -274,7 +274,7 @@ fn render_html(vm: &Vm, sapi: &str, flags: i64) -> String {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>PHP 8.5.14 — PHPX phpinfo()</title>
+<title>PHP 8.5.14 — cuaPHP phpinfo()</title>
 <style>
 :root {
   --bg: #f4f5f7;
@@ -458,22 +458,22 @@ td.s {
             r#"<div class="hero">
   <div class="hero-brand">
     <h1>PHP Version 8.5.14</h1>
-    <p class="sub">PHPX {}</p>
+    <p class="sub">cuaPHP {}</p>
   </div>
   <div class="pills">
     <span class="pill rust">Safe Rust Core</span>
     <span class="pill">{} Extensions</span>
   </div>
 </div>"#,
-            escape_html(phpx_ver),
+            escape_html(cuaphp_ver),
             LOADED_MODULES.len()
         );
 
         out.push_str("<table><tbody>\n");
         let _ = writeln!(
             out,
-            r#"<tr><td class="e">Runtime</td><td class="v"><span class="runtime-cell"><img class="runtime-logo" src="{logo_uri}" alt="PHPX"><span>PHPX {} (Safe Rust)</span></span></td></tr>"#,
-            escape_html(phpx_ver)
+            r#"<tr><td class="e">Runtime</td><td class="v"><span class="runtime-cell"><img class="runtime-logo" src="{logo_uri}" alt="cuaPHP"><span>cuaPHP {} (Safe Rust)</span></span></td></tr>"#,
+            escape_html(cuaphp_ver)
         );
         push_kv_row(&mut out, "PHP Target Specification", "8.5.14");
         push_kv_row(&mut out, "System", &system);
@@ -513,7 +513,7 @@ td.s {
             "output_buffering_level",
             &vm.ob_stack.len().to_string(),
         );
-        push_kv_row(&mut out, "session.name", "PHPXSESSID");
+        push_kv_row(&mut out, "session.name", "CPHPSESSID");
         push_kv_row(&mut out, "session.save_path", &session_dir);
         push_kv_row(&mut out, "session.cookie_httponly", "On");
         push_kv_row(&mut out, "session.use_strict_mode", "On");
@@ -564,7 +564,7 @@ td.s {
     if (flags & INFO_LICENSE) != 0 {
         out.push_str(
             r#"<div class="footer">
-  <strong><a href="https://github.com/shamuel22/phpx" target="_blank" rel="noopener noreferrer">PHPX</a> License:</strong> MIT License &mdash; Independent PHP 8.5 runtime written in safe Rust.
+  <strong><a href="https://github.com/shamuel22/cuaphp" target="_blank" rel="noopener noreferrer">cuaPHP</a> License:</strong> MIT License &mdash; Independent PHP 8.5 runtime written in safe Rust.
 </div>
 "#,
         );

@@ -1,10 +1,11 @@
-<p align="center"><img src="assets/logo.png" alt="PHPX mascot" width="144"></p>
+<p align="center"><img src="assets/logo.png" alt="cuaPHP mascot (Hispaniolan cuckoo)" width="144"></p>
 
-<h1 align="center">PHP Next-Generation Runtime</h1>
+<h1 align="center">cuaPHP</h1>
 
-<h3 align="center">The PHP you know. A new way to run it.</h3>
+<h3 align="center">The Next-Generation PHP Runtime</h3>
 
 <p align="center">
+  <strong>Keep PHP. Reinvent the way PHP runs.</strong><br>
   An open-source PHP runtime written in Rust,<br>
   designed to preserve the language, improve performance and strengthen security.
 </p>
@@ -26,21 +27,21 @@
   <a href="#contributing">Contributing</a>
 </p>
 
-**PHPX `0.1.0-rc.4` is a release candidate for one profile: PHP 8.5 command-line scripts and the supervised HTTP service (`phpx serve`), on Linux x86-64.** Within it, plain PHP applications with sessions and PDO (SQLite, PostgreSQL) run without any PHP installed. Laravel, Symfony, WordPress, and Composer do not run yet, and PHP is faster at running code. Everything else on this page that is not in that profile is a goal.
+**cuaPHP `0.1.0-rc.5` (`cphp`) is a release candidate for one profile: PHP 8.5 command-line scripts and the supervised HTTP service (`cphp serve`), on Linux x86-64.** Within it, plain PHP applications with sessions and PDO (SQLite, PostgreSQL) run without any PHP installed. Laravel, Symfony, WordPress, and Composer do not run yet, and PHP is faster at running code. Everything else on this page that is not in that profile is a goal.
 
 > [!IMPORTANT]
-> **A candidate is not a stable release.** It passes its own tests (209 of 209) and 6,752 of the 14,069 tests of PHP's official suite that we froze as a corpus. It has not yet completed the 24-hour load test on this exact binary, and has open low-severity [security findings](SECURITY.md) deferred to `0.2.0`. Read [Compatibility](COMPATIBILITY.md) and the [migration guide](docs/MIGRATION.md) before you rely on it.
+> **A candidate is not a stable release.** It passes its own tests (209 of 209) and 6,752 of the 14,069 tests of PHP's official suite that we froze as a corpus. It has not yet completed the 24-hour load test on this exact `cphp` binary, and has open low-severity [security findings](SECURITY.md) deferred to `0.2.0`. Read [Compatibility](COMPATIBILITY.md) and the [migration guide](docs/MIGRATION.md) before you rely on it.
 
 ## Try it
 
 You need Linux x86-64, Rust 1.97.1, and the development packages of SQLite, PCRE2, zlib, and OpenSSL (`libsqlite3-dev libpcre2-dev zlib1g-dev libssl-dev` on Debian and Ubuntu).
 
 ```bash
-git clone https://github.com/shamuel22/phpx && cd phpx
+git clone https://github.com/shamuel22/cuaphp && cd cuaphp
 cargo build --release --locked
 
-./target/release/phpx -r 'echo "Hello from PHP ", PHP_VERSION, "\n";'
-./target/release/phpx serve --root=examples/phpinfo --port=8000
+./target/release/cphp -r 'echo "Hello from PHP ", PHP_VERSION, "\n";'
+./target/release/cphp serve --root=examples/phpinfo --port=8000
 ```
 
 | Document | |

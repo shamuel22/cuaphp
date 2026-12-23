@@ -26,10 +26,10 @@ use crate::source::SourceFile;
 /// Changes whenever the layout of an entry or the meaning of its bytes does. The build
 /// fingerprint covers forgotten bumps.
 const FORMAT: u32 = 3;
-const MAGIC: &[u8; 8] = b"PHPXBC\r\n";
+const MAGIC: &[u8; 8] = b"CUAPHP\r\n";
 /// Magic, key, checksum of the payload, payload length.
 const HEADER: usize = 8 + 32 + 32 + 8;
-const EXTENSION: &str = "phpxc";
+const EXTENSION: &str = "cphpc";
 const MAX_ENTRY: u64 = 256 * 1024 * 1024;
 /// Programs a process keeps. Files beyond that are still read from disk entries.
 const MAX_MEMORY: usize = 64 * 1024 * 1024;
@@ -121,7 +121,7 @@ fn refuse(dir: &Path, why: &str) -> io::Error {
 
 /// Whether only the user running this process can have written `m`.
 fn is_private(m: &Metadata) -> bool {
-    m.uid() == phpx_os::effective_uid() && m.mode() & 0o077 == 0
+    m.uid() == cuaphp_os::effective_uid() && m.mode() & 0o077 == 0
 }
 
 /// Create or check a cache directory.
@@ -141,7 +141,7 @@ fn prepare_dir(dir: &Path, caps: &Capabilities) -> io::Result<PathBuf> {
     if !is_private(&meta) {
         return Err(refuse(
             dir,
-            "must belong to the user running phpx and have mode 0700",
+            "must belong to the user running cphp and have mode 0700",
         ));
     }
     if caps.is_restricted() && caps.check_path(&real, true).is_ok() {
@@ -169,7 +169,7 @@ impl CodeCache {
         let format = FORMAT.to_string();
         let mut parts: Vec<&[u8]> = vec![
             format.as_bytes(),
-            env!("PHPX_BUILD_ID").as_bytes(),
+            env!("CUAPHP_BUILD_ID").as_bytes(),
             crate::PHP_VERSION.as_bytes(),
             profile,
         ];
@@ -215,7 +215,7 @@ impl CodeCache {
             entry.id = id;
             return Ok(Arc::clone(&entry.program));
         }
-        let before = phpx_os::thread_live_bytes();
+        let before = cuaphp_os::thread_live_bytes();
         let key = digest(&[&self.engine, source.path().as_os_str().as_bytes(), &hash]);
         let program = match self.read_entry(&key, source.path()) {
             Some(p) => Arc::new(p),
@@ -225,7 +225,7 @@ impl CodeCache {
                 program
             }
         };
-        let bytes = (phpx_os::thread_live_bytes() - before).max(0) as usize;
+        let bytes = (cuaphp_os::thread_live_bytes() - before).max(0) as usize;
         let mut known = self.known();
         if let Some(old) = known.files.remove(source.path()) {
             known.bytes -= old.bytes;

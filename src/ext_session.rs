@@ -1,6 +1,6 @@
 //! Sessions, kept in one file each.
 //!
-//! PHPX is stricter than PHP's defaults in two ways: an ID sent by a client is used only if this
+//! cuaPHP is stricter than PHP's defaults in two ways: an ID sent by a client is used only if this
 //! server created it, and the cookie is `HttpOnly`.
 
 use std::fs::{self, File};

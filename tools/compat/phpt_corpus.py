@@ -6,7 +6,7 @@ directories are independent of each other and are spread over a few workers. Eve
 runs under hard limits on address space, CPU time and output, so a runaway test cannot take the
 machine down.
 
-usage: phpt_corpus.py --php .local/php-8.5.14/bin/php --engine target/release/phpx \\
+usage: phpt_corpus.py --php .local/php-8.5.14/bin/php --engine target/release/cphp \\
            --src <php-src> [--baseline tools/compat/phpt-passing.txt] [--update-baseline]
 """
 

@@ -1,12 +1,12 @@
 name: Compatibility Divergence
-description: Report an observable behavioral difference between PHPX and pinned official PHP
+description: Report an observable behavioral difference between cuaPHP and pinned official PHP
 title: "[compat] "
 labels: ["type:compat-diff", "status:needs-repro"]
 body:
   - type: markdown
     attributes:
       value: |
-        Please provide a minimal standalone PHP script demonstrating the difference between pinned official PHP and PHPX.
+        Please provide a minimal standalone PHP script demonstrating the difference between pinned official PHP and cuaPHP.
   - type: textarea
     id: repro
     attributes:
@@ -25,8 +25,8 @@ body:
   - type: textarea
     id: actual
     attributes:
-      label: PHPX Actual Output
-      description: Include PHPX commit SHA, build profile (debug/release), stdout, stderr, and exit code.
+      label: cuaPHP Actual Output
+      description: Include cuaPHP commit SHA, build profile (debug/release), stdout, stderr, and exit code.
     validations:
       required: true
   - type: input

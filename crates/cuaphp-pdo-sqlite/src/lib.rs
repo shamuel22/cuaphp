@@ -1,6 +1,6 @@
 //! Audited minimal FFI wrapper around system `libsqlite3`.
 //!
-//! Keeps core `phpx` 100% `#![forbid(unsafe_code)]` while providing real,
+//! Keeps core `cphp` 100% `#![forbid(unsafe_code)]` while providing real,
 //! transactional SQLite 3 execution with prepared statements and SQLSTATE mapping.
 
 mod confined;

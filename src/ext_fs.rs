@@ -989,7 +989,7 @@ fn is_writable(vm: &mut Vm, c: &mut Call) -> NativeResult {
         return Ok(Value::Bool(false));
     };
     let ok = if meta.is_dir() {
-        phpx_os::may_write(found.as_ref())
+        cuaphp_os::may_write(found.as_ref())
     } else {
         fs::OpenOptions::new().write(true).open(&found).is_ok()
     };

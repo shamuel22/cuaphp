@@ -134,7 +134,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
         Ok(name.map_or(Value::Bool(false), |n| string(n.trim())))
     }),
     ("getmyuid()", |_, _| {
-        Ok(Value::Int(phpx_os::effective_uid().into()))
+        Ok(Value::Int(cuaphp_os::effective_uid().into()))
     }),
     ("gettimeofday(bool $as_float = false)", |vm, c| {
         let now = crate::date::now_unix_float();
@@ -422,7 +422,7 @@ fn memory_get_peak_usage(vm: &mut Vm, _: &mut Call) -> NativeResult {
 }
 
 fn memory_reset_peak_usage(_: &mut Vm, _: &mut Call) -> NativeResult {
-    phpx_os::reset_thread_peak();
+    cuaphp_os::reset_thread_peak();
     Ok(Value::Null)
 }
 
@@ -462,7 +462,7 @@ fn ignore_user_abort(vm: &mut Vm, c: &mut Call) -> NativeResult {
     Ok(Value::Int(i64::from(old)))
 }
 
-/// Only the "C"/"POSIX" locales exist: PHPX formats nothing by locale, so accepting another
+/// Only the "C"/"POSIX" locales exist: cuaPHP formats nothing by locale, so accepting another
 /// name would be a lie. PHP also returns false for locales the system lacks.
 fn setlocale(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let mut wanted = Vec::new();
@@ -511,7 +511,7 @@ fn getenv(vm: &mut Vm, c: &mut Call) -> NativeResult {
 
 fn autoload_register(vm: &mut Vm, c: &mut Call) -> NativeResult {
     if !c.given(0) {
-        // The default loader looks for files on the include path, which PHPX does not have.
+        // The default loader looks for files on the include path, which cuaPHP does not have.
         return Ok(Value::Bool(true));
     }
     let f = c.args[0].clone();

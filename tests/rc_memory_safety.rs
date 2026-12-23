@@ -5,10 +5,10 @@ use std::time::{Duration, Instant};
 
 fn run(code: &str, limit: &str) -> Output {
     let start = Instant::now();
-    let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let out = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .args(["-d", &format!("memory_limit={limit}"), "-r", code])
         .output()
-        .expect("run phpx");
+        .expect("run cphp");
     assert!(
         start.elapsed() < Duration::from_secs(60),
         "too slow: {code}"
@@ -80,15 +80,15 @@ fn object_handles_are_shared_by_every_object_kind() {
 // --- Adversarial inputs in 512 MiB of address space ---
 
 /// Run `code` with a 512 MiB address space, 256 MiB of which is the PHP stack, and require that
-/// PHPX itself ends the script: a native stack overflow, a runaway allocation, and a hang all
+/// cuaPHP itself ends the script: a native stack overflow, a runaway allocation, and a hang all
 /// end the process by a signal instead.
 fn capped(code: &str) -> String {
     let out = Command::new("sh")
         .args(["-c", "ulimit -v 524288; ulimit -t 60; exec \"$0\" \"$@\""])
-        .arg(env!("CARGO_BIN_EXE_phpx"))
+        .arg(env!("CARGO_BIN_EXE_cphp"))
         .args(["-d", "memory_limit=48M", "-r", code])
         .output()
-        .expect("run phpx");
+        .expect("run cphp");
     let text = everything(&out);
     assert!(
         matches!(out.status.code(), Some(0 | 255)),
@@ -352,7 +352,7 @@ fn long_dates_and_sessions_are_bounded() {
         ),
         ("echo strlen(date(str_repeat('c', 1 << 21)));", MEMORY),
         (
-            "ob_start(); session_save_path(sys_get_temp_dir() . '/phpx_rc_' . getmypid()); session_start();
+            "ob_start(); session_save_path(sys_get_temp_dir() . '/cuaphp_rc_' . getmypid()); session_start();
              $a = []; for ($i = 0; $i < 5000; $i++) $a = [$a]; $_SESSION['a'] = $a;
              try { session_write_close(); } catch (Error $e) { echo $e->getMessage(); }
              session_start(); var_dump(session_decode('a|' . str_repeat('a:1:{i:0;', 100000)));

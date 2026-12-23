@@ -40,7 +40,7 @@ pub struct ExecutionBudget {
     pub max_steps: u64,
     pub max_call_depth: usize,
     /// PHP `memory_limit`: bytes allocated by the VM thread since the run started. Enforced only
-    /// when the process installs `phpx_os::CountingAllocator` (the `phpx` binary does).
+    /// when the process installs `cuaphp_os::CountingAllocator` (the `cphp` binary does).
     pub memory_limit: Option<usize>,
     /// PHP `max_execution_time`: CPU time, as on Linux PHP. Sleeping and I/O do not count.
     pub cpu_time: Option<Duration>,
@@ -81,7 +81,7 @@ thread_local! {
 pub(crate) fn time_is_up() -> bool {
     let (wall, cpu) = DEADLINES.get();
     wall.is_some_and(|d| Instant::now() >= d)
-        || cpu.is_some_and(|d| phpx_os::thread_cpu_time() >= d)
+        || cpu.is_some_and(|d| cuaphp_os::thread_cpu_time() >= d)
 }
 
 /// [`time_is_up`], if the run on this thread has a time limit at all.
@@ -107,11 +107,11 @@ pub(crate) struct Meter {
 
 impl Meter {
     pub(crate) fn start(budget: &ExecutionBudget) -> Self {
-        phpx_os::reset_thread_peak();
+        cuaphp_os::reset_thread_peak();
         let mut meter = Self {
             started: Instant::now(),
-            cpu_base: phpx_os::thread_cpu_time(),
-            mem_base: phpx_os::thread_live_bytes(),
+            cpu_base: cuaphp_os::thread_cpu_time(),
+            mem_base: cuaphp_os::thread_live_bytes(),
             next_clock: CLOCK_INTERVAL,
             wall_deadline: None,
             cpu_deadline: None,
@@ -144,11 +144,11 @@ impl Meter {
                 .saturating_add(isize::try_from(bytes).unwrap_or(isize::MAX))
         };
         self.mem_ceiling = limit.map(above_base);
-        let live_floor = phpx_os::thread_live_bytes().saturating_add(HARD_MEMORY_SLACK as isize);
+        let live_floor = cuaphp_os::thread_live_bytes().saturating_add(HARD_MEMORY_SLACK as isize);
         self.hard_ceiling = limit.map(|l| {
             above_base(l.saturating_mul(4).saturating_add(HARD_MEMORY_SLACK)).max(live_floor)
         });
-        phpx_os::set_thread_memory_ceiling(self.hard_ceiling);
+        cuaphp_os::set_thread_memory_ceiling(self.hard_ceiling);
     }
 
     /// `set_time_limit()` restarts the CPU timer from zero. The run ends after `total` anyway.
@@ -158,7 +158,7 @@ impl Meter {
             // Shutdown functions have the time that `grant_shutdown_grace` gave them.
             return;
         }
-        let deadline = limit.map(|d| phpx_os::thread_cpu_time() + d);
+        let deadline = limit.map(|d| cuaphp_os::thread_cpu_time() + d);
         self.cpu_deadline = match (deadline, end) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -167,17 +167,17 @@ impl Meter {
     }
 
     pub(crate) fn memory_used(&self) -> usize {
-        (phpx_os::thread_live_bytes() - self.mem_base).max(0) as usize
+        (cuaphp_os::thread_live_bytes() - self.mem_base).max(0) as usize
     }
 
     pub(crate) fn memory_peak(&self) -> usize {
-        (phpx_os::thread_peak_bytes() - self.mem_base).max(0) as usize
+        (cuaphp_os::thread_peak_bytes() - self.mem_base).max(0) as usize
     }
 
     /// Whether `extra` more bytes would exceed the memory limit.
     pub(crate) fn would_exceed_memory(&self, extra: usize) -> bool {
         self.mem_ceiling.is_some_and(|max| {
-            phpx_os::thread_live_bytes()
+            cuaphp_os::thread_live_bytes()
                 .saturating_add(isize::try_from(extra).unwrap_or(isize::MAX))
                 > max
         })
@@ -189,7 +189,7 @@ impl Meter {
             return false;
         };
         let margin = (HARD_MEMORY_SLACK / 2) as isize;
-        phpx_os::thread_live_bytes()
+        cuaphp_os::thread_live_bytes()
             .saturating_add(isize::try_from(extra).unwrap_or(isize::MAX))
             .saturating_add(margin)
             > hard
@@ -229,7 +229,7 @@ impl Meter {
         }
         if self
             .cpu_deadline
-            .is_some_and(|d| phpx_os::thread_cpu_time() >= d)
+            .is_some_and(|d| cuaphp_os::thread_cpu_time() >= d)
         {
             return Some(LimitKind::CpuTime);
         }
@@ -243,7 +243,7 @@ impl Meter {
         match kind {
             LimitKind::Memory => {
                 self.mem_ceiling =
-                    Some(phpx_os::thread_live_bytes().saturating_add(SHUTDOWN_MEMORY as isize));
+                    Some(cuaphp_os::thread_live_bytes().saturating_add(SHUTDOWN_MEMORY as isize));
             }
             LimitKind::CpuTime | LimitKind::WallTime | LimitKind::Steps => {
                 self.wall_deadline = Some(Instant::now() + SHUTDOWN_GRACE);

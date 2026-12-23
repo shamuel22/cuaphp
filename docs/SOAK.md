@@ -1,6 +1,6 @@
 # Soak Test
 
-`tools/soak/soak.py` runs `phpx serve` under mixed traffic for as long as you ask and checks every result. A profile may be called *stable* only after 24 hours of it. A few minutes show that the test works, not that the service is stable.
+`tools/soak/soak.py` runs `cphp serve` under mixed traffic for as long as you ask and checks every result. A profile may be called *stable* only after 24 hours of it. A few minutes show that the test works, not that the service is stable.
 
 ## Run it
 
@@ -8,17 +8,17 @@ Requirements: Linux, Python 3.10 or later, and a release build. No PHP.
 
 ```bash
 cargo build --release --locked
-sha256sum target/release/phpx
-python3 tools/soak/soak.py --engine target/release/phpx --minutes 5 --json soak-5min.json
+sha256sum target/release/cphp
+python3 tools/soak/soak.py --engine target/release/cphp --minutes 5 --json soak-5min.json
 ```
 
 For 24 hours, use a machine that does nothing else and does not sleep. Set `SOAK_DIR` to a directory on a real disk, because `/tmp` is often in memory:
 
 ```bash
-mkdir -p "$HOME/phpx-soak"
-SOAK_DIR="$HOME/phpx-soak" systemd-run --user --scope -p MemoryMax=2G \
+mkdir -p "$HOME/cuaphp-soak"
+SOAK_DIR="$HOME/cuaphp-soak" systemd-run --user --scope -p MemoryMax=2G \
   systemd-inhibit --what=sleep:idle \
-  python3 tools/soak/soak.py --engine target/release/phpx --minutes 1440 \
+  python3 tools/soak/soak.py --engine target/release/cphp --minutes 1440 \
     --sample-seconds 10 --json soak-24h.json
 ```
 

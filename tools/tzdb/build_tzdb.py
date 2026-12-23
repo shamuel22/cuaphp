@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build PHPX's embedded IANA main-format time zone bundle (`src/date/tzdb.zlib`).
+"""Build cuaPHP's embedded IANA main-format time zone bundle (`src/date/tzdb.zlib`).
 
 Reads an IANA *main*-format zoneinfo tree (such as `/usr/share/zoneinfo` on a system using
 main-format `tzdata`), verifies that `Africa/Casablanca` uses main-format (non-rearguard)
@@ -122,7 +122,7 @@ def build_bundle(zoneinfo_dir: str, out_path: str) -> None:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build embedded PHPX TZDB bundle.")
+    parser = argparse.ArgumentParser(description="Build embedded cuaPHP TZDB bundle.")
     parser.add_argument("--zoneinfo", default="/usr/share/zoneinfo")
     parser.add_argument("--out", default="src/date/tzdb.zlib")
     args = parser.parse_args()

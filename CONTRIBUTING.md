@@ -1,6 +1,6 @@
-# Contributing to PHPX
+# Contributing to cuaPHP
 
-Thank you for your interest in PHPX. Every contribution is guided by a single contract: **keep PHP's observable semantics intact while building a safer, faster runtime in Rust.**
+Thank you for your interest in cuaPHP. Every contribution is guided by a single contract: **keep PHP's observable semantics intact while building a safer, faster runtime in Rust.**
 
 ## Core Rules
 
@@ -30,7 +30,7 @@ Thank you for your interest in PHPX. Every contribution is guided by a single co
 
    # Differential test suite:
    python3 -B tools/compat/test_comparator.py
-   python3 tools/compat/compare.py --php /path/to/php-8.5.14 --engine target/release/phpx --stage <N>
+   python3 tools/compat/compare.py --php /path/to/php-8.5.14 --engine target/release/cphp --stage <N>
    ```
 6. Update `STATUS.md` (and `COMPATIBILITY.md` / `CHANGELOG.md` when applicable).
 
@@ -46,4 +46,4 @@ Reference related issues with `Refs #<N>` or `Fixes #<N>`.
 
 ## License
 
-By contributing to PHPX, you agree that your contributions will be licensed under the [MIT License](LICENSE).
+By contributing to cuaPHP, you agree that your contributions will be licensed under the [MIT License](LICENSE).

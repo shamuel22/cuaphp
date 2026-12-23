@@ -60,7 +60,7 @@ use crate::host::{Diagnostic, Host};
 use crate::source::SourceFile;
 use crate::vm::{ExecOutcome, ExecutionBudget, Vm};
 
-/// PHP version whose behaviour PHPX reproduces.
+/// PHP version whose behaviour cuaPHP reproduces.
 pub const PHP_VERSION: &str = "8.5.14";
 
 /// Compile raw PHP source bytes into an immutable, verified bytecode program.

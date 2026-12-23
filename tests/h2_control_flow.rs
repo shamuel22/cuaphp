@@ -2,10 +2,10 @@
 
 use std::path::PathBuf;
 
-use phpx::bytecode::{FunctionChunk, Instruction, Program, VerifyError, verify_program};
-use phpx::host::{BufferHost, DiagnosticKind};
-use phpx::vm::ExecutionBudget;
-use phpx::{execute_source, source_from_bytes};
+use cuaphp::bytecode::{FunctionChunk, Instruction, Program, VerifyError, verify_program};
+use cuaphp::host::{BufferHost, DiagnosticKind};
+use cuaphp::vm::ExecutionBudget;
+use cuaphp::{execute_source, source_from_bytes};
 
 #[test]
 fn short_circuit_logical_operators_skip_rhs_side_effects() {

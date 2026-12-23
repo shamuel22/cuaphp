@@ -147,12 +147,12 @@ class Exception implements Throwable
 
     final public function getTraceAsString(): string
     {
-        return \phpx\trace_string($this->trace);
+        return \cuaphp\trace_string($this->trace);
     }
 
     public function __toString(): string
     {
-        return \phpx\describe_throwable($this);
+        return \cuaphp\describe_throwable($this);
     }
 
     private function __clone(): void
@@ -219,12 +219,12 @@ class Error implements Throwable
 
     final public function getTraceAsString(): string
     {
-        return \phpx\trace_string($this->trace);
+        return \cuaphp\trace_string($this->trace);
     }
 
     public function __toString(): string
     {
-        return \phpx\describe_throwable($this);
+        return \cuaphp\describe_throwable($this);
     }
 
     private function __clone(): void

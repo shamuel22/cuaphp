@@ -2,13 +2,13 @@
 
 use std::path::PathBuf;
 
-use phpx::bytecode::{
+use cuaphp::bytecode::{
     ConstId, Constant, FunctionChunk, Instruction, Program, Reg, VerifyError, verify_program,
 };
-use phpx::cli::run_cli_with_host;
-use phpx::host::{BufferHost, DiagnosticKind};
-use phpx::vm::{ExecutionBudget, Vm};
-use phpx::{execute_source, source_from_bytes};
+use cuaphp::cli::run_cli_with_host;
+use cuaphp::host::{BufferHost, DiagnosticKind};
+use cuaphp::vm::{ExecutionBudget, Vm};
+use cuaphp::{execute_source, source_from_bytes};
 
 fn single_fn_program(
     constants: Vec<Constant>,

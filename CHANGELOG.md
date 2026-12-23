@@ -1,10 +1,21 @@
 # Changelog
 
-All notable changes to PHPX will be documented in this file.
+All notable changes to cuaPHP (formerly PHPX) will be documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and PHPX adheres to independent [Semantic Versioning](https://semver.org/) (separate from the target PHP version).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and cuaPHP adheres to independent [Semantic Versioning](https://semver.org/) (separate from the target PHP version).
 
 ## [Unreleased]
+
+## [0.1.0-rc.5] - 2026-12-23
+
+Project identity release before `0.1.0`: **PHPX is now cuaPHP**, with Rust package `cuaphp`, CLI binary `cphp`, and the Hispaniolan cuckoo (*cúa*) mascot. No PHP language semantics changed from `0.1.0-rc.4`.
+
+### Changed
+- **Renamed project, repository, package, crates, and CLI:** `PHPX` → `cuaPHP`, repository `shamuel22/phpx` → `shamuel22/cuaphp`, Cargo package `phpx` → `cuaphp`, CLI binary `phpx` → `cphp` (`cphp.exe` on Windows), and audited FFI boundary crates `crates/cuaphp-{openssl,os,pcre2,pdo-sqlite,zlib}`.
+- **Updated runtime identifiers:** default session cookie `PHPXSESSID` → `CPHPSESSID`, default session temp dir `/tmp/cuaphp_sessions_<uid>`, optional worker response header `X-PHPX-Worker` → `X-CuaPHP-Worker`, `Server: cuaPHP/<ver>`, bytecode cache extension `.cphpc` (magic `CUAPHP\r\n`), and updated `phpinfo()` & README mascot (`assets/logo.png`, `assets/logo-phpinfo.png`).
+
+### Fixed
+- `tools/soak/soak.py`: catch `ProcessLookupError` in the fault-injection thread when a worker retires under `--max-requests` right before `SIGKILL`, so 24-hour soak fault injection never stops prematurely.
 
 ## [0.1.0-rc.4] - 2026-12-23
 

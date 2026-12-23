@@ -1,4 +1,4 @@
-//! Audited minimal FFI boundary to the Linux process services PHPX needs and `std` lacks:
+//! Audited minimal FFI boundary to the Linux process services cuaPHP needs and `std` lacks:
 //! per-thread allocation accounting, CPU clocks, resource limits, parent-death signals, and
 //! termination signals.
 //!
@@ -6,7 +6,7 @@
 //! descriptor, or other native resource crosses this boundary.
 
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-compile_error!("phpx-os only supports 64-bit Linux");
+compile_error!("cuaphp-os only supports 64-bit Linux");
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;

@@ -1,7 +1,7 @@
-//! INI directives PHPX knows.
+//! INI directives cuaPHP knows.
 //!
 //! `ini_get()` returns `false` for anything not listed here, and `ini_set()` refuses directives
-//! whose value PHPX cannot honour, instead of pretending they took effect.
+//! whose value cuaPHP cannot honour, instead of pretending they took effect.
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -13,7 +13,7 @@ enum Scope {
     All,
     /// Configuration only.
     System,
-    /// Reports how PHPX behaves; no other value is implemented.
+    /// Reports how cuaPHP behaves; no other value is implemented.
     Fixed,
 }
 
@@ -59,7 +59,7 @@ const DIRECTIVES: &[(&str, &str, Scope)] = &[
     ("session.gc_divisor", "100", Scope::All),
     ("session.gc_maxlifetime", "1440", Scope::All),
     ("session.gc_probability", "1", Scope::All),
-    ("session.name", "PHPXSESSID", Scope::All),
+    ("session.name", "CPHPSESSID", Scope::All),
     ("session.save_handler", "files", Scope::Fixed),
     ("session.use_cookies", "1", Scope::Fixed),
     ("session.use_only_cookies", "1", Scope::Fixed),
@@ -84,7 +84,7 @@ fn directive(name: &str) -> Option<&'static (&'static str, &'static str, Scope)>
 }
 
 impl IniSettings {
-    /// Apply configuration (`-d name=value`). Returns false if PHPX does not implement the
+    /// Apply configuration (`-d name=value`). Returns false if cuaPHP does not implement the
     /// directive or that value of it.
     pub fn configure(&mut self, name: &str, value: &str) -> bool {
         let Some((key, default, scope)) = directive(name) else {
@@ -211,7 +211,7 @@ impl IniSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayErrors {
     Off,
-    /// PHPX default: diagnostics never mix with program output.
+    /// cuaPHP default: diagnostics never mix with program output.
     Stderr,
     Stdout,
 }

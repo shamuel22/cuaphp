@@ -9,7 +9,7 @@ Three options reduce the work done before a script's first line runs. All are **
 | `--bootstrap=<file> --snapshot` | Running the bootstrap file | The variables, objects, functions, classes, constants and settings it leaves |
 
 ```bash
-phpx --code-cache=/var/cache/phpx --preload=/srv/app/preload.php serve --root=/srv/app/public
+cphp --code-cache=/var/cache/cphp --preload=/srv/app/preload.php serve --root=/srv/app/public
 ```
 
 The compatibility suites give the same results with every option on and off (see [Testing](#testing)). For what each option gains, and when it costs more than it saves, see [the benchmark report](../reports/h8-benchmarks.md).
@@ -21,16 +21,16 @@ The compatibility suites give the same results with every option on and off (see
 The name of a disk entry is the SHA-256 of everything its content depends on: entry format, engine build, PHP version, profile, compile-time INI directives, extension set, path, and source text. A change to any of them leads to a different entry, so no entry is ever stale.
 
 - An entry is used only if it belongs to the current user, nobody else can write to it, its checksum matches, it decodes completely, and the bytecode verifier accepts it. Otherwise it is deleted and the file is compiled again.
-- The directory must belong to the current user with mode `0700`. PHPX creates it that way. Entries are `0600` and appear by atomic rename.
+- The directory must belong to the current user with mode `0700`. cuaPHP creates it that way. Entries are `0600` and appear by atomic rename.
 - With `--profile=restricted`, a directory that the script may write to is refused.
 - A service trims the directory to 512 MiB when it starts. A process keeps at most 64 MiB of programs in memory.
-- PHPX checks the size, times and inode of each file every time it is included. There is no option to skip that check.
+- cuaPHP checks the size, times and inode of each file every time it is included. There is no option to skip that check.
 
 The checksum detects damage, not forgery. Whoever can write as your user can already change your PHP files.
 
 ## Preload
 
-The file runs once, before the first request. PHPX keeps the functions and classes declared by it and by the files it includes, and nothing else: no variables, no objects, no output. Each request gets static properties and constants of its own.
+The file runs once, before the first request. cuaPHP keeps the functions and classes declared by it and by the files it includes, and nothing else: no variables, no objects, no output. Each request gets static properties and constants of its own.
 
 Unlike in PHP, a script may `require` a preloaded file again. The declarations are already there and are skipped.
 
@@ -57,7 +57,7 @@ The preload or bootstrap file first runs as a *trial*. A trial is refused as soo
 - writing files, output, and sleeping
 - built-in functions and classes not on the list of those known to be safe
 
-The refused operation does not run. The list names what is allowed, so a function added to PHPX later is refused until someone adds it. A trial also ends after two seconds.
+The refused operation does not run. The list names what is allowed, so a function added to cuaPHP later is refused until someone adds it. A trial also ends after two seconds.
 
 When a trial is refused, the option turns itself off and the reason is logged. Scripts still work: a bootstrap file runs in every request, and preloaded files are included where the script asks for them.
 
@@ -74,5 +74,5 @@ Remove the option and restart the service. The cache directory can be deleted at
 - `tools/compat/matrix.py`: differential and HTTP suites, and optionally the PHPT corpus, once per option:
 
 ```bash
-python3 tools/compat/matrix.py --php <php-8.5.14> --engine target/release/phpx --phpt <php-src>
+python3 tools/compat/matrix.py --php <php-8.5.14> --engine target/release/cphp --phpt <php-src>
 ```

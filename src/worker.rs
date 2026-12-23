@@ -16,7 +16,7 @@ use crate::ipc::{self, End, WorkerConfig};
 use crate::vm::startup::Startup;
 
 /// Hidden first argument that starts a worker. Its socket is standard input.
-pub(crate) const WORKER_ARG: &str = "__phpx-worker";
+pub(crate) const WORKER_ARG: &str = "__cphp-worker";
 
 /// Rust memory a request may leave behind in the worker before it is replaced.
 const MAX_RETAINED: isize = 16 * 1024 * 1024;
@@ -26,7 +26,7 @@ pub(crate) fn run_worker() -> i32 {
     match serve() {
         Ok(()) => 0,
         Err(e) => {
-            eprintln!("phpx worker {}: {e}", std::process::id());
+            eprintln!("cphp worker {}: {e}", std::process::id());
             1
         }
     }
@@ -36,16 +36,16 @@ fn serve() -> io::Result<()> {
     // Only the supervisor's socket and the standard streams are inherited: every descriptor the
     // standard library opens is close-on-exec.
     let mut socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    phpx_os::die_with_parent()?;
-    phpx_os::ignore_terminal_signals()?;
+    cuaphp_os::die_with_parent()?;
+    cuaphp_os::ignore_terminal_signals()?;
     let Some((ipc::TAG_CONFIG, payload)) = ipc::read_frame(&mut socket, MAX_CONTROL_FRAME)? else {
-        return Err(io::Error::other("not started by a phpx supervisor"));
+        return Err(io::Error::other("not started by a cphp supervisor"));
     };
     let mut config = ipc::decode_config(&payload)?;
     config.env.native_depth = Some(PHP_NATIVE_DEPTH);
     let ceiling = config.memory.saturating_add(PHP_STACK) as u64;
-    phpx_os::limit_process(phpx_os::Resource::AddressSpace, ceiling)?;
-    phpx_os::limit_process(phpx_os::Resource::OpenFiles, 1024)?;
+    cuaphp_os::limit_process(cuaphp_os::Resource::AddressSpace, ceiling)?;
+    cuaphp_os::limit_process(cuaphp_os::Resource::OpenFiles, 1024)?;
 
     // The reader thread sees "client gone" messages while PHP runs on the other one.
     let aborted = Arc::new(AtomicU64::new(0));
@@ -100,7 +100,7 @@ fn run_requests(
     // Compiled files are kept on purpose, up to a limit of their own.
     let memory = || {
         let cached = code_cache.as_ref().map_or(0, |c| c.bytes());
-        phpx_os::thread_live_bytes() - isize::try_from(cached).unwrap_or(isize::MAX)
+        cuaphp_os::thread_live_bytes() - isize::try_from(cached).unwrap_or(isize::MAX)
     };
     let mut startup = prepare();
     let mut baseline = memory();

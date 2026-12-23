@@ -1,6 +1,6 @@
 //! Pure safe-Rust PostgreSQL v3.0 wire protocol client (`#![forbid(unsafe_code)]`).
 //!
-//! Connects directly over TCP (with optional TLS via audited `phpx-openssl`) to a real PostgreSQL
+//! Connects directly over TCP (with optional TLS via audited `cuaphp-openssl`) to a real PostgreSQL
 //! server, supporting:
 //! - Startup handshake (trust, cleartext password, MD5, and pure safe-Rust SCRAM-SHA-256 auth)
 //! - TLS negotiation (`sslmode=disable|allow|prefer|require|verify-ca|verify-full`, `sslrootcert`)
@@ -14,7 +14,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use phpx_openssl::{TlsStream, VerifyMode};
+use cuaphp_openssl::{TlsStream, VerifyMode};
 
 use crate::ext_hash::{
     base64_decode, base64_encode, hmac_algo, md5, os_random_bytes, sha256, to_hex,

@@ -341,7 +341,7 @@ class DateTimeZone
     }
     public static function listAbbreviations(): array
     {
-        throw new Error("DateTimeZone::listAbbreviations() is not implemented by PHPX");
+        throw new Error("DateTimeZone::listAbbreviations() is not implemented by cuaPHP");
     }
     public static function listIdentifiers(int $timezoneGroup = DateTimeZone::ALL, ?string $countryCode = null): array
     {

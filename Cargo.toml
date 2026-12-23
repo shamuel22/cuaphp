@@ -1,22 +1,22 @@
 [workspace]
-members = [".", "crates/phpx-pdo-sqlite", "crates/phpx-pcre2", "crates/phpx-zlib", "crates/phpx-openssl", "crates/phpx-os"]
+members = [".", "crates/cuaphp-pdo-sqlite", "crates/cuaphp-pcre2", "crates/cuaphp-zlib", "crates/cuaphp-openssl", "crates/cuaphp-os"]
 resolver = "2"
 
 [package]
-name = "phpx"
-version = "0.1.0-rc.4"
+name = "cuaphp"
+version = "0.1.0-rc.5"
 edition = "2024"
 rust-version = "1.97.1"
 license = "MIT"
-description = "PHPX — An independent, safe-Rust PHP runtime"
-repository = "https://github.com/shamuel22/phpx"
+description = "cuaPHP — The Next-Generation PHP Runtime"
+repository = "https://github.com/shamuel22/cuaphp"
 
 [lib]
-name = "phpx"
+name = "cuaphp"
 path = "src/lib.rs"
 
 [[bin]]
-name = "phpx"
+name = "cphp"
 path = "src/main.rs"
 
 # Load generator of the benchmarks (tools/bench).
@@ -25,11 +25,11 @@ name = "loadgen"
 path = "tools/bench/loadgen.rs"
 
 [dependencies]
-phpx-pdo-sqlite = { path = "crates/phpx-pdo-sqlite" }
-phpx-pcre2 = { path = "crates/phpx-pcre2" }
-phpx-zlib = { path = "crates/phpx-zlib" }
-phpx-openssl = { path = "crates/phpx-openssl" }
-phpx-os = { path = "crates/phpx-os" }
+cuaphp-pdo-sqlite = { path = "crates/cuaphp-pdo-sqlite" }
+cuaphp-pcre2 = { path = "crates/cuaphp-pcre2" }
+cuaphp-zlib = { path = "crates/cuaphp-zlib" }
+cuaphp-openssl = { path = "crates/cuaphp-openssl" }
+cuaphp-os = { path = "crates/cuaphp-os" }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the pinned official PHP CLI used as the reference in differential tests.
-# PHPX itself never uses it. Usage: build-oracle.sh <empty work dir>
+# cuaPHP itself never uses it. Usage: build-oracle.sh <empty work dir>
 # Result: <dir>/php/bin/php, and the php-src tree with its tests in <dir>/src.
 set -euo pipefail
 

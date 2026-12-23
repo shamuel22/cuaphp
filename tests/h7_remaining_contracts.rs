@@ -15,9 +15,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use phpx::host::BufferHost;
-use phpx::vm::{ExecutionBudget, Vm};
-use phpx::{compile, source_from_bytes};
+use cuaphp::host::BufferHost;
+use cuaphp::vm::{ExecutionBudget, Vm};
+use cuaphp::{compile, source_from_bytes};
 
 static NEXT_TMP: AtomicU64 = AtomicU64::new(1);
 
@@ -39,7 +39,7 @@ impl Drop for TempDir {
     }
 }
 
-/// Run PHP code through PHPX and assert zero live heap leaks after shutdown.
+/// Run PHP code through cuaPHP and assert zero live heap leaks after shutdown.
 fn run_clean(code: &str) -> String {
     let src = source_from_bytes("test.php", code.as_bytes().to_vec());
     let prog = compile(&src).expect("compile");
@@ -148,7 +148,7 @@ echo $g->throw(new BillingException('injected', 3, null, 'gen')), "\n";
 
 #[test]
 fn shared_include_scope_and_global_keyword() {
-    let dir = TempDir::new("phpx_include_scope");
+    let dir = TempDir::new("cuaphp_include_scope");
     fs::write(
         dir.0.join("inc_a.php"),
         r#"<?php
@@ -445,7 +445,7 @@ fn pgsql_real_tls_and_scram_sha_256() {
         eprintln!("skipping pgsql_real_tls_and_scram_sha_256: PostgreSQL not installed");
         return;
     };
-    let tmp = TempDir::new("phpx_pg_tls_scram");
+    let tmp = TempDir::new("cuaphp_pg_tls_scram");
     let pgdata = tmp.0.join("pgdata");
     let pwfile = tmp.0.join("pw.txt");
     fs::write(&pwfile, "s3cr3t_scram_pass\n").unwrap();
@@ -455,7 +455,7 @@ fn pgsql_real_tls_and_scram_sha_256() {
             "-D",
             pgdata.to_str().unwrap(),
             "-U",
-            "phpx_tls",
+            "cuaphp_tls",
             "--auth=scram-sha-256",
             "--pwfile",
             pwfile.to_str().unwrap(),
@@ -532,20 +532,20 @@ fn pgsql_real_tls_and_scram_sha_256() {
     let script = format!(
         r#"<?php
 // 1. sslmode=require + SCRAM-SHA-256 succeeds
-$p1 = new PDO("pgsql:host=127.0.0.1;port={port};dbname=postgres;sslmode=require", "phpx_tls", "s3cr3t_scram_pass");
+$p1 = new PDO("pgsql:host=127.0.0.1;port={port};dbname=postgres;sslmode=require", "cuaphp_tls", "s3cr3t_scram_pass");
 echo "req:", $p1->query("SELECT 21 + 21")->fetchColumn(), "\n";
 
 // 2. sslmode=verify-ca with matching CA succeeds
-$p2 = new PDO("pgsql:host=127.0.0.1;port={port};dbname=postgres;sslmode=verify-ca;sslrootcert={crt_str}", "phpx_tls", "s3cr3t_scram_pass");
+$p2 = new PDO("pgsql:host=127.0.0.1;port={port};dbname=postgres;sslmode=verify-ca;sslrootcert={crt_str}", "cuaphp_tls", "s3cr3t_scram_pass");
 echo "ca:", $p2->query("SELECT 'tls_ok'")->fetchColumn(), "\n";
 
 // 3. sslmode=verify-full with localhost SAN succeeds
-$p3 = new PDO("pgsql:host=localhost;port={port};dbname=postgres;sslmode=verify-full;sslrootcert={crt_str}", "phpx_tls", "s3cr3t_scram_pass");
+$p3 = new PDO("pgsql:host=localhost;port={port};dbname=postgres;sslmode=verify-full;sslrootcert={crt_str}", "cuaphp_tls", "s3cr3t_scram_pass");
 echo "full:", $p3->query("SELECT current_user")->fetchColumn(), "\n";
 
 // 4. sslmode=verify-ca WITHOUT trusted CA must fail (never silently bypass verification!)
 try {{
-    new PDO("pgsql:host=127.0.0.1;port={port};dbname=postgres;sslmode=verify-ca", "phpx_tls", "s3cr3t_scram_pass");
+    new PDO("pgsql:host=127.0.0.1;port={port};dbname=postgres;sslmode=verify-ca", "cuaphp_tls", "s3cr3t_scram_pass");
     echo "BAD_CA_PASS\n";
 }} catch (PDOException $e) {{
     echo "ca_rejected:", $e->getCode(), "\n";
@@ -553,7 +553,7 @@ try {{
 
 // 5. Wrong SCRAM password must fail with SQLSTATE 28P01
 try {{
-    new PDO("pgsql:host=127.0.0.1;port={port};dbname=postgres;sslmode=require", "phpx_tls", "wrong_pass");
+    new PDO("pgsql:host=127.0.0.1;port={port};dbname=postgres;sslmode=require", "cuaphp_tls", "wrong_pass");
     echo "BAD_PW_PASS\n";
 }} catch (PDOException $e) {{
     echo "pw_rejected:", $e->getCode(), "\n";
@@ -564,15 +564,15 @@ try {{
     let out = run_clean(&script);
     assert_eq!(
         out,
-        "req:42\nca:tls_ok\nfull:phpx_tls\nca_rejected:08006\npw_rejected:28P01\n"
+        "req:42\nca:tls_ok\nfull:cuaphp_tls\nca_rejected:08006\npw_rejected:28P01\n"
     );
 
     // The elapsed-time limit also ends a wait for a reply inside TLS.
     let started = Instant::now();
-    let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let out = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .args(["--max-wall-time=1", "-r"])
         .arg(format!(
-            "$p = new PDO('pgsql:host=127.0.0.1;port={port};dbname=postgres;sslmode=require', 'phpx_tls', 's3cr3t_scram_pass');
+            "$p = new PDO('pgsql:host=127.0.0.1;port={port};dbname=postgres;sslmode=require', 'cuaphp_tls', 's3cr3t_scram_pass');
              echo 'connected'; $p->query('SELECT pg_sleep(30)'); echo 'after';"
         ))
         .output()

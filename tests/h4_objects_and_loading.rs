@@ -3,9 +3,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use phpx::host::BufferHost;
-use phpx::vm::{ExecutionBudget, Vm};
-use phpx::{compile, execute_source, source_from_bytes};
+use cuaphp::host::BufferHost;
+use cuaphp::vm::{ExecutionBudget, Vm};
+use cuaphp::{compile, execute_source, source_from_bytes};
 
 #[test]
 fn object_identity_clone_inheritance_interfaces_traits_and_visibility() {
@@ -143,7 +143,7 @@ echo ($g2->valid() ? "v" : "done"), "\n";
 
 #[test]
 fn psr4_autoload_mini_library_runs_without_zend() {
-    let base = std::env::temp_dir().join(format!("phpx_psr4_test_{}", std::process::id()));
+    let base = std::env::temp_dir().join(format!("cuaphp_psr4_test_{}", std::process::id()));
     let _ = fs::remove_dir_all(&base);
     fs::create_dir_all(base.join("src/Billing")).unwrap();
     fs::create_dir_all(base.join("vendor")).unwrap();
@@ -244,7 +244,7 @@ echo "Total: {$cents}\n";
     .unwrap();
 
     let mut host = BufferHost::default();
-    let exit = phpx::cli::run_cli_with_host([app_path.to_string_lossy().into_owned()], &mut host);
+    let exit = cuaphp::cli::run_cli_with_host([app_path.to_string_lossy().into_owned()], &mut host);
     let _ = fs::remove_dir_all(&base);
 
     assert_eq!(exit, 0, "stderr: {}", String::from_utf8_lossy(&host.stderr));

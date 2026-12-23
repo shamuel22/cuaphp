@@ -1,4 +1,4 @@
-//! Values of the constants PHP 8.5 predefines on 64-bit Linux, for the extensions PHPX has.
+//! Values of the constants PHP 8.5 predefines on 64-bit Linux, for the extensions cuaPHP has.
 
 use crate::value::Value;
 

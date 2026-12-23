@@ -1,16 +1,16 @@
-# Running PHPX as a Service
+# Running cuaPHP as a Service
 
 ```bash
-phpx serve --root=/srv/app/current/public --port=8000 --workers=4
+cphp serve --root=/srv/app/current/public --port=8000 --workers=4
 ```
 
-`phpx serve` starts a supervisor and its workers. `phpx -S host:port` is the development server: one process, no crash containment, and errors shown to the client.
+`cphp serve` starts a supervisor and its workers. `cphp -S host:port` is the development server: one process, no crash containment, and errors shown to the client.
 
 To reduce start-up work per request, see [Optimizations](OPTIMIZATIONS.md).
 
 The service speaks plain HTTP/1.1 and closes each connection after one response. Put it behind a reverse proxy that terminates TLS and buffers slow clients. Request headers with `_` in their names are dropped, so that a client cannot replace one that the proxy sets.
 
-On a host with other local users, pass `--session-dir` (or `-d session.save_path=...`) pointing to a private directory owned by the service user; otherwise another local user could pre-create the default `/tmp/phpx_sessions_<uid>` directory and prevent the service from starting.
+On a host with other local users, pass `--session-dir` (or `-d session.save_path=...`) pointing to a private directory owned by the service user; otherwise another local user could pre-create the default `/tmp/cuaphp_sessions_<uid>` directory and prevent the service from starting.
 
 ## Behaviour
 
@@ -35,18 +35,18 @@ A worker is replaced after `--max-requests` requests, after a memory-limit error
 
 ```bash
 ln -sfn /srv/app/releases/42 /srv/app/next && mv -T /srv/app/next /srv/app/current
-kill -HUP "$(pidof -s phpx)"      # or the unit's main process
+kill -HUP "$(pidof -s cphp)"      # or the unit's main process
 ```
 
 Moving the link changes nothing until the signal. A release whose `index.php` (or router) does not compile is rejected, and the running one stays. To roll back, point the link at the previous release and send `SIGHUP` again. Database migrations are not rolled back.
 
-To go back to an earlier version of PHPX itself, keep the previous binary. Session files, databases, and code need no conversion between versions, unless the [changelog](../CHANGELOG.md) says so. The code cache of another version is never used.
+To go back to an earlier version of cuaPHP itself, keep the previous binary. Session files, databases, and code need no conversion between versions, unless the [changelog](../CHANGELOG.md) says so. The code cache of another version is never used.
 
 ```bash
-install -m 755 phpx-0.1.0-rc.4 /usr/local/lib/phpx/       # one file per version
-/usr/local/lib/phpx/phpx-0.1.0-rc.4 -r 'echo "ok\n";'     # it runs on this machine
-ln -sfn phpx-0.1.0-rc.4 /usr/local/lib/phpx/current
-systemctl restart phpx                                    # drains, then starts the new one
+install -m 755 cphp-0.1.0-rc.5 /usr/local/lib/cuaphp/       # one file per version
+/usr/local/lib/cuaphp/cphp-0.1.0-rc.5 -r 'echo "ok\n";'     # it runs on this machine
+ln -sfn cphp-0.1.0-rc.5 /usr/local/lib/cuaphp/current
+systemctl restart cuaphp                                    # drains, then starts the new one
 ```
 
 To roll back, point `current` at the previous file and restart. Test that before you need it. To go back to PHP, see [MIGRATION.md](MIGRATION.md#7-move-traffic-gradually).
@@ -78,19 +78,19 @@ Memory used inside SQLite, PCRE2, and OpenSSL does not count towards `memory_lim
 
   A script cannot raise `memory_limit` or `max_execution_time` above their configured values. `max_execution_time` has no limit unless you set one, for example with `-d max_execution_time=30`.
 
-PHPX has no function that starts processes in either profile.
+cuaPHP has no function that starts processes in either profile.
 
 **The restricted profile is not a sandbox.** It limits what correct engine code does for a script. It does not contain a script that exploits a defect in the engine or in a C library, and [low-severity defects in its file allowlist are known](../SECURITY.md#security-audit-of-the-engine). Applications that do not trust each other need separate operating system users, containers, or virtual machines.
 
 ## Queue workers
 
-A long-running script (`phpx worker.php`) runs in one VM until it ends. Reference cycles are collected automatically. `tests/h7_budgets.rs` runs 6,000 jobs with failures and cycles and requires memory growth below four bytes per job.
+A long-running script (`cphp worker.php`) runs in one VM until it ends. Reference cycles are collected automatically. `tests/h7_budgets.rs` runs 6,000 jobs with failures and cycles and requires memory growth below four bytes per job.
 
 ## Maintenance policy
 
-- **Versions.** PHPX has its own [semantic version](https://semver.org), separate from the version of PHP it follows. Before `1.0`, a minor version may change behaviour. The changelog lists every such change.
+- **Versions.** cuaPHP has its own [semantic version](https://semver.org), separate from the version of PHP it follows. Before `1.0`, a minor version may change behaviour. The changelog lists every such change.
 - **Release candidates** receive fixes only in the next candidate. Only the latest one is supported.
 - **From candidate to stable.** `0.1.0` needs a [24-hour soak](SOAK.md) of the exact binary, the test suite on a second machine, and no open defect that loses data, mixes requests, or corrupts memory.
 - **PHP version.** The reference is PHP 8.5.14. A later PHP patch release becomes the reference when the whole corpus has been run against it. This is a commit of its own, with new counts.
 - **Compatibility never goes down unnoticed.** A test that passed and fails now blocks a release, unless the changelog explains why.
-- **Security.** Defects in the engine are fixed first, with a regression test, and published with the fix ([SECURITY.md](../SECURITY.md)). Fixes for OpenSSL, SQLite, PCRE2, and zlib come with the operating system. Restart the service after installing one. The time zone database is part of PHPX and is updated with it.
+- **Security.** Defects in the engine are fixed first, with a regression test, and published with the fix ([SECURITY.md](../SECURITY.md)). Fixes for OpenSSL, SQLite, PCRE2, and zlib come with the operating system. Restart the service after installing one. The time zone database is part of cuaPHP and is updated with it.

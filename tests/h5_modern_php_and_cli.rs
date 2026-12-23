@@ -3,10 +3,10 @@
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use phpx::cli::run_cli_with_host;
-use phpx::host::BufferHost;
-use phpx::vm::ExecutionBudget;
-use phpx::{execute_source, source_from_bytes};
+use cuaphp::cli::run_cli_with_host;
+use cuaphp::host::BufferHost;
+use cuaphp::vm::ExecutionBudget;
+use cuaphp::{execute_source, source_from_bytes};
 
 fn run_php(code: &[u8]) -> (i32, Vec<u8>, Vec<u8>) {
     let source = source_from_bytes("h5_test.php", code.to_vec());
@@ -133,7 +133,7 @@ fn json_spl_and_streams_behave_accurately() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let tmp_file = std::env::temp_dir().join(format!("phpx_h5_stream_{uniq}.txt"));
+    let tmp_file = std::env::temp_dir().join(format!("cuaphp_h5_stream_{uniq}.txt"));
     let path_str = tmp_file.to_string_lossy().into_owned();
 
     let code = format!(
@@ -200,7 +200,7 @@ fn reflection_attributes_di_container_and_cli_argv() {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let script_path = std::env::temp_dir().join(format!("phpx_h5_di_cli_{uniq}.php"));
+    let script_path = std::env::temp_dir().join(format!("cuaphp_h5_di_cli_{uniq}.php"));
     let script = br#"<?php
 #[Attribute]
 class Route {

@@ -28,8 +28,8 @@ def describe(php, engine):
         "kernel": os.uname().release,
         "load_average_at_end": os.getloadavg(),
         "php": output(php, "-n", "-v"),
-        "phpx": output(engine, "--version"),
-        "phpx_sha256": hashlib.sha256(Path(engine).read_bytes()).hexdigest(),
+        "cuaphp": output(engine, "--version"),
+        "cuaphp_sha256": hashlib.sha256(Path(engine).read_bytes()).hexdigest(),
         "commit": output("git", "rev-parse", "HEAD"),
         "tree_modified": bool(subprocess.run(["git", "status", "--porcelain", "-uno"], capture_output=True).stdout),
     }

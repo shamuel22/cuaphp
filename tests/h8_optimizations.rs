@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("phpx_h8_{name}_{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("cuaphp_h8_{name}_{}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     fs::canonicalize(dir).unwrap()
@@ -16,7 +16,7 @@ fn temp_dir(name: &str) -> PathBuf {
 
 /// Exit code, standard output, and standard error.
 fn run(dir: &Path, options: &[&str], script: &str) -> (i32, String, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let out = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .args(options)
         .arg(script)
         .current_dir(dir)

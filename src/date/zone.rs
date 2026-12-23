@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use phpx_zlib::{ZlibFormat, decompress};
+use cuaphp_zlib::{ZlibFormat, decompress};
 
 use super::civil::{days_from_civil, days_in_month, weekday, year_of};
 

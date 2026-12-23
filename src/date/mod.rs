@@ -225,7 +225,7 @@ fn microtime(c: &Call) -> Value {
 }
 
 fn hrtime(vm: &mut Vm, c: &mut Call) -> NativeResult {
-    let now = phpx_os::monotonic_time();
+    let now = cuaphp_os::monotonic_time();
     if c.boolean(0, false) {
         return Ok(Value::Int(now.as_nanos() as i64));
     }

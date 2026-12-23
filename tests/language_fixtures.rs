@@ -28,7 +28,7 @@ fn normalized(text: &str) -> String {
 
 fn check(name: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/language");
-    let run = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let run = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .args(["-d", "display_errors=1", "-d", "error_reporting=-1"])
         .arg(format!("{name}.php"))
         .current_dir(&dir)

@@ -16,7 +16,7 @@ struct Output {
 
 fn run(options: &[&str], code: &str) -> Output {
     let start = Instant::now();
-    let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let out = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .args(options)
         .args(["-r", code])
         .output()
@@ -30,7 +30,7 @@ fn run(options: &[&str], code: &str) -> Output {
 }
 
 fn temp_file(name: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("phpx_h7_{name}_{}", std::process::id()))
+    std::env::temp_dir().join(format!("cuaphp_h7_{name}_{}", std::process::id()))
 }
 
 #[test]

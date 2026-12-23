@@ -90,7 +90,7 @@ impl Vm {
             .collect()
     }
 
-    /// Names of the declared classes of some kind. Those written in PHPX come first.
+    /// Names of the declared classes of some kind. Those written in cuaPHP come first.
     pub(crate) fn declared_names(&self, wanted: fn(ClassKind) -> bool) -> Vec<Vec<u8>> {
         let mut found: Vec<_> = self
             .declared_classes

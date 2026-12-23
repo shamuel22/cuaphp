@@ -1,6 +1,6 @@
 //! Regression tests for the P0/P1 findings of the adversarial audit.
 //!
-//! Each script in `tests/fixtures/h7` has an `.out` file captured from PHP 8.5; PHPX must print
+//! Each script in `tests/fixtures/h7` has an `.out` file captured from PHP 8.5; cuaPHP must print
 //! the same bytes and release every heap value it allocated.
 #![forbid(unsafe_code)]
 
@@ -11,11 +11,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use phpx::compile;
-use phpx::host::BufferHost;
-use phpx::http::{HttpServerConfig, RunningHttpServer, start_http_server};
-use phpx::source_from_bytes;
-use phpx::vm::{ExecutionBudget, Vm};
+use cuaphp::compile;
+use cuaphp::host::BufferHost;
+use cuaphp::http::{HttpServerConfig, RunningHttpServer, start_http_server};
+use cuaphp::source_from_bytes;
+use cuaphp::vm::{ExecutionBudget, Vm};
 
 const SCRIPT: &str = "h7.php";
 
@@ -26,7 +26,7 @@ impl TempDir {
     fn new() -> Self {
         static SEQ: AtomicU32 = AtomicU32::new(0);
         let name = format!(
-            "phpx_h7_{}_{}",
+            "cuaphp_h7_{}_{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
@@ -365,11 +365,11 @@ fn concurrent_requests_do_not_lose_session_updates() {
     );
     let first = request(&server.addr, "GET / HTTP/1.1");
     let sid = first
-        .split("PHPXSESSID=")
+        .split("CPHPSESSID=")
         .nth(1)
         .and_then(|s| s.split(';').next())
         .expect("session cookie");
-    let get = format!("GET / HTTP/1.1\r\nCookie: PHPXSESSID={sid}");
+    let get = format!("GET / HTTP/1.1\r\nCookie: CPHPSESSID={sid}");
     std::thread::scope(|scope| {
         for _ in 0..16 {
             scope.spawn(|| request(&server.addr, &get));

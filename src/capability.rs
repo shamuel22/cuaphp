@@ -2,7 +2,7 @@
 //!
 //! The **classic** profile imposes nothing beyond the operating system's own permissions, as
 //! PHP does. The **restricted** profile denies files, network, and environment variables unless
-//! they are listed. PHPX implements no function that starts processes, in either profile.
+//! they are listed. cuaPHP implements no function that starts processes, in either profile.
 //!
 //! These checks run inside the process that executes the script. They limit what correct engine
 //! code will do for a script; they are not a sandbox for hostile code. Mutually distrusting
@@ -427,7 +427,7 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     fn setup(name: &str) -> (PathBuf, Capabilities) {
-        let base = std::env::temp_dir().join(format!("phpx_caps_{name}_{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("cuaphp_caps_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         for d in ["ro", "rw", "secret"] {
             fs::create_dir_all(base.join(d)).unwrap();

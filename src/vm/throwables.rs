@@ -14,11 +14,11 @@ const DEBUG_BACKTRACE_PROVIDE_OBJECT: i64 = 1;
 const DEBUG_BACKTRACE_IGNORE_ARGS: i64 = 2;
 
 pub(crate) const FUNCTIONS: &[NativeDecl] = &[
-    ("phpx\\trace_string(array $trace)", |vm, c| {
+    ("cuaphp\\trace_string(array $trace)", |vm, c| {
         let text = vm.trace_string(&c.args[0]);
         Ok(Value::Bytes(text))
     }),
-    ("phpx\\describe_throwable(object $e)", |vm, c| {
+    ("cuaphp\\describe_throwable(object $e)", |vm, c| {
         let text = vm.describe_throwable_budgeted(c.frames, &c.args[0])?;
         Ok(Value::Bytes(text.into_bytes()))
     }),

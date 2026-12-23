@@ -10,10 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use phpx::host::BufferHost;
-use phpx::http::{HttpServerConfig, start_http_server};
-use phpx::vm::ExecutionBudget;
-use phpx::{execute_source, source_from_bytes};
+use cuaphp::host::BufferHost;
+use cuaphp::http::{HttpServerConfig, start_http_server};
+use cuaphp::vm::ExecutionBudget;
+use cuaphp::{execute_source, source_from_bytes};
 
 struct HttpResponse {
     status: u16,
@@ -89,7 +89,7 @@ fn run_php_script(code: &str) -> (i32, String, String) {
 
 #[test]
 fn classic_http_cookies_escaping_redirects_sessions_and_isolation() {
-    let sess_dir = unique_temp_dir("phpx_h6_http_sess");
+    let sess_dir = unique_temp_dir("cuaphp_h6_http_sess");
     let router =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/invoice-app/public/index.php");
     let server = start_http_server(HttpServerConfig {
@@ -182,7 +182,7 @@ fn classic_http_cookies_escaping_redirects_sessions_and_isolation() {
 
 #[test]
 fn invoice_app_sqlite_scenarios_1_2_3_and_validation() {
-    let tmp = unique_temp_dir("phpx_h6_sqlite_inv");
+    let tmp = unique_temp_dir("cuaphp_h6_sqlite_inv");
     let db_path = tmp.join("invoices.sqlite");
     let dsn = format!("sqlite:{}", db_path.display());
 
@@ -215,8 +215,8 @@ echo "seeded";
     .expect("write");
     // Better: pass INVOICE_DB_DSN via query/env? Even cleaner: test directly via a router that puts DSN in a dedicated script.
     // Let's write a tiny router that sets `$dsn`? Actually `examples/invoice-app/public/index.php` reads `getenv('INVOICE_DB_DSN')`.
-    // For single-process Rust tests without mutating process env (unsafe in Rust 2024!), spawn `phpx` release/debug CLI or test via a wrapper file?
-    // Wait: we can spawn `env::current_exe`? No, Cargo exposes `env!("CARGO_BIN_EXE_phpx")`! That tests the REAL `phpx -S` CLI binary in its own process with its own `INVOICE_DB_DSN` env var!
+    // For single-process Rust tests without mutating process env (unsafe in Rust 2024!), spawn `cphp` release/debug CLI or test via a wrapper file?
+    // Wait: we can spawn `env::current_exe`? No, Cargo exposes `env!("CARGO_BIN_EXE_cphp")`! That tests the REAL `cphp -S` CLI binary in its own process with its own `INVOICE_DB_DSN` env var!
     let _ = fs::remove_file(&wrapper);
 
     // Pick a free ephemeral port cleanly.
@@ -225,13 +225,13 @@ echo "seeded";
     drop(probe);
     let addr = format!("127.0.0.1:{port}");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .args(["-S", &addr, "-t"])
         .arg(app_path.parent().unwrap())
         .arg(&app_path)
         .env("INVOICE_DB_DSN", &dsn)
         .spawn()
-        .expect("spawn phpx -S");
+        .expect("spawn cphp -S");
 
     // Wait for server socket to become ready.
     for _ in 0..50 {
@@ -421,7 +421,7 @@ fn invoice_app_real_postgresql_all_scenarios_including_concurrent_contention() {
         return;
     };
 
-    let tmp = unique_temp_dir("phpx_h6_real_pg");
+    let tmp = unique_temp_dir("cuaphp_h6_real_pg");
     let pgdata = tmp.join("pgdata");
     let sock_dir = tmp.join("sock");
     fs::create_dir_all(&sock_dir).expect("sock dir");
@@ -437,7 +437,7 @@ fn invoice_app_real_postgresql_all_scenarios_including_concurrent_contention() {
             "-A",
             "trust",
             "-U",
-            "phpx_test",
+            "cuaphp_test",
             "--encoding=UTF8",
         ])
         .output()
@@ -501,7 +501,7 @@ fn invoice_app_real_postgresql_all_scenarios_including_concurrent_contention() {
     // Seed PostgreSQL schema with product 1 (10 units) and product 2 (1 unit for Scenario 4 contention!)
     let seed_php = format!(
         r#"<?php
-$pdo = new PDO('{dsn}', 'phpx_test', '');
+$pdo = new PDO('{dsn}', 'cuaphp_test', '');
 $pdo->exec('CREATE TABLE products (id INT PRIMARY KEY, company_id INT NOT NULL, sku TEXT NOT NULL, unit_price_cents INT NOT NULL, stock_qty INT NOT NULL)');
 $pdo->exec('CREATE TABLE invoices (id SERIAL PRIMARY KEY, company_id INT NOT NULL, idempotency_key TEXT NOT NULL, total_cents INT NOT NULL, qty INT NOT NULL, UNIQUE(company_id, idempotency_key))');
 $pdo->exec('CREATE TABLE invoice_lines (id SERIAL PRIMARY KEY, invoice_id INT NOT NULL, product_id INT NOT NULL, qty INT NOT NULL, unit_price_cents INT NOT NULL, line_total_cents INT NOT NULL)');
@@ -513,7 +513,7 @@ echo "pg_seeded";
     assert_eq!(rc, 0, "seed failed: {err}");
     assert_eq!(out, "pg_seeded");
 
-    // Start PHPX HTTP server connected to REAL PostgreSQL 18
+    // Start cuaPHP HTTP server connected to REAL PostgreSQL 18
     let app_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/invoice-app/public/index.php");
     let probe_http = TcpListener::bind("127.0.0.1:0").expect("bind http probe");
@@ -521,15 +521,15 @@ echo "pg_seeded";
     drop(probe_http);
     let addr = format!("127.0.0.1:{http_port}");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_phpx"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cphp"))
         .args(["-S", &addr, "-t"])
         .arg(app_path.parent().unwrap())
         .arg(&app_path)
         .env("INVOICE_DB_DSN", &dsn)
-        .env("INVOICE_DB_USER", "phpx_test")
+        .env("INVOICE_DB_USER", "cuaphp_test")
         .env("INVOICE_DB_PASS", "")
         .spawn()
-        .expect("spawn phpx -S");
+        .expect("spawn cphp -S");
 
     for _ in 0..50 {
         if TcpStream::connect(&addr).is_ok() {

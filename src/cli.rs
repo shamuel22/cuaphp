@@ -19,11 +19,11 @@ pub(crate) const PHP_STACK: usize = 256 * 1024 * 1024;
 pub(crate) const PHP_NATIVE_DEPTH: usize = 1_000;
 
 const USAGE: &str = "\
-Usage: phpx [options] [-f] <script.php> [--] [args...]
-       phpx [options] -r <code> [--] [args...]
-       phpx [options] serve [--host 127.0.0.1] [--port 8000] [--root .] [--router index.php]
+Usage: cphp [options] [-f] <script.php> [--] [args...]
+       cphp [options] -r <code> [--] [args...]
+       cphp [options] serve [--host 127.0.0.1] [--port 8000] [--root .] [--router index.php]
                             [service options]
-       phpx [options] -S <host:port> [-t <docroot>] [router.php]
+       cphp [options] -S <host:port> [-t <docroot>] [router.php]
 
 Options:
   -d name[=value]            Set an INI directive
@@ -60,10 +60,10 @@ Service options:
   --display-errors           Send fatal errors to the client (development only)
   --session-dir=<path>       Session files (default: private directory in the temp directory)
   --no-access-log            Log only errors and worker events
-  --worker-header            Add X-PHPX-Worker with the worker's identity to responses
+  --worker-header            Add X-CuaPHP-Worker with the worker's identity to responses
 ";
 
-/// Run the thin PHPX CLI given command-line arguments (excluding argv[0]).
+/// Run the thin cuaPHP CLI given command-line arguments (excluding argv[0]).
 pub fn run_cli<I, S>(args: I) -> i32
 where
     I: IntoIterator<Item = S>,
@@ -183,14 +183,14 @@ impl Cli {
             Ok(Some(code)) => return code,
             Ok(None) => {}
             Err(UsageError(msg)) => {
-                let _ = host.write_stderr(format!("phpx: {msg}\n").as_bytes());
+                let _ = host.write_stderr(format!("cphp: {msg}\n").as_bytes());
                 return 2;
             }
         }
         let caps = match self.capabilities() {
             Ok(c) => c,
             Err(e) => {
-                let _ = host.write_stderr(format!("phpx: {e}\n").as_bytes());
+                let _ = host.write_stderr(format!("cphp: {e}\n").as_bytes());
                 return 2;
             }
         };
@@ -206,7 +206,7 @@ impl Cli {
         // PHP ignores unknown directives silently, and tools pass many. A service's operator
         // needs to know which settings are not in effect.
         if !self.ini.configure(k.trim(), v) && self.is_service {
-            let msg = format!("phpx: INI directive not supported, ignored: {k}={v}\n");
+            let msg = format!("cphp: INI directive not supported, ignored: {k}={v}\n");
             let _ = host.write_stderr(msg.as_bytes());
         }
     }
@@ -290,7 +290,7 @@ impl Cli {
                 }
                 "-v" | "--version" => {
                     let line = format!(
-                        "PHP {} (cli) (PHPX {}, safe Rust core)\n",
+                        "PHP {} (cli) (cuaPHP {}, safe Rust core)\n",
                         crate::PHP_VERSION,
                         env!("CARGO_PKG_VERSION")
                     );
@@ -478,7 +478,7 @@ impl Cli {
                     *path = real;
                 }
                 Err(e) => {
-                    let msg = format!("phpx: {}: {e}\n", path.display());
+                    let msg = format!("cphp: {}: {e}\n", path.display());
                     let _ = host.write_stderr(msg.as_bytes());
                     return 1;
                 }
@@ -487,7 +487,7 @@ impl Cli {
         let code_cache = match CodeCache::open(&self.service.code_cache, &self.ini, &caps) {
             Ok(c) => c,
             Err(e) => {
-                let _ = host.write_stderr(format!("phpx: {e}\n").as_bytes());
+                let _ = host.write_stderr(format!("cphp: {e}\n").as_bytes());
                 return 1;
             }
         };
@@ -531,7 +531,7 @@ impl Cli {
         vm.set_cli_args(argv);
         let startup = Startup::prepare(&config, code_cache, &new_vm);
         for note in &startup.notes {
-            let _ = host.write_stderr(format!("phpx: {note}\n").as_bytes());
+            let _ = host.write_stderr(format!("cphp: {note}\n").as_bytes());
         }
         match startup.run(&mut vm, program, host) {
             Ok(outcome) => outcome.exit_code,

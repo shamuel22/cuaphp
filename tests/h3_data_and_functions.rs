@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
 
-use phpx::host::BufferHost;
-use phpx::vm::{ExecutionBudget, Vm};
-use phpx::{compile, execute_source, source_from_bytes};
+use cuaphp::host::BufferHost;
+use cuaphp::vm::{ExecutionBudget, Vm};
+use cuaphp::{compile, execute_source, source_from_bytes};
 
 #[test]
 fn ordered_array_keys_coercion_and_reinsertion() {

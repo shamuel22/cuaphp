@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Time complete CLI processes of PHPX and the reference PHP.
+"""Time complete CLI processes of cuaPHP and the reference PHP.
 
 Outputs must be byte-identical before anything is timed, and every timed run is checked again.
 Engines take turns in a rotating order, so that drift of the machine affects all of them alike.
 
-usage: cli.py --php <php> --engine <phpx> [--runs 30] --json reports/<file>.json
+usage: cli.py --php <php> --engine <cphp> [--runs 30] --json reports/<file>.json
 """
 
 import argparse
@@ -51,15 +51,15 @@ def main():
     parser.add_argument("--json", required=True)
     args = parser.parse_args()
     results = []
-    with tempfile.TemporaryDirectory(prefix="phpx-bench-") as work:
+    with tempfile.TemporaryDirectory(prefix="cuaphp-bench-") as work:
         app.build(Path(work, "app"))
         cache = Path(work, "cache")
         cache.mkdir(mode=0o700)
         engines = {
             "php": [args.php, "-n"],
             "php-opcache-jit": [args.php, "-n", "-d", "opcache.enable_cli=1", "-d", "opcache.jit=tracing", "-d", "opcache.jit_buffer_size=64M"],
-            "phpx": [args.engine],
-            "phpx-code-cache": [args.engine, f"--code-cache={cache}"],
+            "cphp": [args.engine],
+            "cuaphp-code-cache": [args.engine, f"--code-cache={cache}"],
         }
         scripts = {p.stem: str(p) for p in sorted((HERE / "cli").glob("*.php"))}
         scripts["app"] = str(Path(work, "app/public/app.php"))

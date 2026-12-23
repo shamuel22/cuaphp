@@ -2,9 +2,9 @@
 declare(strict_types=1);
 
 /**
- * PHPX Reference Transactional Invoice HTTP Application (Brief §1 & §8).
+ * cuaPHP Reference Transactional Invoice HTTP Application (Brief §1 & §8).
  *
- * Runs unmodified on both official PHP 8.5.14 (`php -S`) and PHPX (`phpx -S` / `phpx serve`)
+ * Runs unmodified on both official PHP 8.5.14 (`php -S`) and cuaPHP (`cphp -S` / `cphp serve`)
  * against SQLite and real PostgreSQL.
  */
 

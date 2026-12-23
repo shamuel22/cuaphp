@@ -1,12 +1,12 @@
 //! Safe-Rust PDO core (`PDO`, `PDOStatement`, `PDOException`) supporting:
-//! - SQLite 3 (via audited `phpx-pdo-sqlite` FFI boundary crate)
+//! - SQLite 3 (via audited `cuaphp-pdo-sqlite` FFI boundary crate)
 //! - Real PostgreSQL (via pure safe-Rust `pdo_pgsql` v3.0 wire protocol)
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use phpx_pdo_sqlite::{SqliteConnection, SqliteError, SqliteValue};
+use cuaphp_pdo_sqlite::{SqliteConnection, SqliteError, SqliteValue};
 
 use crate::bytecode::{CallSpec, UnitId};
 use crate::capability::Capabilities;

@@ -490,10 +490,10 @@ impl Service {
         let mut next_id = 1;
         let mut throttled = false;
         loop {
-            if phpx_os::terminate_requests() > 0 {
+            if cuaphp_os::terminate_requests() > 0 {
                 return self.drain(listener_addr);
             }
-            if phpx_os::take_reload_request() {
+            if cuaphp_os::take_reload_request() {
                 self.reload();
             }
             self.reap_idle();
@@ -599,7 +599,7 @@ impl Service {
         let deadline = Instant::now() + self.config.drain_timeout;
         while self.active.load(Ordering::SeqCst) > 0
             && Instant::now() < deadline
-            && phpx_os::terminate_requests() < 2
+            && cuaphp_os::terminate_requests() < 2
         {
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -711,7 +711,7 @@ impl Relay<'_> {
 
     fn send_head(&mut self, mut head: ipc::Head) {
         if let Some(w) = self.worker_header.take() {
-            head.headers.push(("X-PHPX-Worker".to_string(), w));
+            head.headers.push(("X-CuaPHP-Worker".to_string(), w));
         }
         let framing = if head.status < 200 || matches!(head.status, 204 | 304) {
             Framing::None
@@ -822,9 +822,9 @@ pub fn run_service(mut config: ServiceConfig) -> Result<(), String> {
     if let Some(cache) = cache.map_err(|e| e.to_string())? {
         cache.trim();
     }
-    phpx_os::install_service_signals().map_err(|e| e.to_string())?;
+    cuaphp_os::install_service_signals().map_err(|e| e.to_string())?;
     log(&format!(
-        "PHPX {} listening on http://{addr} root={} workers={} profile={}",
+        "cuaPHP {} listening on http://{addr} root={} workers={} profile={}",
         env!("CARGO_PKG_VERSION"),
         env.doc_root.display(),
         config.workers,

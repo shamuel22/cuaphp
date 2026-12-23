@@ -195,7 +195,7 @@ impl Confined {
         database.extend_from_slice(file.as_bytes());
         let database = CString::new(database).map_err(|_| "the path contains a NUL byte")?;
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = CString::new(format!("phpx-confined-{number}")).expect("no NUL");
+        let name = CString::new(format!("cuaphp-confined-{number}")).expect("no NUL");
         // SAFETY: null asks for the default layer. SQLite initializes itself first.
         let system = unsafe { sqlite3_vfs_find(ptr::null()) };
         // SAFETY: not null, so it is a registered layer, and every version has this field.
@@ -266,7 +266,7 @@ mod tests {
 
     fn setup(name: &str) -> PathBuf {
         let base =
-            std::env::temp_dir().join(format!("phpx_confined_{name}_{}", std::process::id()));
+            std::env::temp_dir().join(format!("cuaphp_confined_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         for dir in ["in", "out"] {
             fs::create_dir_all(base.join(dir)).unwrap();

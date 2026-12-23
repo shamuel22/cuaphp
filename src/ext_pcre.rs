@@ -1,10 +1,10 @@
-//! `ext-pcre`: PHP's patterns and functions on top of `phpx-pcre2`.
+//! `ext-pcre`: PHP's patterns and functions on top of `cuaphp-pcre2`.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use phpx_pcre2::{self as pcre, MatchError, Regex, Search};
+use cuaphp_pcre2::{self as pcre, MatchError, Regex, Search};
 
 use crate::budget::{ELEMENT, time_check};
 use crate::ext_array::{entries, keep, text};

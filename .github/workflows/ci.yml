@@ -49,17 +49,17 @@ jobs:
       - name: Verify PHP-less binary execution on Stage 1 cases
         run: |
           cargo build --release --locked
-          env -i PATH=/nonexistent ./target/release/phpx tools/compat/cases/1_03_precedence.php | od -An -tx1 | grep -q '31 34 0a'
-          ! ldd ./target/release/phpx | grep -qi 'libphp'
+          env -i PATH=/nonexistent ./target/release/cphp tools/compat/cases/1_03_precedence.php | od -An -tx1 | grep -q '31 34 0a'
+          ! ldd ./target/release/cphp | grep -qi 'libphp'
 
       - name: Short soak of the supervised service
-        run: python3 tools/soak/soak.py --engine target/release/phpx --minutes 2 --json "$RUNNER_TEMP/soak.json"
+        run: python3 tools/soak/soak.py --engine target/release/cphp --minutes 2 --json "$RUNNER_TEMP/soak.json"
 
       - name: Keep the binary for the parity job
         uses: actions/upload-artifact@v4
         with:
-          name: phpx
-          path: target/release/phpx
+          name: cphp
+          path: target/release/cphp
 
   parity:
     name: Differential and HTTP parity vs PHP 8.5.14
@@ -83,21 +83,21 @@ jobs:
         if: steps.oracle.outputs.cache-hit != 'true'
         run: tools/ci/build-oracle.sh ~/oracle
 
-      - name: Download PHPX
+      - name: Download cuaPHP
         uses: actions/download-artifact@v4
         with:
-          name: phpx
+          name: cphp
           path: bin
 
       - name: Differential cases
         run: |
-          chmod +x bin/phpx
-          python3 tools/compat/compare.py --php ~/oracle/php/bin/php --engine bin/phpx --stage 4
+          chmod +x bin/cphp
+          python3 tools/compat/compare.py --php ~/oracle/php/bin/php --engine bin/cphp --stage 4
 
       - name: HTTP and PDO parity (in-process server and supervised service)
         run: |
-          python3 tools/compat/verify_h6_parity.py --php ~/oracle/php/bin/php --engine bin/phpx --json "$RUNNER_TEMP/s.json"
-          python3 tools/compat/verify_h6_parity.py --php ~/oracle/php/bin/php --engine bin/phpx --serve --json "$RUNNER_TEMP/serve.json"
+          python3 tools/compat/verify_h6_parity.py --php ~/oracle/php/bin/php --engine bin/cphp --json "$RUNNER_TEMP/s.json"
+          python3 tools/compat/verify_h6_parity.py --php ~/oracle/php/bin/php --engine bin/cphp --serve --json "$RUNNER_TEMP/serve.json"
 
       - name: Optimizations, each alone and all together
-        run: python3 tools/compat/matrix.py --php ~/oracle/php/bin/php --engine bin/phpx
+        run: python3 tools/compat/matrix.py --php ~/oracle/php/bin/php --engine bin/cphp

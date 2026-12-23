@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Compare `phpx serve` with PHP-FPM and OPcache, both behind the same nginx.
+"""Compare `cphp serve` with PHP-FPM and OPcache, both behind the same nginx.
 
 Every response body is compared with the one PHP-FPM gave before the measurement. Engines take
 turns within every round. All engines run the same number of worker processes, and those that are
 not being measured are idle.
 
-usage: serve.py --fpm <php-fpm> --php <php> --engine <phpx> --loadgen <loadgen> --json <file>
+usage: serve.py --fpm <php-fpm> --php <php> --engine <cphp> --loadgen <loadgen> --json <file>
                [--rounds 5] [--seconds 3] [--warmup 5] [--workers 4]
 """
 
@@ -108,18 +108,18 @@ def main():
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
     servers, masters, results = [], {}, []
-    with tempfile.TemporaryDirectory(prefix="phpx-bench-") as work:
+    with tempfile.TemporaryDirectory(prefix="cuaphp-bench-") as work:
         root = Path(work, "app")
         app.build(root)
         cache = Path(work, "cache")
         cache.mkdir(mode=0o700)
         boot, preload = root / "bootstrap.php", root / "preload.php"
         fpm = {"php-fpm-opcache": [], "php-fpm-preload": ["-d", f"opcache.preload={preload}"]}
-        phpx = {
-            "phpx": [],
-            "phpx-code-cache": [f"--code-cache={cache}"],
-            "phpx-preload": [f"--code-cache={cache}", f"--preload={preload}"],
-            "phpx-snapshot": [f"--code-cache={cache}", f"--bootstrap={boot}", "--snapshot"],
+        cphp = {
+            "cphp": [],
+            "cuaphp-code-cache": [f"--code-cache={cache}"],
+            "cuaphp-preload": [f"--code-cache={cache}", f"--preload={preload}"],
+            "cuaphp-snapshot": [f"--code-cache={cache}", f"--bootstrap={boot}", "--snapshot"],
         }
         ports, commands = {}, {}
         log = open(Path(work, "servers.log"), "w")
@@ -141,7 +141,7 @@ def main():
                     f" fastcgi_param REQUEST_METHOD $request_method; fastcgi_param REQUEST_URI $request_uri;"
                     f" fastcgi_param SCRIPT_NAME $fastcgi_script_name; fastcgi_param SERVER_PROTOCOL $server_protocol; }} }}"
                 )
-            for name, extra in phpx.items():
+            for name, extra in cphp.items():
                 back, ports[name] = free_port(), free_port()
                 service = [f"--root={root}/public", f"--port={back}", f"--workers={args.workers}"]
                 service += ["--max-requests=100000000", "--no-access-log", "--queue=512"]
@@ -154,8 +154,8 @@ def main():
             engines = list(ports)
             plan = {
                 "app": engines,
-                "json": ["php-fpm-opcache", "phpx", "phpx-snapshot"],
-                "db": ["php-fpm-opcache", "phpx", "phpx-snapshot"],
+                "json": ["php-fpm-opcache", "cphp", "cuaphp-snapshot"],
+                "db": ["php-fpm-opcache", "cphp", "cuaphp-snapshot"],
             }
 
             def load(engine, path, connections, seconds, rate=None):

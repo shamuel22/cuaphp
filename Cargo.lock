@@ -3,32 +3,32 @@
 version = 4
 
 [[package]]
-name = "phpx"
-version = "0.1.0-rc.4"
+name = "cuaphp"
+version = "0.1.0-rc.5"
 dependencies = [
- "phpx-openssl",
- "phpx-os",
- "phpx-pcre2",
- "phpx-pdo-sqlite",
- "phpx-zlib",
+ "cuaphp-openssl",
+ "cuaphp-os",
+ "cuaphp-pcre2",
+ "cuaphp-pdo-sqlite",
+ "cuaphp-zlib",
 ]
 
 [[package]]
-name = "phpx-openssl"
-version = "0.1.0-rc.4"
+name = "cuaphp-openssl"
+version = "0.1.0-rc.5"
 
 [[package]]
-name = "phpx-os"
-version = "0.1.0-rc.4"
+name = "cuaphp-os"
+version = "0.1.0-rc.5"
 
 [[package]]
-name = "phpx-pcre2"
-version = "0.1.0-rc.4"
+name = "cuaphp-pcre2"
+version = "0.1.0-rc.5"
 
 [[package]]
-name = "phpx-pdo-sqlite"
-version = "0.1.0-rc.4"
+name = "cuaphp-pdo-sqlite"
+version = "0.1.0-rc.5"
 
 [[package]]
-name = "phpx-zlib"
-version = "0.1.0-rc.4"
+name = "cuaphp-zlib"
+version = "0.1.0-rc.5"

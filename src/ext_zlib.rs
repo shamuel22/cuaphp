@@ -1,6 +1,6 @@
-//! `ext-zlib` functions on strings, over the audited `phpx-zlib` boundary.
+//! `ext-zlib` functions on strings, over the audited `cuaphp-zlib` boundary.
 
-use phpx_zlib::{InflateError, ZlibFormat, compress, decompress};
+use cuaphp_zlib::{InflateError, ZlibFormat, compress, decompress};
 
 use crate::native::{Call, NativeDecl, NativeResult};
 use crate::value::Value;

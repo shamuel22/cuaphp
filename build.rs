@@ -44,5 +44,5 @@ fn main() {
             std::env::var(var).unwrap_or_default().as_bytes(),
         );
     }
-    println!("cargo:rustc-env=PHPX_BUILD_ID={state:032x}");
+    println!("cargo:rustc-env=CUAPHP_BUILD_ID={state:032x}");
 }
