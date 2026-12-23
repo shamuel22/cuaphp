@@ -47,12 +47,12 @@ Until then, do not expose PHPX to clients you do not trust without limits in fro
 | Crate | `unsafe` blocks | Library | What crosses the boundary |
 |---|---:|---|---|
 | `phpx-openssl` | 30 | OpenSSL 3 | One TLS client connection per value. It owns its socket and closes it after OpenSSL has let go of it. TLS 1.2 or later. |
-| `phpx-pdo-sqlite` | 46 | SQLite 3 | One connection per value. Statements never leave a call. Text and blobs are copied in both directions. `fts3_tokenizer()`, which works with raw pointers, is refused. |
+| `phpx-pdo-sqlite` | 69 | SQLite 3 | One connection per value. Statements never leave a call. Text and blobs are copied in both directions. `fts3_tokenizer()`, which works with raw pointers, is refused. In the restricted profile, a file system layer of our own passes calls on to that of SQLite. |
 | `phpx-pcre2` | 11 | PCRE2 | One compiled pattern per value. Match data never leaves a call. |
 | `phpx-zlib` | 9 | zlib | Nothing: each call takes and returns bytes. |
 | `phpx-os` | 12 | glibc | Numbers, one path that is copied, and the memory allocator. Clocks, limits, and signals. |
 
-The project itself audited these crates before release `0.1.0-rc.1`, apart from the audit above. For every block we checked the lifetime and ownership of each pointer, integer conversions of lengths, error paths, use from several threads, and callbacks. Findings, all fixed:
+The project itself audited these crates before release `0.1.0-rc.1`, apart from the audit above. The file system layer of `phpx-pdo-sqlite` is newer and was not part of it. For every block we checked the lifetime and ownership of each pointer, integer conversions of lengths, error paths, use from several threads, and callbacks. Findings, all fixed:
 
 - `phpx-openssl`: the socket's timeout was ignored inside TLS, so a silent PostgreSQL server could hold a worker until the supervisor killed it. Errors left by an earlier call could be reported for the next one.
 - `phpx-zlib`: inputs over 4 GiB were cut off without an error.

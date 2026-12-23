@@ -8,10 +8,11 @@
 //! code will do for a script; they are not a sandbox for hostile code. Mutually distrusting
 //! applications need separate OS users, containers, or virtual machines.
 
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 /// Allowlist of the restricted profile. Paths are canonical and cover everything below them.
@@ -68,7 +69,7 @@ pub(crate) struct Checked {
     path: PathBuf,
     /// Where it was when it was checked; `None` in the classic profile.
     real: Option<PathBuf>,
-    _held: Option<File>,
+    held: Option<File>,
 }
 
 impl Checked {
@@ -76,7 +77,7 @@ impl Checked {
         Self {
             path: path.to_path_buf(),
             real: None,
-            _held: None,
+            held: None,
         }
     }
 
@@ -111,16 +112,6 @@ fn descriptor_path(file: &File) -> PathBuf {
 
 fn opened_path(file: &File) -> io::Result<PathBuf> {
     fs::read_link(descriptor_path(file))
-}
-
-/// Descriptor, device, and inode of every regular file this process has open.
-fn open_files() -> io::Result<Vec<(std::ffi::OsString, u64, u64)>> {
-    let entries = fs::read_dir("/proc/self/fd")?.flatten();
-    let file = |e: fs::DirEntry| {
-        let meta = fs::metadata(e.path()).ok().filter(fs::Metadata::is_file)?;
-        Some((e.file_name(), meta.dev(), meta.ino()))
-    };
-    Ok(entries.filter_map(file).collect())
 }
 
 fn parent_of(path: &Path) -> &Path {
@@ -235,7 +226,7 @@ impl Capabilities {
                 Ok(Checked {
                     path: descriptor_path(&file),
                     real: Some(real),
-                    _held: Some(file),
+                    held: Some(file),
                 })
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -281,7 +272,7 @@ impl Capabilities {
         Ok(Checked {
             path: descriptor_path(&dir).join(name),
             real: Some(real),
-            _held: Some(dir),
+            held: Some(dir),
         })
     }
 
@@ -368,41 +359,15 @@ impl Capabilities {
         }
     }
 
-    /// Have a library open the file `path` leads to, creating it if it is missing. `open` gets the
-    /// resolved path and must not follow links. Fails if it opened any other file.
-    pub(crate) fn open_elsewhere<T, E: From<io::Error>>(
-        &self,
-        path: &Path,
-        open: impl FnOnce(&Path) -> Result<T, E>,
-    ) -> Result<T, E> {
+    /// The directory and the name of the file `path` leads to, for a library that opens it, and
+    /// files next to it, by itself. The file may be missing.
+    pub(crate) fn place(&self, path: &Path) -> io::Result<(File, OsString)> {
         let found = match self.object(path, true) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let mut new = OpenOptions::new();
-                new.write(true).create_new(true).mode(0o644);
-                match new.open(self.entry(path, true)?) {
-                    Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
-                    _ => self.object(path, true)?,
-                }
-            }
-            found => found?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => self.entry(path, true)?,
+            found => self.entry(&found?.real_path()?, true)?,
         };
-        let Some(real) = &found.real else {
-            return open(path);
-        };
-        // Holding the file with `O_PATH` leaves its POSIX locks alone.
-        let meta = fs::metadata(&found)?;
-        let before = open_files()?;
-        let opened = open(real)?;
-        // Other threads may open files too, and a library may use a descriptor it already has. What
-        // must not happen is that it opened something, and not this file.
-        let new = open_files()?.into_iter().filter(|f| !before.contains(f));
-        let mut same = new
-            .map(|f| (f.1, f.2) == (meta.dev(), meta.ino()))
-            .peekable();
-        if same.peek().is_some() && !same.any(|same| same) {
-            return Err(refused(path, true).into());
-        }
-        Ok(opened)
+        let name = found.path.file_name().map(OsString::from);
+        found.held.zip(name).ok_or_else(|| refused(path, true))
     }
 
     pub fn check_net(&self, host: &str, port: u16) -> io::Result<()> {
@@ -469,7 +434,6 @@ mod tests {
         }
         fs::write(base.join("ro/a.txt"), "a").unwrap();
         fs::write(base.join("secret/s.txt"), "s").unwrap();
-        fs::write(base.join("noise"), "").unwrap();
         let caps = Capabilities::restricted(
             &[base.join("ro")],
             &[base.join("rw")],
@@ -562,26 +526,19 @@ mod tests {
     }
 
     #[test]
-    fn files_opened_by_libraries_are_checked() {
+    fn places_for_libraries_are_checked() {
         let (base, caps) = setup("library");
-        let path = base.join("rw/db");
-        let open = |p: &Path| File::open(p);
-        caps.open_elsewhere(&path, open).unwrap();
-        assert!(path.exists());
-        // The library ends up with another file than the one that was checked.
-        let other = base.join("secret/s.txt");
-        let e = caps.open_elsewhere(&path, |_| open(&other)).unwrap_err();
-        assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
-        assert!(caps.open_elsewhere(&other, open).is_err());
-        assert!(caps.open_elsewhere(&base.join("secret/new"), open).is_err());
-        assert!(!base.join("secret/new").exists());
-        // Files that other threads open meanwhile are not the library's.
-        let mut noise = Vec::new();
-        let noisy = caps.open_elsewhere(&path, |p| {
-            noise.push(open(&base.join("noise")));
-            open(p)
-        });
-        noisy.unwrap();
+        fs::write(base.join("rw/db"), "").unwrap();
+        symlink(base.join("rw/db"), base.join("rw/link")).unwrap();
+        symlink(base.join("secret/s.txt"), base.join("rw/out")).unwrap();
+        for (path, name) in [("rw/db", "db"), ("rw/link", "db"), ("rw/new", "new")] {
+            let (dir, found) = caps.place(&base.join(path)).unwrap();
+            assert_eq!(found, name);
+            assert_eq!(opened_path(&dir).unwrap(), base.join("rw"));
+        }
+        for path in ["rw/out", "secret/new", "rw/../secret/s.txt", "ro/a.txt"] {
+            assert!(caps.place(&base.join(path)).is_err(), "{path}");
+        }
         fs::remove_dir_all(base).unwrap();
     }
 

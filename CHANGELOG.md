@@ -8,7 +8,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Security
 - In the restricted profile, `--preload`, `--bootstrap`, and `--router` make only the named file readable. They used to open its whole directory to every script, without saying so. **If such a file includes others outside the document root, list them with `--allow-read`.**
-- In the restricted profile, file functions act on the file or directory that was checked, which PHPX now holds open. They used to resolve the path a second time, so that a link exchanged in between could lead outside the allowlist. SQLite databases are opened by their resolved path, without following links, and the file that was opened is checked.
+- In the restricted profile, file functions act on the file or directory that was checked, which PHPX now holds open. They used to resolve the path a second time, so that a link exchanged in between could lead outside the allowlist.
+- In the restricted profile, a SQLite connection reaches its database and the side files of that database (`-journal`, `-wal`, `-shm`), and no other named file, whatever a journal says. It does not follow links, and stays in the directory that was checked. This needs SQLite 3.31 or later. `PRAGMA database_list` now shows a path below `/proc/self/fd`.
+- SQLite connections refuse the pragmas that change the whole process, and so later requests of the same worker: `hard_heap_limit`, `soft_heap_limit`, `temp_store_directory`, and `data_store_directory`. This applies to both profiles.
 
 ### Fixed
 - In the restricted profile, `symlink()` resolves a relative target from the directory of the link, as the operating system does.

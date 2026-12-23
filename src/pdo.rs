@@ -1176,21 +1176,6 @@ fn denied(e: std::io::Error) -> DbError {
     DbError::new("HY000", format!("SQLSTATE[HY000] [14] {e}"))
 }
 
-/// Why a checked SQLite database could not be opened.
-struct OpenError(DbError);
-
-impl From<std::io::Error> for OpenError {
-    fn from(e: std::io::Error) -> Self {
-        Self(denied(e))
-    }
-}
-
-impl From<SqliteError> for OpenError {
-    fn from(e: SqliteError) -> Self {
-        Self(e.into())
-    }
-}
-
 fn open_backend(
     dsn: &str,
     user: String,
@@ -1209,14 +1194,8 @@ fn open_backend(
                 let e = std::io::Error::other("restricted profile denies SQLite URI filenames");
                 return Err(denied(e));
             }
-            let open = |real: &Path| -> Result<SqliteConnection, OpenError> {
-                let not_text = || std::io::Error::other("the path of the database is not UTF-8");
-                let real = real.to_str().ok_or_else(not_text)?;
-                Ok(SqliteConnection::open_real(real)?)
-            };
-            let mut conn = caps
-                .open_elsewhere(Path::new(path), open)
-                .map_err(|OpenError(e)| e)?;
+            let (dir, name) = caps.place(Path::new(path)).map_err(denied)?;
+            let mut conn = SqliteConnection::open_confined(dir, &name)?;
             conn.forbid_attach();
             return Ok(PdoBackend::Sqlite(conn));
         }

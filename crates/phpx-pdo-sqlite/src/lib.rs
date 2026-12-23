@@ -3,8 +3,11 @@
 //! Keeps core `phpx` 100% `#![forbid(unsafe_code)]` while providing real,
 //! transactional SQLite 3 execution with prepared statements and SQLSTATE mapping.
 
+mod confined;
+
 use std::cell::Cell;
-use std::ffi::{CStr, CString, c_char, c_double, c_int, c_void};
+use std::ffi::{CStr, CString, OsStr, c_char, c_double, c_int, c_void};
+use std::fs::File;
 use std::ptr;
 use std::rc::Rc;
 use std::time::Instant;
@@ -20,18 +23,20 @@ struct sqlite3_stmt {
 }
 
 const SQLITE_OK: c_int = 0;
+const SQLITE_PERM: c_int = 3;
+const SQLITE_CANTOPEN: c_int = 14;
 const SQLITE_ROW: c_int = 100;
 const SQLITE_DONE: c_int = 101;
 const SQLITE_CONSTRAINT: c_int = 19;
 
 const SQLITE_OPEN_READWRITE: c_int = 0x0000_0002;
 const SQLITE_OPEN_CREATE: c_int = 0x0000_0004;
-/// Fail if any part of the path is a symbolic link.
-const SQLITE_OPEN_NOFOLLOW: c_int = 0x0100_0000;
 
 const SQLITE_LIMIT_ATTACHED: c_int = 7;
 
 const SQLITE_DENY: c_int = 1;
+/// Authorizer action: a `PRAGMA`, named by the third argument.
+const SQLITE_PRAGMA: c_int = 19;
 /// Authorizer action: a statement calls the function named by the fourth argument.
 const SQLITE_FUNCTION: c_int = 31;
 
@@ -152,6 +157,8 @@ pub struct SqliteConnection {
     /// Read by `past_deadline` through a raw pointer while a statement runs. Shared rather than
     /// boxed, because a box that moves with the connection would claim to be the only access.
     deadline: Rc<Cell<Option<Instant>>>,
+    /// Used by SQLite until `db` is closed. Fields are dropped after `drop` has closed it.
+    _layer: Option<confined::Confined>,
 }
 
 /// SQLite progress callback: a nonzero result interrupts the statement.
@@ -164,25 +171,42 @@ unsafe extern "C" fn past_deadline(arg: *mut c_void) -> c_int {
     c_int::from(deadline.is_some_and(|d| Instant::now() >= d))
 }
 
-/// SQLite authorizer callback: refuses `fts3_tokenizer()`, which takes and returns raw pointers.
-/// SQLite accepts them from bound parameters even where the function is switched off.
+/// SQLite authorizer callback. Refuses `fts3_tokenizer()`, which takes and returns raw pointers:
+/// SQLite accepts them from bound parameters even where the function is switched off. Also refuses
+/// the pragmas whose settings belong to the whole process, and so to later requests.
 ///
 /// # Safety
-/// `function` must be null or a NUL-terminated string that is valid during the call.
+/// `pragma` and `function` must be null or a NUL-terminated string that is valid during the call.
 unsafe extern "C" fn authorize(
     _arg: *mut c_void,
     action: c_int,
-    _unused: *const c_char,
+    pragma: *const c_char,
     function: *const c_char,
     _database: *const c_char,
     _source: *const c_char,
 ) -> c_int {
-    if action != SQLITE_FUNCTION || function.is_null() {
+    let (name, refused): (_, &[&str]) = match action {
+        SQLITE_FUNCTION => (function, &["fts3_tokenizer"]),
+        SQLITE_PRAGMA => (
+            pragma,
+            &[
+                "hard_heap_limit",
+                "soft_heap_limit",
+                "temp_store_directory",
+                "data_store_directory",
+            ],
+        ),
+        _ => return SQLITE_OK,
+    };
+    if name.is_null() {
         return SQLITE_OK;
     }
     // SAFETY: not null, and guaranteed by the caller.
-    let name = unsafe { CStr::from_ptr(function) }.to_bytes();
-    if name.eq_ignore_ascii_case(b"fts3_tokenizer") {
+    let name = unsafe { CStr::from_ptr(name) }.to_bytes();
+    if refused
+        .iter()
+        .any(|r| name.eq_ignore_ascii_case(r.as_bytes()))
+    {
         SQLITE_DENY
     } else {
         SQLITE_OK
@@ -192,23 +216,40 @@ unsafe extern "C" fn authorize(
 impl SqliteConnection {
     /// Open a SQLite database file or `:memory:`.
     pub fn open(path: &str) -> Result<Self, SqliteError> {
-        Self::open_with(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE)
-    }
-
-    /// Open an existing database by its canonical path, without following links.
-    pub fn open_real(path: &str) -> Result<Self, SqliteError> {
-        Self::open_with(path, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW)
-    }
-
-    fn open_with(path: &str, flags: c_int) -> Result<Self, SqliteError> {
         let c_path = CString::new(path).map_err(|_| SqliteError {
             sqlstate: "HY000".to_string(),
             code: 21,
             message: "SQLite path contains interior NUL byte".to_string(),
         })?;
+        Self::open_with(&c_path, None)
+    }
+
+    /// Open the database `name` in the directory `dir`, which may be open with `O_PATH`. The
+    /// connection reaches that file and its side files only, does not follow links, and stays in
+    /// the directory if that is moved or replaced.
+    pub fn open_confined(dir: File, name: &OsStr) -> Result<Self, SqliteError> {
+        let layer = confined::Confined::new(dir, name).map_err(|message| SqliteError {
+            sqlstate: "HY000".to_string(),
+            code: SQLITE_CANTOPEN,
+            message: message.to_string(),
+        })?;
+        let path = layer.database().to_owned();
+        Self::open_with(&path, Some(layer))
+    }
+
+    fn open_with(path: &CStr, layer: Option<confined::Confined>) -> Result<Self, SqliteError> {
         let mut db: *mut sqlite3 = ptr::null_mut();
-        // SAFETY: `c_path` is a valid NUL-terminated C string; `db` is a valid out-pointer.
-        let rc = unsafe { sqlite3_open_v2(c_path.as_ptr(), &mut db, flags, ptr::null()) };
+        let vfs = layer.as_ref().map_or(ptr::null(), |l| l.name().as_ptr());
+        // SAFETY: `path` and `vfs` are valid C strings, or null for the default layer; `db` is a
+        // valid out-pointer. `layer` lives until the handle is closed, here or in `drop`.
+        let rc = unsafe {
+            sqlite3_open_v2(
+                path.as_ptr(),
+                &mut db,
+                SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+                vfs,
+            )
+        };
         if rc != SQLITE_OK {
             let msg = if !db.is_null() {
                 // SAFETY: `db` is not null: SQLite returns a handle even for a failed open.
@@ -232,6 +273,7 @@ impl SqliteConnection {
         let conn = Self {
             db,
             deadline: Rc::new(Cell::new(None)),
+            _layer: layer,
         };
         // SAFETY: `db` is open. The callback uses no argument, and SQLite passes it C strings.
         let rc = unsafe { sqlite3_set_authorizer(db, Some(authorize), ptr::null_mut()) };
@@ -678,6 +720,25 @@ mod tests {
                 .expect("insert");
             let found = conn.execute_bound("SELECT x FROM f WHERE f MATCH 'run'", &[]);
             assert_eq!(found.expect("search").rows.len(), 1);
+        }
+    }
+
+    /// They would outlive the connection, and in a worker the request.
+    #[test]
+    fn settings_of_the_whole_process_are_out_of_reach() {
+        let mut conn = SqliteConnection::open(":memory:").expect("open memory db");
+        for sql in [
+            "PRAGMA hard_heap_limit = 1000000",
+            "PRAGMA Soft_Heap_Limit = 1000000",
+            "PRAGMA temp_store_directory = '/tmp'",
+            "PRAGMA data_store_directory = '/tmp'",
+            "SELECT * FROM pragma_soft_heap_limit(1000000)",
+            "SELECT * FROM pragma_hard_heap_limit(1000000)",
+        ] {
+            conn.exec_batch(sql).expect_err(sql);
+        }
+        for sql in ["PRAGMA cache_size = 100", "PRAGMA foreign_keys = on"] {
+            conn.exec_batch(sql).expect(sql);
         }
     }
 }

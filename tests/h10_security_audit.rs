@@ -227,3 +227,48 @@ fn restricted_file_functions_stay_in_their_directory() {
     assert_eq!(names(&out), ["empty", "keep"]);
     assert_eq!(fs::read(out.join("keep")).unwrap(), b"keep");
 }
+
+/// SQLite databases work in the restricted profile, and a side file that is a link out of the
+/// directory is never written through. The file system layer itself is tested in its crate.
+#[test]
+fn restricted_sqlite_stays_in_its_directory() {
+    let dir = TempDir::new("sqlite");
+    let base = fs::canonicalize(&dir.0).unwrap();
+    let (rw, out) = (base.join("rw"), base.join("out"));
+    fs::create_dir(&rw).unwrap();
+    fs::create_dir(&out).unwrap();
+    fs::write(out.join("keep"), "keep").unwrap();
+    for side in ["journal", "wal", "shm"] {
+        std::os::unix::fs::symlink(out.join("keep"), rw.join(format!("{side}.db-{side}"))).unwrap();
+    }
+    let script = base.join("t.php");
+    fs::write(
+        &script,
+        r#"<?php
+foreach (['plain', 'journal', 'wal', 'shm'] as $name) {
+    try {
+        $db = new PDO("sqlite:$argv[1]/$name.db");
+        $db->exec('pragma journal_mode = ' . ($name === 'shm' ? 'wal' : 'delete'));
+        $db->exec('create table t (a)');
+        $db->exec('insert into t values (1)');
+        echo $name, ' ', $db->query('select count(*) from t')->fetchColumn(), "\n";
+    } catch (PDOException) {
+        echo $name, " refused\n";
+    }
+}
+"#,
+    )
+    .unwrap();
+    let run = Command::new(env!("CARGO_BIN_EXE_phpx"))
+        .arg("--profile=restricted")
+        .arg(format!("--allow-write={}", rw.display()))
+        .args([&script, &rw])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    // Whether SQLite removes a stale link or refuses the database is up to its version.
+    assert!(stdout.starts_with("plain 1\n"), "{stdout}");
+    assert_eq!(stdout.lines().count(), 4, "{stdout}");
+    assert_eq!(names(&out), ["keep"]);
+    assert_eq!(fs::read(out.join("keep")).unwrap(), b"keep");
+}
