@@ -470,7 +470,8 @@ impl Cli {
             let Some(path) = file else { continue };
             match fs::canonicalize(&*path) {
                 Ok(real) => {
-                    caps.allow_read(real.parent().unwrap_or(Path::new("/")));
+                    // Not its directory, which may hold what the script must not read.
+                    caps.allow_read(&real);
                     *path = real;
                 }
                 Err(e) => {

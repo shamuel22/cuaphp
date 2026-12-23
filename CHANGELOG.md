@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Security
+- In the restricted profile, `--preload`, `--bootstrap`, and `--router` make only the named file readable. They used to open its whole directory to every script, without saying so. **If such a file includes others outside the document root, list them with `--allow-read`.**
+
 ## [0.1.0-rc.2] - 2026-12-23
 
 A security release. Upgrade from `0.1.0-rc.1`, which stays vulnerable to the four defects below. It is still not a stable release: the 24-hour soak has not been completed, and medium-severity findings of the audit remain open ([SECURITY.md](SECURITY.md#security-audit-of-the-engine)).

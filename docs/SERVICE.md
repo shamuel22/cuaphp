@@ -71,7 +71,7 @@ Memory used inside SQLite, PCRE2, and OpenSSL does not count towards `memory_lim
 ## Profiles
 
 - **classic** (default): a script can do whatever the operating system user can, as in PHP.
-- **restricted** (`--profile=restricted`): files, network, and environment variables are denied unless allowed with `--allow-read`, `--allow-write`, `--allow-net`, and `--allow-env`. The document root is readable. Workers start without the other environment variables. SQLite databases need write access to their path, and `ATTACH` and `VACUUM` are disabled.
+- **restricted** (`--profile=restricted`): files, network, and environment variables are denied unless allowed with `--allow-read`, `--allow-write`, `--allow-net`, and `--allow-env`. The document root is readable, and so are the files named by `--preload`, `--bootstrap`, and `--router`, but not what is next to them: list what they include with `--allow-read`. Workers start without the other environment variables. SQLite databases need write access to their path, and `ATTACH` and `VACUUM` are disabled.
 
 PHPX has no function that starts processes in either profile.
 

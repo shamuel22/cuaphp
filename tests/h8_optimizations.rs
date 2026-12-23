@@ -363,3 +363,38 @@ fn language_fixtures_are_the_same_with_every_optimization() {
         }
     }
 }
+
+/// Naming a startup file allows that file, not what is next to it.
+#[test]
+fn startup_files_do_not_open_their_directory_to_restricted_scripts() {
+    let dir = temp_dir("startup_access");
+    fs::create_dir(dir.join("app")).unwrap();
+    fs::create_dir(dir.join("boot")).unwrap();
+    fs::write(dir.join("boot/config.txt"), "private").unwrap();
+    fs::write(dir.join("boot/part.php"), "<?php function part() {}").unwrap();
+    fs::write(dir.join("boot/one.php"), "<?php function one() {}").unwrap();
+    fs::write(
+        dir.join("boot/two.php"),
+        "<?php require __DIR__ . '/part.php';",
+    )
+    .unwrap();
+    let check = "<?php echo json_encode([function_exists('one'), function_exists('part'),
+        @file_get_contents(dirname(__DIR__) . '/boot/config.txt')]);";
+    fs::write(dir.join("app/index.php"), check).unwrap();
+    let with = |options: &[&str]| {
+        let options = [&["--profile=restricted"], options].concat();
+        run(&dir, &options, "app/index.php")
+    };
+    for option in ["--bootstrap=boot/one.php", "--preload=boot/one.php"] {
+        let (code, out, err) = with(&[option]);
+        assert_eq!((code, out.as_str()), (0, "[true,false,false]"), "{err}");
+    }
+    // What a startup file includes needs its own permission, and the refusal is reported.
+    let (_, out, err) = with(&["--bootstrap=boot/two.php"]);
+    assert!(
+        (out + &err).contains("restricted profile denies reading"),
+        "{err}"
+    );
+    let (code, out, err) = with(&["--bootstrap=boot/two.php", "--allow-read=boot/part.php"]);
+    assert_eq!((code, out.as_str()), (0, "[false,true,false]"), "{err}");
+}

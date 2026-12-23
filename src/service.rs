@@ -755,13 +755,12 @@ fn resolve_generation(config: &ServiceConfig) -> io::Result<(RequestEnv, Startup
     };
     let mut caps = config.caps.clone();
     caps.allow_read(&doc_root);
-    for file in [&startup.preload, &startup.bootstrap].into_iter().flatten() {
-        if let Some(dir) = file.parent() {
-            caps.allow_read(dir);
-        }
-    }
-    if let Some(dir) = router.as_deref().and_then(Path::parent) {
-        caps.allow_read(dir);
+    // The files themselves, not their directories: those may hold what scripts must not read.
+    for file in [&startup.preload, &startup.bootstrap, &router]
+        .into_iter()
+        .flatten()
+    {
+        caps.allow_read(file);
     }
     let mut ini = config.ini.clone();
     if config.display_errors {

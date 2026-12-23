@@ -44,6 +44,8 @@ require __DIR__ . '/vendor/autoload.php';
 $app = new App(require __DIR__ . '/config.php');
 ```
 
+With `--profile=restricted`, naming a bootstrap or preload file makes only that file readable. Allow what it includes, unless it is below the document root: `--allow-read=/srv/app/vendor,/srv/app/config.php`.
+
 Requests do not share anything they can change. Compiled code is shared. All other state is **copied for every request**, so a large snapshot makes every request more expensive, including requests that never use it.
 
 ## What cannot be kept

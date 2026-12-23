@@ -830,6 +830,34 @@ echo json_encode($out);
     assert!(!String::from_utf8_lossy(&environ).contains("PHPX_TEST_SECRET"));
 }
 
+/// Naming a startup file or a router allows that file, not what is next to it.
+#[test]
+fn startup_files_do_not_open_their_directory_to_restricted_workers() {
+    let dir = temp_dir("startup_root");
+    let boot = temp_dir("startup_boot");
+    let route = temp_dir("startup_route");
+    fs::write(boot.join("boot.php"), "<?php function booted() {}").unwrap();
+    fs::write(boot.join("private"), "private").unwrap();
+    fs::write(route.join("private"), "private").unwrap();
+    let check = format!(
+        "<?php echo json_encode([function_exists('booted'), @file_get_contents('{}/private'),
+            @file_get_contents('{}/private')]);",
+        boot.display(),
+        route.display()
+    );
+    fs::write(route.join("router.php"), check).unwrap();
+    for option in ["--bootstrap", "--preload"] {
+        let options = [
+            "--workers=1".to_string(),
+            "--profile=restricted".to_string(),
+            format!("{option}={}/boot.php", boot.display()),
+            format!("--router={}/router.php", route.display()),
+        ];
+        let s = Service::start(&dir, &options.each_ref().map(String::as_str));
+        assert_eq!(s.get("/").body, "[true,false,false]", "{}", s.log());
+    }
+}
+
 #[test]
 fn malformed_requests_do_not_reach_a_worker() {
     let dir = temp_dir("malformed");

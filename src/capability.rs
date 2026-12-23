@@ -111,7 +111,8 @@ impl Capabilities {
         self.restricted.is_some()
     }
 
-    /// Also allow reading below `path` (the script's own directory or the document root).
+    /// Also allow reading `path` and everything below it (the script's own directory, the document
+    /// root, or one startup file).
     pub fn allow_read(&mut self, path: &Path) {
         if let Some(list) = &mut self.restricted
             && let Ok(p) = fs::canonicalize(path)
