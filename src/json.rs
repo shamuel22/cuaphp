@@ -141,6 +141,8 @@ struct Encoder<'a, S: Source> {
     objects: HashSet<ObjectId>,
     /// First error passed over because of `JSON_PARTIAL_OUTPUT_ON_ERROR`.
     error: i64,
+    /// Output length up to which memory room has already been checked.
+    checked_limit: usize,
 }
 
 /// Bytes written between checks for room.
@@ -161,12 +163,14 @@ impl<S: Source> Encoder<'_, S> {
         Ok(())
     }
 
-    /// Make sure that growing the output by a stride cannot exceed the limits.
+    /// Make sure that growing the output cannot exceed the memory limits without pre-allocating
+    /// a large buffer for small JSON payloads.
     fn make_room(&mut self) -> Result<(), Stop> {
-        if self.out.capacity() - self.out.len() < STRIDE {
+        if self.out.len() + STRIDE / 2 > self.checked_limit {
             let more = self.out.len().max(STRIDE);
-            self.source.room(self.out.len() + more)?;
-            self.out.reserve(more);
+            let target = self.out.len().saturating_add(more);
+            self.source.room(target)?;
+            self.checked_limit = target;
         }
         Ok(())
     }
@@ -422,8 +426,9 @@ impl<S: Source> Encoder<'_, S> {
         let mut rest = bytes;
         while !rest.is_empty() {
             self.make_room()?;
-            // A stride of input that ends between characters; escapes take up to six times that.
-            let mut end = rest.len().min(STRIDE / 8);
+            // A stride of input that ends between characters; escapes take up to six times that
+            // (24 KiB <= STRIDE / 2), so `out.len()` never overtakes `checked_limit`.
+            let mut end = rest.len().min(STRIDE / 16);
             while end < rest.len() && end > 0 && rest[end] & 0xc0 == 0x80 {
                 end -= 1;
             }
@@ -525,6 +530,7 @@ fn encode<S: Source>(
         arrays: HashSet::new(),
         objects: HashSet::new(),
         error: 0,
+        checked_limit: 0,
     };
     let done = encoder.run(value);
     while let Some(level) = encoder.levels.pop() {
@@ -532,7 +538,9 @@ fn encode<S: Source>(
     }
     done?;
     let mut out = encoder.out;
-    out.shrink_to_fit();
+    if out.capacity() - out.len() > 4096 {
+        out.shrink_to_fit();
+    }
     Ok((out, encoder.error))
 }
 
