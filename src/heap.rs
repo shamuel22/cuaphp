@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::budget::{WORK_INTERVAL, time_is_up};
@@ -114,24 +114,35 @@ pub fn parse_canonical_array_int_key(bytes: &[u8]) -> Option<i64> {
     s.parse::<i64>().ok()
 }
 
-/// Where the keys of a [`PhpArray`] are.
+/// Where the keys of a mixed [`PhpArray`] are indexed.
 #[derive(Debug, Clone)]
 enum KeyIndex {
-    /// Entry `i` has the key `i`, or has been removed.
-    List,
     /// Few enough entries to compare one by one.
     Scan,
     Hash(HashMap<ArrayKey, usize>),
 }
 
-/// Arrays with more entries than this get a hash index, unless they are lists.
+/// Arrays with more entries than this get a hash index, unless they are packed lists.
 const SCAN_LIMIT: usize = 8;
 
-/// Ordered PHP hash map preserving insertion order, tombstones, and `next_int_key`.
+/// Backing storage of a [`PhpArray`].
+#[derive(Debug, Clone)]
+enum Storage {
+    /// Dense integer-indexed list with keys `0..items.len()` and no tombstones (16 bytes/elem,
+    /// O(1) push/pop/shift/unshift).
+    Packed(VecDeque<Value>),
+    /// General ordered hash map preserving arbitrary keys, tombstones, and insertion order.
+    Mixed {
+        entries: Vec<Option<(ArrayKey, Value)>>,
+        index: KeyIndex,
+    },
+}
+
+/// Ordered PHP array with packed `VecDeque` list storage and automatic fallback to an ordered
+/// hash map preserving insertion order, tombstones, and `next_int_key`.
 #[derive(Debug, Clone)]
 pub struct PhpArray {
-    entries: Vec<Option<(ArrayKey, Value)>>,
-    index: KeyIndex,
+    storage: Storage,
     next_int_key: i64,
     len: usize,
     /// Position of the element `current()` returns, or of the first one after it.
@@ -144,117 +155,361 @@ impl Default for PhpArray {
     }
 }
 
+/// Double-ended iterator over live `(ArrayKey, &Value)` pairs of a [`PhpArray`].
+pub enum PhpArrayIter<'a> {
+    Packed {
+        items: &'a VecDeque<Value>,
+        front: usize,
+        back: usize,
+    },
+    Mixed(std::slice::Iter<'a, Option<(ArrayKey, Value)>>),
+}
+
+impl<'a> Iterator for PhpArrayIter<'a> {
+    type Item = (ArrayKey, &'a Value);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Packed { items, front, back } => {
+                if *front >= *back {
+                    return None;
+                }
+                let i = *front;
+                *front += 1;
+                Some((ArrayKey::Int(i as i64), &items[i]))
+            }
+            Self::Mixed(iter) => loop {
+                match iter.next() {
+                    Some(Some((k, v))) => return Some((k.clone(), v)),
+                    Some(None) => continue,
+                    None => return None,
+                }
+            },
+        }
+    }
+}
+
+impl<'a> DoubleEndedIterator for PhpArrayIter<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Packed { items, front, back } => {
+                if *front >= *back {
+                    return None;
+                }
+                *back -= 1;
+                let i = *back;
+                Some((ArrayKey::Int(i as i64), &items[i]))
+            }
+            Self::Mixed(iter) => loop {
+                match iter.next_back() {
+                    Some(Some((k, v))) => return Some((k.clone(), v)),
+                    Some(None) => continue,
+                    None => return None,
+                }
+            },
+        }
+    }
+}
+
+/// Double-ended iterator over live `&Value` elements of a [`PhpArray`].
+pub enum PhpArrayValues<'a> {
+    Packed(std::collections::vec_deque::Iter<'a, Value>),
+    Mixed(std::slice::Iter<'a, Option<(ArrayKey, Value)>>),
+}
+
+impl<'a> Iterator for PhpArrayValues<'a> {
+    type Item = &'a Value;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Packed(iter) => iter.next(),
+            Self::Mixed(iter) => loop {
+                match iter.next() {
+                    Some(Some((_, v))) => return Some(v),
+                    Some(None) => continue,
+                    None => return None,
+                }
+            },
+        }
+    }
+}
+
+impl<'a> DoubleEndedIterator for PhpArrayValues<'a> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Packed(iter) => iter.next_back(),
+            Self::Mixed(iter) => loop {
+                match iter.next_back() {
+                    Some(Some((_, v))) => return Some(v),
+                    Some(None) => continue,
+                    None => return None,
+                }
+            },
+        }
+    }
+}
+
 impl PhpArray {
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(),
-            index: KeyIndex::List,
+            storage: Storage::Packed(VecDeque::new()),
             next_int_key: i64::MIN,
             len: 0,
             cursor: 0,
         }
     }
 
+    #[inline]
     pub fn len(&self) -> usize {
         self.len
     }
 
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
-    pub fn raw_entries(&self) -> &[Option<(ArrayKey, Value)>] {
-        &self.entries
-    }
-
-    pub fn entry_at(&self, pos: usize) -> Option<&(ArrayKey, Value)> {
-        self.entries.get(pos).and_then(Option::as_ref)
-    }
-
-    pub fn entry_mut_at(&mut self, pos: usize) -> Option<&mut (ArrayKey, Value)> {
-        self.entries.get_mut(pos).and_then(Option::as_mut)
-    }
-
-    /// Position of the live entry for `key`.
+    /// True if stored as a dense `0..len` packed list (guarantees `array_is_list`).
     #[inline]
-    fn position(&self, key: &ArrayKey) -> Option<usize> {
-        match &self.index {
-            KeyIndex::List => match key {
-                ArrayKey::Int(k) => usize::try_from(*k)
-                    .ok()
-                    .filter(|&pos| matches!(self.entries.get(pos), Some(Some(_)))),
-                ArrayKey::Bytes(_) => None,
-            },
-            KeyIndex::Scan => self
-                .entries
-                .iter()
-                .position(|e| e.as_ref().is_some_and(|(k, _)| k == key)),
-            KeyIndex::Hash(index) => index.get(key).copied(),
+    pub fn is_packed_list(&self) -> bool {
+        matches!(self.storage, Storage::Packed(_))
+    }
+
+    /// Number of positional slots (including any tombstones in mixed mode).
+    #[inline]
+    pub fn slot_len(&self) -> usize {
+        match &self.storage {
+            Storage::Packed(items) => items.len(),
+            Storage::Mixed { entries, .. } => entries.len(),
         }
     }
 
-    pub fn get(&self, key: &ArrayKey) -> Option<&Value> {
-        let pos = self.position(key)?;
-        self.entries[pos].as_ref().map(|(_, v)| v)
+    #[inline]
+    pub fn iter(&self) -> PhpArrayIter<'_> {
+        match &self.storage {
+            Storage::Packed(items) => PhpArrayIter::Packed {
+                items,
+                front: 0,
+                back: items.len(),
+            },
+            Storage::Mixed { entries, .. } => PhpArrayIter::Mixed(entries.iter()),
+        }
     }
 
+    #[inline]
+    pub fn iter_cloned(&self) -> impl DoubleEndedIterator<Item = (ArrayKey, Value)> + '_ {
+        self.iter().map(|(k, v)| (k, v.clone()))
+    }
+
+    #[inline]
+    pub fn iter_values(&self) -> PhpArrayValues<'_> {
+        match &self.storage {
+            Storage::Packed(items) => PhpArrayValues::Packed(items.iter()),
+            Storage::Mixed { entries, .. } => PhpArrayValues::Mixed(entries.iter()),
+        }
+    }
+
+    /// First live slot index `>= from`, or `None` if past the end.
+    #[inline]
+    pub fn next_live(&self, from: usize) -> Option<usize> {
+        match &self.storage {
+            Storage::Packed(items) => (from < items.len()).then_some(from),
+            Storage::Mixed { entries, .. } => entries
+                .get(from..)?
+                .iter()
+                .position(Option::is_some)
+                .map(|off| from + off),
+        }
+    }
+
+    #[inline]
+    pub fn key_at(&self, pos: usize) -> Option<ArrayKey> {
+        match &self.storage {
+            Storage::Packed(items) => (pos < items.len()).then_some(ArrayKey::Int(pos as i64)),
+            Storage::Mixed { entries, .. } => entries.get(pos)?.as_ref().map(|(k, _)| k.clone()),
+        }
+    }
+
+    #[inline]
+    pub fn val_at(&self, pos: usize) -> Option<&Value> {
+        match &self.storage {
+            Storage::Packed(items) => items.get(pos),
+            Storage::Mixed { entries, .. } => entries.get(pos)?.as_ref().map(|(_, v)| v),
+        }
+    }
+
+    #[inline]
+    pub fn val_mut_at(&mut self, pos: usize) -> Option<&mut Value> {
+        match &mut self.storage {
+            Storage::Packed(items) => items.get_mut(pos),
+            Storage::Mixed { entries, .. } => entries.get_mut(pos)?.as_mut().map(|(_, v)| v),
+        }
+    }
+
+    #[inline]
+    pub fn entry_at(&self, pos: usize) -> Option<(ArrayKey, &Value)> {
+        match &self.storage {
+            Storage::Packed(items) => items.get(pos).map(|v| (ArrayKey::Int(pos as i64), v)),
+            Storage::Mixed { entries, .. } => {
+                entries.get(pos)?.as_ref().map(|(k, v)| (k.clone(), v))
+            }
+        }
+    }
+
+    fn promote_to_mixed(&mut self) {
+        let Storage::Packed(items) = &mut self.storage else {
+            return;
+        };
+        let taken = std::mem::take(items);
+        let entries: Vec<Option<(ArrayKey, Value)>> = taken
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| Some((ArrayKey::Int(i as i64), v)))
+            .collect();
+        let index = if entries.len() <= SCAN_LIMIT {
+            KeyIndex::Scan
+        } else {
+            KeyIndex::Hash(
+                (0..entries.len())
+                    .map(|i| (ArrayKey::Int(i as i64), i))
+                    .collect(),
+            )
+        };
+        self.storage = Storage::Mixed { entries, index };
+    }
+
+    /// Position of the live entry for `key` in mixed storage.
+    #[inline]
+    fn mixed_position(
+        entries: &[Option<(ArrayKey, Value)>],
+        index: &KeyIndex,
+        key: &ArrayKey,
+    ) -> Option<usize> {
+        match index {
+            KeyIndex::Scan => entries
+                .iter()
+                .position(|e| e.as_ref().is_some_and(|(k, _)| k == key)),
+            KeyIndex::Hash(map) => map.get(key).copied(),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, key: &ArrayKey) -> Option<&Value> {
+        match &self.storage {
+            Storage::Packed(items) => match key {
+                ArrayKey::Int(k) => usize::try_from(*k).ok().and_then(|i| items.get(i)),
+                ArrayKey::Bytes(_) => None,
+            },
+            Storage::Mixed { entries, index } => {
+                let pos = Self::mixed_position(entries, index, key)?;
+                entries[pos].as_ref().map(|(_, v)| v)
+            }
+        }
+    }
+
+    #[inline]
     pub fn get_mut(&mut self, key: &ArrayKey) -> Option<&mut Value> {
-        let pos = self.position(key)?;
-        self.entries[pos].as_mut().map(|(_, v)| v)
+        match &mut self.storage {
+            Storage::Packed(items) => match key {
+                ArrayKey::Int(k) => usize::try_from(*k).ok().and_then(|i| items.get_mut(i)),
+                ArrayKey::Bytes(_) => None,
+            },
+            Storage::Mixed { entries, index } => {
+                let pos = Self::mixed_position(entries, index, key)?;
+                entries[pos].as_mut().map(|(_, v)| v)
+            }
+        }
     }
 
     pub fn insert(&mut self, key: ArrayKey, val: Value) -> Option<Value> {
+        if let Storage::Packed(items) = &mut self.storage {
+            if let ArrayKey::Int(k) = key
+                && let Ok(idx) = usize::try_from(k)
+            {
+                if idx < items.len() {
+                    return Some(std::mem::replace(&mut items[idx], val));
+                }
+                if idx == items.len() {
+                    items.push_back(val);
+                    self.len += 1;
+                    if k >= self.next_int_key {
+                        self.next_int_key = k.saturating_add(1);
+                    }
+                    return None;
+                }
+            }
+            self.promote_to_mixed();
+        }
         if let ArrayKey::Int(k) = key
             && k >= self.next_int_key
         {
             self.next_int_key = k.saturating_add(1);
         }
-        if let Some(pos) = self.position(&key) {
-            let slot = self.entries[pos].as_mut().expect("live indexed slot");
+        let Storage::Mixed { entries, index } = &mut self.storage else {
+            unreachable!("promoted to mixed");
+        };
+        if let Some(pos) = Self::mixed_position(entries, index, &key) {
+            let slot = entries[pos].as_mut().expect("live indexed slot");
             return Some(std::mem::replace(&mut slot.1, val));
         }
-        let pos = self.entries.len();
-        let continues_list = matches!(key, ArrayKey::Int(k) if usize::try_from(k) == Ok(pos));
-        if matches!(self.index, KeyIndex::List) && !continues_list {
-            self.index = KeyIndex::Scan;
-        }
-        if matches!(self.index, KeyIndex::Scan) && pos >= SCAN_LIMIT {
-            let live = self.entries.iter().enumerate();
-            self.index = KeyIndex::Hash(
+        let pos = entries.len();
+        if matches!(index, KeyIndex::Scan) && pos >= SCAN_LIMIT {
+            let live = entries.iter().enumerate();
+            *index = KeyIndex::Hash(
                 live.filter_map(|(i, e)| e.as_ref().map(|(k, _)| (k.clone(), i)))
                     .collect(),
             );
         }
-        if let KeyIndex::Hash(index) = &mut self.index {
-            index.insert(key.clone(), pos);
+        if let KeyIndex::Hash(map) = index {
+            map.insert(key.clone(), pos);
         }
-        self.entries.push(Some((key, val)));
+        entries.push(Some((key, val)));
         self.len += 1;
         None
     }
 
     /// Remove the last element. Its key is free for `push` again.
     pub fn pop(&mut self) -> Option<Value> {
-        while matches!(self.entries.last(), Some(None)) {
-            self.entries.pop();
+        match &mut self.storage {
+            Storage::Packed(items) => {
+                let val = items.pop_back()?;
+                self.len -= 1;
+                let k = self.len as i64;
+                if k.checked_add(1) == Some(self.next_int_key) {
+                    self.next_int_key = k;
+                }
+                Some(val)
+            }
+            Storage::Mixed { entries, index } => {
+                while matches!(entries.last(), Some(None)) {
+                    entries.pop();
+                }
+                let (key, val) = entries.pop()??;
+                if let KeyIndex::Hash(map) = index {
+                    map.remove(&key);
+                }
+                self.len -= 1;
+                if let ArrayKey::Int(k) = key
+                    && k.checked_add(1) == Some(self.next_int_key)
+                {
+                    self.next_int_key = k;
+                }
+                Some(val)
+            }
         }
-        let (key, val) = self.entries.pop()??;
-        if let KeyIndex::Hash(index) = &mut self.index {
-            index.remove(&key);
-        }
-        self.len -= 1;
-        if let ArrayKey::Int(k) = key
-            && k.checked_add(1) == Some(self.next_int_key)
-        {
-            self.next_int_key = k;
-        }
-        Some(val)
     }
 
-    fn renumber_and_reindex(&mut self) {
+    fn renumber_and_reindex_mixed(&mut self, empty_next: i64) {
+        let Storage::Mixed { entries, index } = &mut self.storage else {
+            return;
+        };
         let mut next = 0i64;
         let mut list = true;
-        for (i, e) in self.entries.iter_mut().enumerate() {
+        for (i, e) in entries.iter_mut().enumerate() {
             if let Some((k, _)) = e {
                 if matches!(k, ArrayKey::Int(_)) {
                     *k = ArrayKey::Int(next);
@@ -267,20 +522,22 @@ impl PhpArray {
                 }
             }
         }
-        self.next_int_key = next;
-        self.index = if list {
-            KeyIndex::List
-        } else if self.entries.len() <= SCAN_LIMIT {
-            KeyIndex::Scan
+        self.next_int_key = if next == 0 { empty_next } else { next };
+        if list {
+            let packed: VecDeque<Value> = entries.drain(..).flatten().map(|(_, v)| v).collect();
+            self.len = packed.len();
+            self.storage = Storage::Packed(packed);
+        } else if entries.len() <= SCAN_LIMIT {
+            *index = KeyIndex::Scan;
         } else {
-            KeyIndex::Hash(
-                self.entries
+            *index = KeyIndex::Hash(
+                entries
                     .iter()
                     .enumerate()
                     .filter_map(|(i, e)| e.as_ref().map(|(k, _)| (k.clone(), i)))
                     .collect(),
-            )
-        };
+            );
+        }
     }
 
     /// Remove and return the first live element, renumbering integer keys from 0 and resetting the
@@ -289,47 +546,54 @@ impl PhpArray {
         if self.len == 0 {
             return None;
         }
-        let at = self.entries.iter().position(Option::is_some)?;
-        let (_, val) = self.entries[at].take()?;
-        self.len -= 1;
-        self.cursor = 0;
-        if matches!(self.index, KeyIndex::List) && at == 0 && self.len + 1 == self.entries.len() {
-            self.entries.remove(0);
-            for (i, e) in self.entries.iter_mut().enumerate() {
-                if let Some((k, _)) = e {
-                    *k = ArrayKey::Int(i as i64);
-                }
+        match &mut self.storage {
+            Storage::Packed(items) => {
+                let val = items.pop_front()?;
+                self.len -= 1;
+                self.cursor = 0;
+                self.next_int_key = self.len as i64;
+                Some(val)
             }
-            self.next_int_key = self.len as i64;
-        } else {
-            self.entries.retain(Option::is_some);
-            self.renumber_and_reindex();
+            Storage::Mixed { entries, .. } => {
+                let at = entries.iter().position(Option::is_some)?;
+                let (_, val) = entries[at].take()?;
+                self.len -= 1;
+                self.cursor = 0;
+                entries.retain(Option::is_some);
+                self.renumber_and_reindex_mixed(0);
+                Some(val)
+            }
         }
-        Some(val)
     }
 
     /// Prepend `prefix` values in place, renumbering integer keys from 0 and resetting the cursor.
     pub fn unshift(&mut self, prefix: Vec<Value>) {
-        if self.len != self.entries.len() {
-            self.entries.retain(Option::is_some);
-        }
         self.cursor = 0;
-        if !prefix.is_empty() {
-            self.entries.splice(
-                0..0,
-                prefix.into_iter().map(|v| Some((ArrayKey::Int(0), v))),
-            );
-            self.len = self.entries.len();
-        }
-        if matches!(self.index, KeyIndex::List) {
-            for (i, e) in self.entries.iter_mut().enumerate() {
-                if let Some((k, _)) = e {
-                    *k = ArrayKey::Int(i as i64);
+        match &mut self.storage {
+            Storage::Packed(items) => {
+                for v in prefix.into_iter().rev() {
+                    items.push_front(v);
                 }
+                self.len = items.len();
+                self.next_int_key = if self.len == 0 {
+                    i64::MIN
+                } else {
+                    self.len as i64
+                };
             }
-            self.next_int_key = self.len as i64;
-        } else {
-            self.renumber_and_reindex();
+            Storage::Mixed { entries, .. } => {
+                if self.len != entries.len() {
+                    entries.retain(Option::is_some);
+                }
+                if !prefix.is_empty() {
+                    entries.splice(
+                        0..0,
+                        prefix.into_iter().map(|v| Some((ArrayKey::Int(0), v))),
+                    );
+                    self.len = entries.len();
+                }
+                self.renumber_and_reindex_mixed(i64::MIN);
+            }
         }
     }
 
@@ -341,54 +605,91 @@ impl PhpArray {
         end: usize,
         replacement: Vec<Value>,
     ) -> Vec<(ArrayKey, Value)> {
-        if self.len != self.entries.len() {
-            self.entries.retain(Option::is_some);
-        }
-        let removed: Vec<(ArrayKey, Value)> = self
-            .entries
-            .splice(
-                start..end,
-                replacement.into_iter().map(|v| Some((ArrayKey::Int(0), v))),
-            )
-            .flatten()
-            .collect();
-        self.len = self.entries.len();
         self.cursor = 0;
-        if matches!(self.index, KeyIndex::List) {
-            for (i, e) in self.entries.iter_mut().enumerate() {
-                if let Some((k, _)) = e {
-                    *k = ArrayKey::Int(i as i64);
+        match &mut self.storage {
+            Storage::Packed(items) => {
+                if start == 0 && replacement.is_empty() {
+                    let mut removed = Vec::with_capacity(end);
+                    for i in 0..end {
+                        if let Some(v) = items.pop_front() {
+                            removed.push((ArrayKey::Int(i as i64), v));
+                        }
+                    }
+                    self.len = items.len();
+                    self.next_int_key = if self.len == 0 {
+                        i64::MIN
+                    } else {
+                        self.len as i64
+                    };
+                    return removed;
                 }
+                let tail_len = items.len() - end;
+                let mut next = VecDeque::with_capacity(start + replacement.len() + tail_len);
+                for _ in 0..start {
+                    next.push_back(items.pop_front().expect("prefix"));
+                }
+                let mut removed = Vec::with_capacity(end - start);
+                for i in start..end {
+                    removed.push((ArrayKey::Int(i as i64), items.pop_front().expect("removed")));
+                }
+                next.extend(replacement);
+                next.append(items);
+                *items = next;
+                self.len = items.len();
+                self.next_int_key = if self.len == 0 {
+                    i64::MIN
+                } else {
+                    self.len as i64
+                };
+                removed
             }
-            self.next_int_key = self.len as i64;
-        } else {
-            self.renumber_and_reindex();
+            Storage::Mixed { entries, .. } => {
+                if self.len != entries.len() {
+                    entries.retain(Option::is_some);
+                }
+                let removed: Vec<(ArrayKey, Value)> = entries
+                    .splice(
+                        start..end,
+                        replacement.into_iter().map(|v| Some((ArrayKey::Int(0), v))),
+                    )
+                    .flatten()
+                    .collect();
+                self.len = entries.len();
+                self.renumber_and_reindex_mixed(i64::MIN);
+                removed
+            }
         }
-        removed
     }
 
     /// Element the internal pointer is at.
-    pub fn current(&self) -> Option<&(ArrayKey, Value)> {
-        self.entries.get(self.cursor..)?.iter().flatten().next()
-    }
-
-    fn current_position(&self) -> Option<usize> {
-        let rest = self.entries.get(self.cursor..)?;
-        Some(self.cursor + rest.iter().position(Option::is_some)?)
+    pub fn current(&self) -> Option<(ArrayKey, &Value)> {
+        let pos = self.next_live(self.cursor)?;
+        self.entry_at(pos)
     }
 
     /// Move the internal pointer to the next element.
     pub fn advance(&mut self) {
         self.cursor = self
-            .current_position()
-            .map_or(self.entries.len(), |at| at + 1);
+            .next_live(self.cursor)
+            .map_or_else(|| self.slot_len(), |at| at + 1);
     }
 
     /// Move the internal pointer to the previous element, or past the end if there is none.
     pub fn step_back(&mut self) {
-        let before = self.current_position().unwrap_or(0);
-        let previous = self.entries[..before].iter().rposition(Option::is_some);
-        self.cursor = previous.unwrap_or(self.entries.len());
+        let before = self.next_live(self.cursor).unwrap_or(0);
+        self.cursor = match &self.storage {
+            Storage::Packed(items) => {
+                if before > 0 {
+                    before - 1
+                } else {
+                    items.len()
+                }
+            }
+            Storage::Mixed { entries, .. } => entries[..before]
+                .iter()
+                .rposition(Option::is_some)
+                .unwrap_or(entries.len()),
+        };
     }
 
     pub fn rewind(&mut self) {
@@ -397,31 +698,76 @@ impl PhpArray {
 
     /// Move the internal pointer to the last element.
     pub fn wind(&mut self) {
-        self.cursor = self.entries.iter().rposition(Option::is_some).unwrap_or(0);
+        self.cursor = match &self.storage {
+            Storage::Packed(items) => items.len().saturating_sub(1),
+            Storage::Mixed { entries, .. } => {
+                entries.iter().rposition(Option::is_some).unwrap_or(0)
+            }
+        };
     }
 
     /// Whether `push` has a key left to use.
     pub fn can_push(&self) -> bool {
-        self.next_int_key != i64::MAX || self.position(&ArrayKey::Int(i64::MAX)).is_none()
+        self.next_int_key != i64::MAX || self.get(&ArrayKey::Int(i64::MAX)).is_none()
     }
 
     pub fn push(&mut self, val: Value) -> ArrayKey {
-        let key = ArrayKey::Int(match self.next_int_key {
+        let next = match self.next_int_key {
             i64::MIN => 0,
             n => n,
-        });
+        };
+        if let Storage::Packed(items) = &mut self.storage
+            && usize::try_from(next) == Ok(items.len())
+        {
+            items.push_back(val);
+            self.len += 1;
+            self.next_int_key = next.saturating_add(1);
+            return ArrayKey::Int(next);
+        }
+        let key = ArrayKey::Int(next);
         self.insert(key.clone(), val);
         key
     }
 
     pub fn remove(&mut self, key: &ArrayKey) -> Option<Value> {
-        let pos = self.position(key)?;
-        if let KeyIndex::Hash(index) = &mut self.index {
-            index.remove(key);
+        if let Storage::Packed(items) = &self.storage {
+            match key {
+                ArrayKey::Int(k) if usize::try_from(*k).is_ok_and(|i| i < items.len()) => {
+                    self.promote_to_mixed();
+                }
+                _ => return None,
+            }
         }
-        let (_, old) = self.entries[pos].take().expect("live indexed slot");
+        let Storage::Mixed { entries, index } = &mut self.storage else {
+            unreachable!("promoted to mixed");
+        };
+        let pos = Self::mixed_position(entries, index, key)?;
+        if let KeyIndex::Hash(map) = index {
+            map.remove(key);
+        }
+        let (_, old) = entries[pos].take().expect("live indexed slot");
         self.len -= 1;
         Some(old)
+    }
+
+    fn into_values(self, out: &mut Vec<Value>, handles_only: bool) {
+        match self.storage {
+            Storage::Packed(items) => {
+                if handles_only {
+                    out.extend(items.into_iter().filter(Value::is_heap_handle));
+                } else {
+                    out.extend(items);
+                }
+            }
+            Storage::Mixed { entries, .. } => {
+                let iter = entries.into_iter().flatten().map(|(_, v)| v);
+                if handles_only {
+                    out.extend(iter.filter(Value::is_heap_handle));
+                } else {
+                    out.extend(iter);
+                }
+            }
+        }
     }
 }
 
@@ -1019,17 +1365,29 @@ impl Heap {
             return id;
         }
         let mut cloned = self.array(id).clone();
-        self.large_copy |= cloned.entries.len() >= 1024;
-        for (_, v) in cloned.entries.iter_mut().flatten() {
+        self.large_copy |= cloned.slot_len() >= 1024;
+        let retain_one = |heap: &mut Self, v: &mut Value| {
             if let Value::Ref(rid) = *v
-                && self.refs[rid.index as usize].refcount <= 1
+                && heap.refs[rid.index as usize].refcount <= 1
             {
-                let inner = self.ref_val(rid).clone();
-                self.retain_value(&inner);
+                let inner = heap.ref_val(rid).clone();
+                heap.retain_value(&inner);
                 *v = inner;
-                continue;
+                return;
             }
-            self.retain_value(v);
+            heap.retain_value(v);
+        };
+        match &mut cloned.storage {
+            Storage::Packed(items) => {
+                for v in items.iter_mut() {
+                    retain_one(self, v);
+                }
+            }
+            Storage::Mixed { entries, .. } => {
+                for (_, v) in entries.iter_mut().flatten() {
+                    retain_one(self, v);
+                }
+            }
         }
         self.release_array(id);
         self.alloc_array(cloned)
@@ -1361,15 +1719,7 @@ impl Heap {
                     id.index,
                     id.generation,
                 ) {
-                    push_reversed(work, |out| {
-                        out.extend(
-                            arr.entries
-                                .into_iter()
-                                .flatten()
-                                .map(|(_, v)| v)
-                                .filter(Value::is_heap_handle),
-                        );
-                    });
+                    push_reversed(work, |out| arr.into_values(out, true));
                 }
             }
             Value::Ref(id) => {
@@ -1486,7 +1836,7 @@ impl Heap {
                             .get(id.index as usize)
                             .and_then(|s| s.value.as_ref())
                     {
-                        for (_, ev) in arr.raw_entries().iter().flatten() {
+                        for ev in arr.iter_values() {
                             worklist.push(ev.clone());
                         }
                     }
@@ -1588,14 +1938,7 @@ impl Heap {
     fn push_externally_owned(&self, roots: &[Value], out: &mut Vec<Value>) {
         let mut edges: Vec<Value> = Vec::new();
         for arr in self.arrays.iter().filter_map(|s| s.value.as_ref()) {
-            edges.extend(
-                arr.raw_entries()
-                    .iter()
-                    .flatten()
-                    .map(|(_, v)| v)
-                    .filter(|v| v.is_heap_handle())
-                    .cloned(),
-            );
+            edges.extend(arr.iter_values().filter(|v| v.is_heap_handle()).cloned());
         }
         edges.extend(self.refs.iter().filter_map(|s| s.value.clone()));
         for c in self.closures.iter().filter_map(|s| s.value.as_ref()) {
@@ -1694,7 +2037,7 @@ impl Heap {
         }
         for idx in final_garbage.dead_arrays {
             if let Some(arr) = take_dead(&mut self.arrays, &mut self.free_arrays, idx) {
-                children.extend(arr.entries.into_iter().flatten().map(|(_, v)| v));
+                arr.into_values(&mut children, false);
                 collected += 1;
             }
         }

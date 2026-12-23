@@ -248,3 +248,38 @@ echo strlen($s), ":", $s[0], ":", $copy[0], "\n";
         start.elapsed()
     );
 }
+
+#[test]
+fn packed_list_shift_is_linear_and_matches_php_next_key_rules() {
+    let code = br#"<?php
+$a = [10, 20, 30]; unset($a[1]); $a[] = 40; echo implode(",", array_keys($a)), "|";
+$b = [10, 20, 30]; array_pop($b); $b[] = 40; echo implode(",", array_keys($b)), "|";
+$c = [10, 20, 30]; unset($c[2]); $c[] = 40; echo implode(",", array_keys($c)), "|";
+$d = [10, 20, 30]; array_shift($d); array_pop($d); $d[] = 40; echo implode(",", array_keys($d)), "|";
+$e = [10, 20, 30]; unset($e[0]); array_pop($e); $e[] = 40; echo implode(",", array_keys($e)), "|";
+$f = []; array_unshift($f); $f[-5] = "x"; $f[] = "y"; echo implode(",", array_keys($f)), "|";
+$g = [1]; array_splice($g, 0, 1); $g[-5] = "x"; $g[] = "y"; echo implode(",", array_keys($g)), "|";
+$h = [1]; array_shift($h); $h[-5] = "x"; $h[] = "y"; echo implode(",", array_keys($h)), "\n";
+
+// Draining a 16,000-element packed list with array_shift() must be O(n), not O(n^2).
+$q = range(0, 15999);
+$sum = 0;
+while ($q) {
+    $sum += array_shift($q);
+}
+echo $sum, "\n";
+"#;
+    let src = source_from_bytes("packed_list.php", code.to_vec());
+    let mut host = BufferHost::default();
+    let start = std::time::Instant::now();
+    execute_source(&src, &mut host, ExecutionBudget::default()).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&host.stdout),
+        "0,2,3|0,1,2|0,1,3|0,1|1,2|-5,-4|-5,-4|-5,0\n127992000\n"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(3),
+        "draining 16,000 elements with array_shift took {:?} (expected O(1) shift)",
+        start.elapsed()
+    );
+}

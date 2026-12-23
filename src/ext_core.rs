@@ -70,8 +70,7 @@ fn extreme(vm: &mut Vm, c: &mut Call, want: Ordering) -> NativeResult {
             );
             return Err(c.throw(vm, b"TypeError", msg));
         };
-        let entries = vm.heap.array(*id).raw_entries();
-        entries.iter().flatten().map(|(_, v)| v.clone()).collect()
+        vm.heap.array(*id).iter_values().cloned().collect()
     };
     let mut values = values.iter();
     let Some(mut best) = values.next() else {

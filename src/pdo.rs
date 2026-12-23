@@ -483,12 +483,12 @@ impl Vm {
                 .heap
                 .deref_value(&frames.last().unwrap().regs[opts.reg.0 as usize])
         {
-            for (k, v) in self.heap.array(aid).raw_entries().iter().flatten() {
+            for (k, v) in self.heap.array(aid).iter() {
                 let ArrayKey::Int(attr) = k else {
                     continue;
                 };
                 let val = self.heap.deref_value(v);
-                if let Err((class, msg)) = set_conn_attribute(&mut conn, *attr, val, &self.heap) {
+                if let Err((class, msg)) = set_conn_attribute(&mut conn, attr, val, &self.heap) {
                     let msg = format!("PDO::__construct(): {msg}");
                     return BuiltinOutcome::Throw(self.alloc_exc(class, msg, unit_id, line));
                 }
@@ -844,16 +844,16 @@ impl Vm {
                         // Parameters passed here replace all earlier bindings.
                         let mut positional = HashMap::new();
                         let mut named = HashMap::new();
-                        for (k, v) in self.heap.array(aid).raw_entries().iter().flatten() {
+                        for (k, v) in self.heap.array(aid).iter() {
                             let bound = BoundParam::Value(DbValue::from_php(v, &self.heap));
                             match k {
                                 ArrayKey::Bytes(b) => {
-                                    let s = String::from_utf8_lossy(b);
+                                    let s = String::from_utf8_lossy(&b);
                                     named.insert(s.strip_prefix(':').unwrap_or(&s).into(), bound);
                                 }
                                 ArrayKey::Int(n) => {
                                     // An out-of-range key becomes an extra bind, reported below.
-                                    let idx = usize::try_from(*n).map_or(usize::MAX, |n| n + 1);
+                                    let idx = usize::try_from(n).map_or(usize::MAX, |n| n + 1);
                                     positional.insert(idx, bound);
                                 }
                             }

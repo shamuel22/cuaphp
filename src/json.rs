@@ -202,15 +202,13 @@ impl<S: Source> Encoder<'_, S> {
         };
         let (name, value) = match &mut level.items {
             Items::Array(id) => {
-                let entries = self.source.heap().array(*id).raw_entries();
-                let rest = entries.get(level.next..).unwrap_or_default();
-                let Some(skip) = rest.iter().position(Option::is_some) else {
+                let arr = self.source.heap().array(*id);
+                let Some(idx) = arr.next_live(level.next) else {
                     return Ok(None);
                 };
-                level.next += skip + 1;
-                let Some((k, v)) = rest[skip].clone() else {
-                    return Ok(None);
-                };
+                level.next = idx + 1;
+                let (k, v) = arr.entry_at(idx).expect("live entry");
+                let v = v.clone();
                 let name = (!level.list).then(|| match k {
                     ArrayKey::Int(n) => n.to_string().into_bytes(),
                     ArrayKey::Bytes(b) => b.to_vec(),
@@ -593,8 +591,8 @@ impl Source for Script<'_, '_, '_> {
         if let Some(storage) = self.vm.array_object_storage(oid) {
             let entries: Vec<_> = match storage {
                 Value::Array(id) => {
-                    let entries = self.vm.heap.array(id).raw_entries().iter().flatten();
-                    entries.cloned().collect()
+                    let entries = self.vm.heap.array(id).iter_cloned();
+                    entries.collect()
                 }
                 _ => Vec::new(),
             };
@@ -633,8 +631,11 @@ impl Source for Script<'_, '_, '_> {
 }
 
 pub fn array_is_list(arr: &PhpArray) -> bool {
-    let mut entries = arr.raw_entries().iter().flatten().enumerate();
-    entries.all(|(expected, (k, _))| *k == ArrayKey::Int(expected as i64))
+    if arr.is_packed_list() {
+        return true;
+    }
+    let mut entries = arr.iter().enumerate();
+    entries.all(|(expected, (k, _))| k == ArrayKey::Int(expected as i64))
 }
 
 // --- Decoding ---
@@ -672,7 +673,7 @@ fn decode(
     for node in nodes {
         let children: Vec<Value> = match node {
             Node::List(arr) | Node::Map(arr, _) => {
-                let entries = arr.raw_entries().iter().flatten();
+                let entries = arr.iter();
                 entries.map(|(_, v)| v.clone()).collect()
             }
             Node::Object(object, _) => object.props.into_values().collect(),

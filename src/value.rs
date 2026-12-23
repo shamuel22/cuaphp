@@ -462,11 +462,7 @@ impl Value {
                 if arr_a.len() != arr_b.len() {
                     return false;
                 }
-                let mut pairs = arr_a
-                    .raw_entries()
-                    .iter()
-                    .flatten()
-                    .zip(arr_b.raw_entries().iter().flatten());
+                let mut pairs = arr_a.iter().zip(arr_b.iter());
                 heap.compare_nested(arr_a.len(), || {
                     pairs.all(|((ka, va), (kb, vb))| ka == kb && va.php_identical(vb, heap))
                 })
@@ -532,10 +528,8 @@ impl Value {
                 }
                 heap.compare_nested(arr_a.len(), || {
                     arr_a
-                        .raw_entries()
                         .iter()
-                        .flatten()
-                        .all(|(ka, va)| arr_b.get(ka).is_some_and(|vb| va.php_eq(vb, heap)))
+                        .all(|(ka, va)| arr_b.get(&ka).is_some_and(|vb| va.php_eq(vb, heap)))
                 })
                 .unwrap_or(false)
             }
@@ -622,9 +616,9 @@ impl Value {
                     other => return Some(other),
                 }
                 heap.compare_nested(arr_a.len(), || {
-                    for (k, va) in arr_a.raw_entries().iter().flatten() {
+                    for (k, va) in arr_a.iter() {
                         // Arrays with different keys are uncomparable.
-                        let ord = va.php_cmp(arr_b.get(k)?, heap)?;
+                        let ord = va.php_cmp(arr_b.get(&k)?, heap)?;
                         if ord != Ordering::Equal {
                             return Some(ord);
                         }

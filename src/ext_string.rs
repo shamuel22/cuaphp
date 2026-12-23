@@ -139,7 +139,7 @@ fn texts(vm: &mut Vm, c: &mut Call, i: usize) -> Result<Vec<Vec<u8>>, Fail> {
     let Value::Array(id) = c.args[i] else {
         return Ok(vec![c.bytes(i).to_vec()]);
     };
-    let entries = vm.heap.array(id).raw_entries().iter().flatten();
+    let entries = vm.heap.array(id).iter();
     let items: Vec<Value> = entries.map(|(_, v)| v.clone()).collect();
     items.iter().map(|v| element(vm, c, v)).collect()
 }
@@ -205,8 +205,8 @@ fn replace(vm: &mut Vm, c: &mut Call, fold: bool) -> NativeResult {
         Ok(text)
     };
     let result = if let Value::Array(id) = c.args[2] {
-        let entries = vm.heap.array(id).raw_entries().iter().flatten();
-        let entries: Vec<_> = entries.cloned().collect();
+        let entries = vm.heap.array(id).iter_cloned();
+        let entries: Vec<_> = entries.collect();
         let mut out = PhpArray::new();
         for (key, v) in entries {
             let text = element(vm, c, &v)?;
@@ -344,8 +344,8 @@ fn strtr(vm: &mut Vm, c: &mut Call) -> NativeResult {
         let msg = "strtr(): Argument #2 ($from) must be of type string, array given";
         return Err(c.throw(vm, b"TypeError", msg));
     }
-    let live = vm.heap.array(id).raw_entries().iter().flatten();
-    let pairs: Vec<_> = live.cloned().collect();
+    let live = vm.heap.array(id).iter_cloned();
+    let pairs: Vec<_> = live.collect();
     let mut map = std::collections::HashMap::new();
     let (mut shortest, mut longest) = (usize::MAX, 0);
     for (k, v) in pairs {
@@ -467,7 +467,7 @@ fn substr_count(vm: &mut Vm, c: &mut Call) -> NativeResult {
 fn substr_replace(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let list = |vm: &Vm, v: Option<&Value>| match v {
         Some(Value::Array(id)) => {
-            let live = vm.heap.array(*id).raw_entries().iter().flatten();
+            let live = vm.heap.array(*id).iter();
             Some(live.map(|(_, v)| v.clone()).collect::<Vec<_>>())
         }
         _ => None,
@@ -516,8 +516,8 @@ fn substr_replace(vm: &mut Vm, c: &mut Call) -> NativeResult {
         let text = c.bytes(0).to_vec();
         return Ok(string(one(vm, c, text, 0)?));
     };
-    let live = vm.heap.array(id).raw_entries().iter().flatten();
-    let items: Vec<_> = live.cloned().collect();
+    let live = vm.heap.array(id).iter_cloned();
+    let items: Vec<_> = live.collect();
     let mut out = PhpArray::new();
     for (n, (k, v)) in items.into_iter().enumerate() {
         let text = element(vm, c, &v)?;
@@ -854,7 +854,7 @@ fn strip_tags(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let mut allowed = Vec::new();
     match c.args.get(1).cloned() {
         Some(Value::Array(id)) => {
-            let live = vm.heap.array(id).raw_entries().iter().flatten();
+            let live = vm.heap.array(id).iter();
             let items: Vec<Value> = live.map(|(_, v)| v.clone()).collect();
             for v in &items {
                 allowed.push(b'<');
@@ -1649,26 +1649,12 @@ fn http_build_query(vm: &mut Vm, c: &mut Call) -> NativeResult {
         q: &mut Query,
     ) -> Result<(), Fail> {
         let entries: Vec<_> = match v {
-            Value::Array(id) => vm
-                .heap
-                .array(id)
-                .raw_entries()
-                .iter()
-                .flatten()
-                .cloned()
-                .collect(),
+            Value::Array(id) => vm.heap.array(id).iter_cloned().collect(),
             Value::Object(_) => {
                 let object = vm.heap.clone_deref(&v);
                 let props = c.invoke(vm, &string("get_object_vars"), vec![object])?;
                 let list = match props {
-                    Value::Array(id) => vm
-                        .heap
-                        .array(id)
-                        .raw_entries()
-                        .iter()
-                        .flatten()
-                        .cloned()
-                        .collect(),
+                    Value::Array(id) => vm.heap.array(id).iter_cloned().collect(),
                     _ => Vec::new(),
                 };
                 let result = list

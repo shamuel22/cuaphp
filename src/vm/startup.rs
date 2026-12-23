@@ -1002,7 +1002,7 @@ impl Vm {
         }
         fn convert_array(vm: &Vm, from: &PhpArray, to: &mut crate::heap::Heap) -> PhpArray {
             let mut out = PhpArray::new();
-            for (k, v) in from.raw_entries().iter().flatten() {
+            for (k, v) in from.iter() {
                 let v = convert(vm, v, to);
                 out.insert(k.clone(), v);
             }

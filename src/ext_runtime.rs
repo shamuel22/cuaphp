@@ -471,9 +471,7 @@ fn setlocale(vm: &mut Vm, c: &mut Call) -> NativeResult {
             Value::Array(id) => wanted.extend(
                 vm.heap
                     .array(*id)
-                    .raw_entries()
                     .iter()
-                    .flatten()
                     .map(|(_, v)| v.to_echo_bytes(&vm.heap)),
             ),
             v => wanted.push(v.to_echo_bytes(&vm.heap)),
@@ -559,7 +557,7 @@ fn getopt(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let short = c.bytes(0).to_vec();
     let long: Vec<Vec<u8>> = match c.args.get(1) {
         Some(Value::Array(id)) => {
-            let live = vm.heap.array(*id).raw_entries().iter().flatten();
+            let live = vm.heap.array(*id).iter();
             live.map(|(_, v)| v.to_echo_bytes(&vm.heap)).collect()
         }
         _ => Vec::new(),

@@ -391,7 +391,7 @@ impl Vm {
                 continue;
             };
             let items = self.heap.array(id).clone();
-            for (k, v) in items.raw_entries().iter().flatten() {
+            for (k, v) in items.iter() {
                 let name = match k {
                     ArrayKey::Bytes(b) => Some(b.to_vec()),
                     ArrayKey::Int(_) => None,
@@ -559,7 +559,7 @@ impl Vm {
         let Value::Array(id) = self.heap.deref_value(trace) else {
             return Vec::new();
         };
-        let entries = self.heap.array(*id).raw_entries().iter().flatten();
+        let entries = self.heap.array(*id).iter();
         let mut lines = Vec::new();
         for (_, entry) in entries {
             let Value::Array(id) = self.heap.deref_value(entry) else {
@@ -583,19 +583,12 @@ impl Vm {
             }
             line.push(b'(');
             if let Some(Value::Array(args)) = get(b"args") {
-                for (i, (k, v)) in self
-                    .heap
-                    .array(*args)
-                    .raw_entries()
-                    .iter()
-                    .flatten()
-                    .enumerate()
-                {
+                for (i, (k, v)) in self.heap.array(*args).iter().enumerate() {
                     if i > 0 {
                         line.extend_from_slice(b", ");
                     }
                     if let ArrayKey::Bytes(name) = k {
-                        line.extend_from_slice(name);
+                        line.extend_from_slice(&name);
                         line.extend_from_slice(b": ");
                     }
                     line.extend(self.trace_arg(v));
@@ -905,7 +898,7 @@ fn passed_args(vm: &Vm, frame: &CallFrame) -> Vec<Value> {
         let v = &frame.regs[p.slot.0 as usize];
         match vm.heap.deref_value(v) {
             Value::Array(id) if p.variadic => {
-                let items = vm.heap.array(*id).raw_entries().iter().flatten();
+                let items = vm.heap.array(*id).iter();
                 out.extend(items.map(|(_, v)| v.clone()));
             }
             Value::Undefined => out.push(Value::Null),

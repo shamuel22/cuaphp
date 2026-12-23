@@ -150,10 +150,8 @@ impl Dumper<'_> {
                 if let Some(Value::Array(id)) = self.debug_info.get(oid) {
                     return heap
                         .array(*id)
-                        .raw_entries()
                         .iter()
-                        .flatten()
-                        .map(|(k, v)| debug_info_view(k, v.clone()))
+                        .map(|(k, v)| debug_info_view(&k, v.clone()))
                         .collect();
                 }
                 let obj = heap.object(*oid);
@@ -289,13 +287,13 @@ impl Dumper<'_> {
                 let vm = self.vm;
                 let arr = vm.heap.array(*id);
                 self.text(format!("{amp}array({}) {{\n", arr.len()))?;
-                for (k, v) in arr.raw_entries().iter().flatten() {
+                for (k, v) in arr.iter() {
                     self.pad(indent + 2)?;
                     match k {
                         ArrayKey::Int(n) => self.text(format!("[{n}]=>\n"))?,
                         ArrayKey::Bytes(b) => {
                             self.put(b"[\"")?;
-                            self.put(b)?;
+                            self.put(&b)?;
                             self.put(b"\"]=>\n")?;
                         }
                     }
@@ -386,10 +384,10 @@ impl Dumper<'_> {
                 self.pad(indent)?;
                 self.put(b"(\n")?;
                 let vm = self.vm;
-                for (k, v) in vm.heap.array(*id).raw_entries().iter().flatten() {
+                for (k, v) in vm.heap.array(*id).iter() {
                     self.pad(indent + 4)?;
                     self.put(b"[")?;
-                    self.put(&key_bytes(k))?;
+                    self.put(&key_bytes(&k))?;
                     self.put(b"] => ")?;
                     self.print_r(v, indent + 8)?;
                     self.put(b"\n")?;
@@ -490,11 +488,11 @@ impl Dumper<'_> {
                 }
                 self.put(b"array (\n")?;
                 let vm = self.vm;
-                for (k, v) in vm.heap.array(*id).raw_entries().iter().flatten() {
+                for (k, v) in vm.heap.array(*id).iter() {
                     self.pad(level + 1)?;
                     match k {
                         ArrayKey::Int(n) => self.text(n.to_string())?,
-                        ArrayKey::Bytes(b) => self.put(&export_string(b))?,
+                        ArrayKey::Bytes(b) => self.put(&export_string(&b))?,
                     }
                     self.put(b" => ")?;
                     self.var_export(v, level + 2)?;
@@ -653,7 +651,7 @@ fn collect_debug_info(
     while let Some(v) = work.pop() {
         match vm.heap.deref_value(&v).clone() {
             Value::Array(id) if seen.insert((0, id.index)) => {
-                let items = vm.heap.array(id).raw_entries().iter().flatten();
+                let items = vm.heap.array(id).iter();
                 work.extend(items.map(|(_, v)| v.clone()).filter(Value::is_heap_handle));
             }
             Value::Object(oid) if seen.insert((1, oid.index)) => {

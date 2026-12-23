@@ -217,9 +217,9 @@ fn session_start(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let mut read_and_close = false;
     if let Some(Value::Array(id)) = c.args.first() {
         let options = vm.heap.array(*id).clone();
-        for (key, value) in options.raw_entries().iter().flatten() {
+        for (key, value) in options.iter() {
             let ArrayKey::Bytes(key) = key else { continue };
-            let key = String::from_utf8_lossy(key).into_owned();
+            let key = String::from_utf8_lossy(&key).into_owned();
             let value = vm.heap.deref_value(value).clone();
             if !matches!(value, Value::Bytes(_) | Value::Int(_) | Value::Bool(_)) {
                 let given = given_type_name(&value, &vm.heap);
@@ -381,7 +381,7 @@ fn load(vm: &mut Vm, c: &mut Call) -> Result<bool, Fail> {
             return Ok(false);
         };
         content = vm.heap.array(id).clone();
-        for (_, v) in content.raw_entries().iter().flatten() {
+        for (_, v) in content.iter() {
             vm.heap.retain_value(v);
         }
         vm.heap.release_array(id);
@@ -396,7 +396,7 @@ fn save(vm: &mut Vm, c: &mut Call) -> Result<(), Fail> {
     let Some(content) = vm.read_superglobal_array(b"_SESSION").cloned() else {
         return Ok(());
     };
-    for (_, v) in content.raw_entries().iter().flatten() {
+    for (_, v) in content.iter() {
         vm.heap.retain_value(v);
     }
     let content = array_value(vm, content);
@@ -636,9 +636,9 @@ fn set_cookie_params(vm: &mut Vm, c: &mut Call) -> NativeResult {
             return Err(c.value_error(vm, 1, "path", rule));
         }
         let options = vm.heap.array(*id).clone();
-        for (key, value) in options.raw_entries().iter().flatten() {
+        for (key, value) in options.iter() {
             let key = match key {
-                ArrayKey::Bytes(k) => String::from_utf8_lossy(k).into_owned(),
+                ArrayKey::Bytes(k) => String::from_utf8_lossy(&k).into_owned(),
                 ArrayKey::Int(_) => {
                     let rule = "Argument #1 ($lifetime_or_options) cannot contain numeric keys";
                     c.warn(vm, rule);
@@ -681,7 +681,7 @@ fn session_encode(vm: &mut Vm, c: &mut Call) -> NativeResult {
     }
     let content = vm.read_superglobal_array(b"_SESSION").cloned();
     let mut out = Vec::new();
-    for (key, value) in content.unwrap_or_default().raw_entries().iter().flatten() {
+    for (key, value) in content.unwrap_or_default().iter() {
         let key = match key {
             ArrayKey::Bytes(k) => k,
             ArrayKey::Int(n) => {
@@ -690,7 +690,7 @@ fn session_encode(vm: &mut Vm, c: &mut Call) -> NativeResult {
             }
         };
         if key.contains(&b'|') {
-            let key = String::from_utf8_lossy(key);
+            let key = String::from_utf8_lossy(&key);
             let msg = format!("Failed to write session data. Data contains invalid key \"{key}\"");
             c.warn(vm, msg);
             return Ok(Value::Bool(false));
@@ -698,7 +698,7 @@ fn session_encode(vm: &mut Vm, c: &mut Call) -> NativeResult {
         let value = vm.heap.deref_value(value).clone();
         vm.heap.retain_value(&value);
         if let Value::Bytes(text) = c.invoke(vm, &string("serialize"), vec![value])? {
-            out.extend_from_slice(key);
+            out.extend_from_slice(&key);
             out.push(b'|');
             out.extend_from_slice(&text);
         }
@@ -721,7 +721,7 @@ fn session_decode(vm: &mut Vm, c: &mut Call) -> NativeResult {
         .read_superglobal_array(b"_SESSION")
         .cloned()
         .unwrap_or_default();
-    for (_, v) in content.raw_entries().iter().flatten() {
+    for (_, v) in content.iter() {
         vm.heap.retain_value(v);
     }
     let mut at = 0;
@@ -729,7 +729,7 @@ fn session_decode(vm: &mut Vm, c: &mut Call) -> NativeResult {
         let bar = data[at..].iter().position(|b| *b == b'|').map(|i| at + i);
         let Some((bar, end)) = bar.and_then(|b| Some((b, value_end(&data, b + 1)?))) else {
             vm.set_superglobal_array(b"_SESSION", PhpArray::new());
-            for (_, v) in content.raw_entries().iter().flatten() {
+            for (_, v) in content.iter() {
                 vm.heap.release_value(v);
             }
             c.warn(

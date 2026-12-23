@@ -454,14 +454,7 @@ impl Vm {
             );
             return Err(self.raise_error(frames, b"TypeError", msg));
         };
-        let entries: Vec<_> = self
-            .heap
-            .array(id)
-            .raw_entries()
-            .iter()
-            .flatten()
-            .cloned()
-            .collect();
+        let entries: Vec<_> = self.heap.array(id).iter_cloned().collect();
         let target = self.read_deref(frames, obj);
         let outer = self.cloning.take();
         if let Value::Object(oid) = target {
@@ -1297,8 +1290,13 @@ impl Vm {
     ) -> Res<()> {
         match *target {
             ForeachTarget::Array { array_id, .. } => {
-                for pos in 0..self.heap.array(array_id).raw_entries().len() {
-                    let Some((k, v)) = self.heap.array(array_id).entry_at(pos).cloned() else {
+                for pos in 0..self.heap.array(array_id).slot_len() {
+                    let Some((k, v)) = self
+                        .heap
+                        .array(array_id)
+                        .entry_at(pos)
+                        .map(|(k, v)| (k, v.clone()))
+                    else {
                         continue;
                     };
                     let v = self.heap.clone_deref(&v);

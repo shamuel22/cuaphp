@@ -54,7 +54,7 @@ fn listed(vm: &mut Vm, c: &mut Call, at: usize) -> Result<Vec<u8>, Fail> {
     let Value::Array(id) = c.args[at + 1] else {
         return Ok(Vec::new());
     };
-    let live = vm.heap.array(id).raw_entries().iter().flatten();
+    let live = vm.heap.array(id).iter();
     let args: Vec<Value> = live.map(|(_, v)| v.clone()).collect();
     format(vm, c, at, &args, -1)
 }

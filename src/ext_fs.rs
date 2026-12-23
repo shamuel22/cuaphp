@@ -330,7 +330,7 @@ fn file_put_contents(vm: &mut Vm, c: &mut Call) -> NativeResult {
         Value::Array(id) => {
             let arr = vm.heap.array(*id);
             let mut all = Vec::new();
-            for (_, v) in arr.raw_entries().iter().flatten() {
+            for (_, v) in arr.iter() {
                 all.extend_from_slice(&v.to_echo_bytes(&vm.heap));
             }
             all

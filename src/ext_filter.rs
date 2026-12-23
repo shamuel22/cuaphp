@@ -171,8 +171,8 @@ fn filter_var_array(vm: &mut Vm, c: &mut Call) -> NativeResult {
         return Ok(Value::Null);
     };
     let entries = |vm: &Vm, id| -> Vec<(ArrayKey, Value)> {
-        let entries = vm.heap.array(id).raw_entries().iter().flatten();
-        entries.cloned().collect()
+        let entries = vm.heap.array(id).iter_cloned();
+        entries.collect()
     };
     let specs = match c.args.get(1) {
         Some(Value::Array(id)) => entries(vm, *id),
@@ -257,8 +257,8 @@ fn elements(
     vm.after_wait(c.frames)?;
     path.push(id);
     let entries: Vec<_> = {
-        let entries = vm.heap.array(id).raw_entries().iter().flatten();
-        entries.cloned().collect()
+        let entries = vm.heap.array(id).iter_cloned();
+        entries.collect()
     };
     let mut out = PhpArray::new();
     for (key, value) in entries {

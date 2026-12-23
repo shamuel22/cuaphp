@@ -490,14 +490,19 @@ impl Vm {
                 if mlower == b"newinstanceargs" {
                     let list = spec.args.first().map(|a| self.read_deref(frames, a.reg));
                     if let Some(Value::Array(aid)) = list {
-                        for (key, v) in self.heap.array(aid).raw_entries().to_vec().iter().flatten()
-                        {
+                        let pairs: Vec<(ArrayKey, Value)> = self
+                            .heap
+                            .array(aid)
+                            .iter()
+                            .map(|(k, v)| (k, v.clone()))
+                            .collect();
+                        for (key, v) in pairs {
                             // String keys name parameters.
                             let name = match key {
-                                ArrayKey::Bytes(name) => Some(name.to_vec()),
+                                ArrayKey::Bytes(name) => Some(name.into_vec()),
                                 ArrayKey::Int(_) => None,
                             };
-                            args.push((name, self.heap.clone_deref(v)));
+                            args.push((name, self.heap.clone_deref(&v)));
                         }
                     }
                     if let Some(list) = list {
@@ -605,9 +610,7 @@ impl Vm {
                             let entries: Vec<Value> = self
                                 .heap
                                 .array(aid)
-                                .raw_entries()
                                 .iter()
-                                .flatten()
                                 .map(|(_, v)| v.clone())
                                 .collect();
                             for ev in entries {
@@ -886,7 +889,7 @@ impl Vm {
             b"getname" => Ok(BuiltinOutcome::Value(Value::Bytes(aname))),
             b"getarguments" => {
                 let copy = self.heap.array(args_arr).clone();
-                for (_, v) in copy.raw_entries().iter().flatten() {
+                for (_, v) in copy.iter() {
                     self.heap.retain_value(v);
                 }
                 Ok(BuiltinOutcome::Value(Value::Array(
@@ -907,7 +910,7 @@ impl Vm {
                 }
                 let entries = self.heap.array(args_arr).clone();
                 let mut vals = Vec::with_capacity(entries.len());
-                for (key, v) in entries.raw_entries().iter().flatten() {
+                for (key, v) in entries.iter() {
                     let name = match key {
                         ArrayKey::Bytes(name) => Some(name.to_vec()),
                         ArrayKey::Int(_) => None,
@@ -1309,7 +1312,7 @@ impl Vm {
                             .to_string(),
                     ));
                 }
-                for (k, v) in self.heap.array(*aid).raw_entries().iter().flatten() {
+                for (k, v) in self.heap.array(*aid).iter() {
                     let ArrayKey::Bytes(key) = k else {
                         return Err(value_error("option array cannot have numeric keys".into()));
                     };
@@ -1325,7 +1328,7 @@ impl Vm {
                         _ => {
                             return Err(value_error(format!(
                                 "option \"{}\" is invalid",
-                                String::from_utf8_lossy(key)
+                                String::from_utf8_lossy(&key)
                             )));
                         }
                     }

@@ -735,7 +735,7 @@ fn populate_superglobals(vm: &mut Vm, req: Request, env: &RequestEnv, script: &P
     let post = parse_query_string(form, max_vars, vm.heap_mut());
     let mut request = parse_query_string(&req.query, max_vars, vm.heap_mut());
     let form_again = parse_query_string(form, max_vars, vm.heap_mut());
-    for (k, v) in form_again.raw_entries().iter().flatten() {
+    for (k, v) in form_again.iter() {
         if let Some(old) = request.insert(k.clone(), v.clone()) {
             vm.heap_mut().release_value(&old);
         }

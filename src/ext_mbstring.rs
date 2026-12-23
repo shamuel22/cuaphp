@@ -490,7 +490,7 @@ fn encoding(vm: &mut Vm, c: &Call, i: usize, param: &str) -> Result<Encoding, Fa
 fn encoding_list(vm: &mut Vm, c: &mut Call, i: usize, param: &str) -> Result<Vec<Encoding>, Fail> {
     let names: Vec<Vec<u8>> = match &c.args[i] {
         Value::Array(id) => {
-            let entries = vm.heap.array(*id).raw_entries().iter().flatten();
+            let entries = vm.heap.array(*id).iter();
             let values: Vec<_> = entries.map(|(_, v)| v.clone()).collect();
             let mut names = Vec::with_capacity(values.len());
             for v in &values {
@@ -1166,8 +1166,8 @@ fn check_encoding(vm: &mut Vm, c: &mut Call) -> NativeResult {
         match vm.heap.deref_value(&v) {
             Value::Bytes(b) if !valid(b) => return Ok(Value::Bool(false)),
             Value::Array(id) if seen.insert(*id) => {
-                for (k, v) in vm.heap.array(*id).raw_entries().iter().flatten() {
-                    if matches!(k, ArrayKey::Bytes(b) if !valid(b)) {
+                for (k, v) in vm.heap.array(*id).iter() {
+                    if matches!(&k, ArrayKey::Bytes(b) if !valid(b)) {
                         return Ok(Value::Bool(false));
                     }
                     todo.push(v.clone());
@@ -1256,8 +1256,8 @@ fn convert_value(
             vm.after_wait(c.frames)?;
             path.push(id);
             let entries: Vec<_> = {
-                let entries = vm.heap.array(id).raw_entries().iter().flatten();
-                entries.cloned().collect()
+                let entries = vm.heap.array(id).iter_cloned();
+                entries.collect()
             };
             let mut out = PhpArray::new();
             for (key, v) in entries {

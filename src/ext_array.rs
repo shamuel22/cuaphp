@@ -120,8 +120,11 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
 
 /// The live entries of an array, without counts of their own.
 pub(crate) fn entries(vm: &Vm, id: ArrayId) -> Vec<Entry> {
-    let live = vm.heap.array(id).raw_entries().iter().flatten();
-    live.cloned().collect()
+    vm.heap
+        .array(id)
+        .iter()
+        .map(|(k, v)| (k, v.clone()))
+        .collect()
 }
 
 fn array_arg(c: &Call, i: usize) -> Option<ArrayId> {
@@ -1377,8 +1380,8 @@ fn walk_array(
         return Err(c.throw(vm, b"Error", "Recursion detected"));
     }
     let mut pos = 0;
-    while pos < vm.heap.array(id).raw_entries().len() {
-        let Some((key, _)) = vm.heap.array(id).entry_at(pos) else {
+    while pos < vm.heap.array(id).slot_len() {
+        let Some(key) = vm.heap.array(id).key_at(pos) else {
             pos += 1;
             continue;
         };
@@ -1468,9 +1471,9 @@ fn shuffle(vm: &mut Vm, c: &mut Call) -> NativeResult {
 
 fn edge(vm: &mut Vm, c: &mut Call, last: bool, key: bool) -> NativeResult {
     let id = array_arg(c, 0).expect("declared as array");
-    let mut live = vm.heap.array(id).raw_entries().iter().flatten();
+    let mut live = vm.heap.array(id).iter();
     let entry = if last { live.next_back() } else { live.next() };
-    let Some((k, v)) = entry.cloned() else {
+    let Some((k, v)) = entry.map(|(k, v)| (k, v.clone())) else {
         return Ok(Value::Null);
     };
     Ok(if key {
@@ -1490,8 +1493,8 @@ fn cursor_value(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let Some(id) = array_arg(c, 0) else {
         return object_cursor(vm, c);
     };
-    match vm.heap.array(id).current().cloned() {
-        Some((_, v)) => Ok(vm.heap.clone_deref(&v)),
+    match vm.heap.array(id).current().map(|(_, v)| v.clone()) {
+        Some(v) => Ok(vm.heap.clone_deref(&v)),
         None => Ok(Value::Bool(false)),
     }
 }
@@ -1508,14 +1511,7 @@ fn object_cursor(vm: &mut Vm, c: &mut Call) -> NativeResult {
     };
     let props = vm.property_references(c.frames, oid);
     let first = match props {
-        Value::Array(id) => vm
-            .heap
-            .array(id)
-            .raw_entries()
-            .iter()
-            .flatten()
-            .next()
-            .cloned(),
+        Value::Array(id) => vm.heap.array(id).iter().next().map(|(k, v)| (k, v.clone())),
         _ => None,
     };
     let v = first.map_or(Value::Bool(false), |(_, v)| vm.heap.clone_deref(&v));
@@ -1554,8 +1550,8 @@ fn move_cursor(vm: &mut Vm, c: &mut Call, how: Move) -> NativeResult {
         Move::First => arr.rewind(),
         Move::Last => arr.wind(),
     }
-    match vm.heap.array(id).current().cloned() {
-        Some((_, v)) => Ok(vm.heap.clone_deref(&v)),
+    match vm.heap.array(id).current().map(|(_, v)| v.clone()) {
+        Some(v) => Ok(vm.heap.clone_deref(&v)),
         None => Ok(Value::Bool(false)),
     }
 }
@@ -1652,8 +1648,8 @@ fn extract_all(
     by_ref: bool,
 ) -> NativeResult {
     let mut count = 0;
-    for pos in 0..vm.heap.array(id).raw_entries().len() {
-        let Some((key, v)) = vm.heap.array(id).entry_at(pos).cloned() else {
+    for pos in 0..vm.heap.array(id).slot_len() {
+        let Some((key, v)) = vm.heap.array(id).entry_at(pos).map(|(k, v)| (k, v.clone())) else {
             continue;
         };
         let plain = match &key {
@@ -2018,8 +2014,8 @@ fn array_slice(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let id = array_arg(c, 0).expect("declared as array");
     let length = c.given(2).then(|| c.int(2, 0));
     let (start, end) = part(vm.heap.array(id).len(), c.int(1, 0), length);
-    let live = vm.heap.array(id).raw_entries().iter().flatten();
-    let items: Vec<Entry> = live.skip(start).take(end - start).cloned().collect();
+    let live = vm.heap.array(id).iter_cloned();
+    let items: Vec<Entry> = live.skip(start).take(end - start).collect();
     let mut out = PhpArray::new();
     if c.boolean(3, false) {
         for (k, v) in items {
@@ -2065,7 +2061,7 @@ fn search(vm: &mut Vm, c: &mut Call) -> Result<Option<ArrayKey>, Fail> {
         return Ok(None);
     };
     let needle = vm.heap.deref_value(&c.args[0]);
-    let mut entries = vm.heap.array(id).raw_entries().iter().flatten();
+    let mut entries = vm.heap.array(id).iter();
     let found = entries.find(|(_, v)| match strict {
         true => needle.php_identical(v, &vm.heap),
         false => needle.php_eq(v, &vm.heap),

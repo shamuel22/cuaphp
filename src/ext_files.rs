@@ -501,7 +501,7 @@ fn pathinfo(vm: &mut Vm, c: &mut Call) -> NativeResult {
     if flags == 15 {
         return Ok(array_value(vm, out));
     }
-    let first = out.raw_entries().iter().flatten().next();
+    let first = out.iter().next();
     Ok(first.map_or_else(|| string(""), |(_, v)| v.clone()))
 }
 
@@ -565,7 +565,7 @@ fn fputcsv(vm: &mut Vm, c: &mut Call) -> NativeResult {
         return Ok(Value::Bool(false));
     };
     let fields: Vec<Value> = {
-        let live = vm.heap.array(id).raw_entries().iter().flatten();
+        let live = vm.heap.array(id).iter();
         live.map(|(_, v)| v.clone()).collect()
     };
     let mut line = Vec::new();

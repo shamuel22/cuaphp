@@ -222,8 +222,8 @@ impl Vm {
             Value::Object(oid) => return Value::Object(oid),
             Value::Closure(_) | Value::Generator(_) => return v,
             Value::Array(id) => {
-                let live = self.heap.array(id).raw_entries().iter().flatten();
-                let entries: Vec<(ArrayKey, Value)> = live.cloned().collect();
+                let live = self.heap.array(id).iter_cloned();
+                let entries: Vec<(ArrayKey, Value)> = live.collect();
                 for (k, v) in entries {
                     let name = match k {
                         ArrayKey::Int(n) => n.to_string().into_bytes(),

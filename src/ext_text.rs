@@ -88,8 +88,8 @@ impl Vm {
                     .map_or(Value::Null, |a| self.read_deref(frames, a.reg));
                 let mut vals = Vec::new();
                 if let Value::Array(aid) = arr_v {
-                    let live = self.heap.array(aid).raw_entries().iter().flatten();
-                    let entries: Vec<_> = live.cloned().collect();
+                    let live = self.heap.array(aid).iter_cloned();
+                    let entries: Vec<_> = live.collect();
                     for (key, v) in entries {
                         let name = match key {
                             ArrayKey::Bytes(name) => Some(name.into_vec()),

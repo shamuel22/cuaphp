@@ -2315,10 +2315,10 @@ impl Vm {
                             frames.last_mut().unwrap().pc = end_target as usize;
                         }
                         Some((array_id, idx)) => {
-                            let (key, slot_val) = self
+                            let slot_val = self
                                 .heap
                                 .array(array_id)
-                                .entry_at(idx)
+                                .val_at(idx)
                                 .expect("live entry")
                                 .clone();
                             // Bind the value first: assigning the key may run arbitrary writes
@@ -2332,6 +2332,8 @@ impl Vm {
                                 self.assign_var_slot(frames, val_slot, val);
                             }
                             if let Some(ks) = key_slot {
+                                let key =
+                                    self.heap.array(array_id).key_at(idx).expect("live entry");
                                 self.assign_var_slot(frames, ks, key.to_value());
                             }
                         }
@@ -5446,15 +5448,9 @@ impl Vm {
         };
         {
             let left = self.heap.array(l);
-            for (k, v) in self.heap.array(r).raw_entries().iter().flatten() {
-                if left.get(k).is_none() {
+            for (k, _) in self.heap.array(r).iter() {
+                if left.get(&k).is_none() {
                     needed = needed.saturating_add(crate::budget::ELEMENT);
-                    if let ArrayKey::Bytes(kb) = k {
-                        needed = needed.saturating_add(kb.len());
-                    }
-                    if let Value::Bytes(vb) = self.heap.deref_value(v) {
-                        needed = needed.saturating_add(vb.len());
-                    }
                 }
             }
         }
@@ -5464,11 +5460,8 @@ impl Vm {
             let left = self.heap.array(l);
             self.heap
                 .array(r)
-                .raw_entries()
-                .iter()
-                .flatten()
+                .iter_cloned()
                 .filter(|(k, _)| left.get(k).is_none())
-                .cloned()
                 .collect()
         };
         if missing.is_empty() {
@@ -5715,15 +5708,9 @@ impl Vm {
             }
             ForeachTarget::Generator { .. } | ForeachTarget::UserIterator { .. } => return None,
         };
-        let entries = self.heap.array(array_id).raw_entries();
-        while *pos < entries.len() && entries[*pos].is_none() {
-            *pos += 1;
-        }
-        let idx = *pos;
-        (idx < entries.len()).then(|| {
-            *pos += 1;
-            (array_id, idx)
-        })
+        let idx = self.heap.array(array_id).next_live(*pos)?;
+        *pos = idx + 1;
+        Some((array_id, idx))
     }
 
     /// Read the file named by an `include`-family statement.
@@ -6475,22 +6462,21 @@ impl Vm {
     }
 
     pub(crate) fn ensure_array_pos_ref(&mut self, array_id: ArrayId, pos: usize) -> RefId {
-        if let Some((_, Value::Ref(rid))) = self.heap.array(array_id).entry_at(pos) {
+        if let Some(Value::Ref(rid)) = self.heap.array(array_id).val_at(pos) {
             return *rid;
         }
         let existing = self
             .heap
             .array(array_id)
-            .entry_at(pos)
+            .val_at(pos)
             .expect("live entry")
-            .1
             .clone();
         let rid = self.heap.alloc_ref(existing);
-        self.heap
+        *self
+            .heap
             .array_mut(array_id)
-            .entry_mut_at(pos)
-            .expect("live entry")
-            .1 = Value::Ref(rid);
+            .val_mut_at(pos)
+            .expect("live entry") = Value::Ref(rid);
         rid
     }
 

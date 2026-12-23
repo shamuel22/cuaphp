@@ -152,10 +152,10 @@ fn collect_superglobal_entries(vm: &Vm, name: &[u8]) -> Vec<(String, String)> {
     };
     let arr = vm.heap.array(*aid);
     let mut rows = Vec::with_capacity(arr.len());
-    for (k, v) in arr.raw_entries().iter().flatten() {
+    for (k, v) in arr.iter() {
         let key_str = match k {
             ArrayKey::Int(n) => n.to_string(),
-            ArrayKey::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+            ArrayKey::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
         };
         rows.push((key_str, format_value_preview(v, &vm.heap)));
     }

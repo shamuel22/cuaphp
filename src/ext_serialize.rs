@@ -109,8 +109,8 @@ fn write(vm: &mut Vm, c: &mut Call, w: &mut Writer, v: &Value, depth: usize) -> 
         Value::Bytes(b) => write_text(&mut w.out, b),
         Value::Resource(_) => w.out.extend_from_slice(b"i:0;"),
         Value::Array(id) => {
-            let live = vm.heap.array(*id).raw_entries().iter().flatten();
-            let items: Vec<_> = live.cloned().collect();
+            let live = vm.heap.array(*id).iter_cloned();
+            let items: Vec<_> = live.collect();
             w.out.extend(format!("a:{}:{{", items.len()).into_bytes());
             write_items(vm, c, w, &items, depth)?;
         }
@@ -174,14 +174,14 @@ fn write_object(
                 let msg = format!("{shown}::__serialize() must return an array");
                 return Err(c.throw(vm, b"TypeError", msg));
             };
-            let live = vm.heap.array(id).raw_entries().iter().flatten();
-            let items: Vec<_> = live.cloned().collect();
+            let live = vm.heap.array(id).iter_cloned();
+            let items: Vec<_> = live.collect();
             write_head(&mut w.out, &class, items.len());
             return write_items(vm, c, w, &items, depth);
         }
     }
     let props = vm.mangled_properties(oid);
-    let mut items: Vec<_> = props.raw_entries().iter().flatten().cloned().collect();
+    let mut items: Vec<_> = props.iter_cloned().collect();
     w.held.extend(items.iter().map(|(_, v)| v.clone()));
     // The copy above does not show which values are references.
     let object = vm.heap.object(oid).clone();
@@ -208,11 +208,11 @@ fn write_object(
             w.out.extend_from_slice(b"N;");
             return Ok(());
         };
-        let live = vm.heap.array(id).raw_entries().iter().flatten();
+        let live = vm.heap.array(id).iter();
         let names: Vec<_> = live.map(|(_, v)| v.to_echo_bytes(&vm.heap)).collect();
         // Properties may have changed in `__sleep()`.
         let props = vm.mangled_properties(oid);
-        items = props.raw_entries().iter().flatten().cloned().collect();
+        items = props.iter_cloned().collect();
         w.held.extend(items.iter().map(|(_, v)| v.clone()));
         let own = [b"\0", &class[..], b"\0"].concat();
         let mut chosen = Vec::new();
@@ -391,7 +391,7 @@ fn unserialize(vm: &mut Vm, c: &mut Call) -> NativeResult {
         if let Some(v) = options.get(&ArrayKey::bytes(b"allowed_classes".to_vec())) {
             allowed = match vm.heap.deref_value(v) {
                 Value::Array(id) => {
-                    let live = vm.heap.array(*id).raw_entries().iter().flatten();
+                    let live = vm.heap.array(*id).iter();
                     Some(
                         live.map(|(_, v)| v.to_echo_bytes(&vm.heap).to_ascii_lowercase())
                             .collect(),
