@@ -99,6 +99,7 @@ pub(crate) struct Meter {
     wall_deadline: Option<Instant>,
     cpu_deadline: Option<Duration>,
     mem_ceiling: Option<isize>,
+    hard_ceiling: Option<isize>,
     /// Work of built-in functions since the last check.
     work: usize,
     pub(crate) hit: Option<LimitKind>,
@@ -115,6 +116,7 @@ impl Meter {
             wall_deadline: None,
             cpu_deadline: None,
             mem_ceiling: None,
+            hard_ceiling: None,
             work: 0,
             hit: None,
         };
@@ -142,9 +144,11 @@ impl Meter {
                 .saturating_add(isize::try_from(bytes).unwrap_or(isize::MAX))
         };
         self.mem_ceiling = limit.map(above_base);
-        phpx_os::set_thread_memory_ceiling(
-            limit.map(|l| above_base(l.saturating_mul(4).saturating_add(HARD_MEMORY_SLACK))),
-        );
+        let live_floor = phpx_os::thread_live_bytes().saturating_add(HARD_MEMORY_SLACK as isize);
+        self.hard_ceiling = limit.map(|l| {
+            above_base(l.saturating_mul(4).saturating_add(HARD_MEMORY_SLACK)).max(live_floor)
+        });
+        phpx_os::set_thread_memory_ceiling(self.hard_ceiling);
     }
 
     /// `set_time_limit()` restarts the CPU timer from zero. The run ends after `total` anyway.
@@ -177,6 +181,18 @@ impl Meter {
                 .saturating_add(isize::try_from(extra).unwrap_or(isize::MAX))
                 > max
         })
+    }
+
+    /// Whether allocating `extra` bytes would approach the allocator's hard abort ceiling.
+    pub(crate) fn would_hit_hard_ceiling(&self, extra: usize) -> bool {
+        let Some(hard) = self.hard_ceiling else {
+            return false;
+        };
+        let margin = (HARD_MEMORY_SLACK / 2) as isize;
+        phpx_os::thread_live_bytes()
+            .saturating_add(isize::try_from(extra).unwrap_or(isize::MAX))
+            .saturating_add(margin)
+            > hard
     }
 
     pub(crate) fn wall_deadline(&self) -> Option<Instant> {

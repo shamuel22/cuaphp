@@ -1284,10 +1284,7 @@ fn open_backend(
         return Ok(PdoBackend::Sqlite(conn));
     }
     let Some(rest) = dsn.strip_prefix("pgsql:") else {
-        return Err(DbError::new(
-            "IM002",
-            format!("could not find driver for DSN '{dsn}'"),
-        ));
+        return Err(DbError::new("IM002", "could not find driver".to_string()));
     };
     let mut host = "127.0.0.1".to_string();
     let mut port = 5432u16;

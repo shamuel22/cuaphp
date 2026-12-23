@@ -745,3 +745,207 @@ fn a_snapshot_keeps_the_time_limit_of_its_bootstrap_file() {
         assert!(started.elapsed() < Duration::from_secs(15), "{options:?}");
     }
 }
+
+/// A3: formatting a chain of exceptions that share a long message must fail with the normal
+/// memory-limit error instead of aborting the worker process.
+#[test]
+fn exception_chain_to_string_respects_memory_limit() {
+    let normal = run(r#"
+        $a = new RuntimeException('inner');
+        $b = new LogicException('outer', 0, $a);
+        $text = (string)$b;
+        echo str_contains($text, 'RuntimeException: inner')
+            && str_contains($text, "\n\nNext LogicException: outer")
+            ? 'ok' : $text;"#);
+    assert_eq!(normal, "ok");
+
+    let build_chain = r#"
+        $msg = str_repeat('A', 1024 * 1024);
+        $pre = ''; $suf = '';
+        for ($i = 0; $i < 150; $i++) {
+            if ($i === 0) {
+                $pre .= 'O:9:"Exception":2:{s:10:"' . "\0*\0message" . '";s:' . strlen($msg) . ':"' . $msg . '";s:19:"' . "\0Exception\0previous" . '";';
+            } else {
+                $pre .= 'O:9:"Exception":2:{s:10:"' . "\0*\0message" . '";R:2;s:19:"' . "\0Exception\0previous" . '";';
+            }
+            $suf .= '}';
+        }
+        $e = unserialize($pre . 'N;' . $suf);
+    "#;
+    let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+        .args(["-d", "memory_limit=16M", "-r"])
+        .arg(format!("{build_chain} echo strlen((string)$e);"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(255), "{:?}", out.status);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Allowed memory size"), "{stderr}");
+
+    let uncaught = Command::new(env!("CARGO_BIN_EXE_phpx"))
+        .args(["-d", "memory_limit=16M", "-r"])
+        .arg(format!("{build_chain} throw $e;"))
+        .output()
+        .unwrap();
+    assert_eq!(uncaught.status.code(), Some(255), "{:?}", uncaught.status);
+    let err = String::from_utf8_lossy(&uncaught.stderr);
+    assert!(err.contains("Uncaught Exception"), "{err}");
+}
+
+/// A4: copying large strings across variables, arrays, calls, properties, CoW separation, or
+/// cloning — and trying to lower `memory_limit` below live usage — must not abort the worker.
+#[test]
+fn large_copies_and_lowering_memory_limit_do_not_abort() {
+    let lower = Command::new(env!("CARGO_BIN_EXE_phpx"))
+        .args(["-d", "memory_limit=128M", "-r"])
+        .arg(
+            r#"
+            $a = str_repeat('x', 90 * 1024 * 1024);
+            $r1 = ini_set('memory_limit', '1M');
+            echo json_encode([$r1, ini_get('memory_limit')]), ' ';
+            $b = str_repeat('y', 1024);
+            echo strlen($b);
+        "#,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        lower.status.success(),
+        "{:?} {}",
+        lower.status,
+        String::from_utf8_lossy(&lower.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&lower.stdout),
+        r#"[false,"128M"] 1024"#
+    );
+    let warn = String::from_utf8_lossy(&lower.stderr);
+    assert!(
+        warn.contains("Failed to set memory limit to 1048576 bytes"),
+        "{warn}"
+    );
+
+    let restore = Command::new(env!("CARGO_BIN_EXE_phpx"))
+        .args(["-d", "memory_limit=16M", "-r"])
+        .arg(
+            r#"
+            ini_set('memory_limit', '128M');
+            $a = str_repeat('x', 40 * 1024 * 1024);
+            ini_restore('memory_limit');
+            echo ini_get('memory_limit');
+        "#,
+        )
+        .output()
+        .unwrap();
+    assert!(
+        restore.status.success(),
+        "{:?} {}",
+        restore.status,
+        String::from_utf8_lossy(&restore.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&restore.stdout), "128M");
+    let rwarn = String::from_utf8_lossy(&restore.stderr);
+    assert!(
+        rwarn.contains("Failed to set memory limit to 16777216 bytes"),
+        "{rwarn}"
+    );
+
+    for (label, limit, code) in [
+        (
+            "var copies",
+            "16M",
+            "$s = str_repeat('x', 12*1024*1024); $a=$s; $b=$s; $c=$s; $d=$s; $e=$s; $f=$s; $g=$s; $h=$s;",
+        ),
+        (
+            "array literal copies",
+            "32M",
+            "$s = str_repeat('x', 24*1024*1024); $a = [$s,$s,$s,$s,$s,$s,$s,$s];",
+        ),
+        (
+            "call arg copies",
+            "32M",
+            "function f($a,$b,$c,$d,$e,$f,$g,$h) { return strlen($a); } $s = str_repeat('x', 24*1024*1024); f($s,$s,$s,$s,$s,$s,$s,$s);",
+        ),
+        (
+            "property copies",
+            "32M",
+            "$s = str_repeat('x', 24*1024*1024); $o = new stdClass(); $o->a=$s; $o->b=$s; $o->c=$s; $o->d=$s; $o->e=$s; $o->f=$s;",
+        ),
+        (
+            "cow array separation",
+            "32M",
+            "$s = str_repeat('x', 24*1024*1024); $a = [$s]; $b=$a; $b[]=1; $c=$a; $c[]=2; $d=$a; $d[]=3; $e=$a; $e[]=4;",
+        ),
+        (
+            "clone object with large string",
+            "32M",
+            "$o = new stdClass(); $o->s = str_repeat('x', 24*1024*1024); $a = [clone $o, clone $o, clone $o, clone $o, clone $o, clone $o];",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+            .args(["-d", &format!("memory_limit={limit}"), "-r", code])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(255), "{label}: {:?}", out.status);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("Allowed memory size"), "{label}: {stderr}");
+    }
+}
+
+/// A6: unknown PDO driver errors must not echo the DSN (which may carry a password).
+#[test]
+fn unknown_pdo_driver_error_does_not_leak_dsn() {
+    let out = run(r#"
+        try {
+            new PDO('nosuchdriver:host=127.0.0.1;password=SUPERSECRET_TOKEN');
+        } catch (PDOException $e) {
+            echo $e->getMessage();
+        }"#);
+    assert_eq!(out, "could not find driver");
+    assert!(!out.contains("SUPERSECRET_TOKEN"));
+}
+
+/// A7: `isset()` and `unset()` with NUL-prefixed property names must never touch mangled private
+/// or readonly properties of a parent class.
+#[test]
+fn nul_prefixed_property_names_cannot_reach_parent_privates() {
+    let out = run(r#"
+        class Base {
+            private string $sec = 'top';
+            private readonly string $ro;
+            public function __construct() { $this->ro = 'fixed'; }
+            public function values(): array { return [$this->sec, $this->ro]; }
+        }
+        class Sub extends Base {}
+        $s = new Sub();
+        $k1 = "\0Base\0sec";
+        $k2 = "\0Base\0ro";
+        $res = [isset($s->$k1), empty($s->$k1), isset($s->$k2), empty($s->$k2)];
+        foreach ([$k1, $k2] as $k) {
+            try {
+                unset($s->$k);
+                $res[] = 'unset-allowed';
+            } catch (Error $e) {
+                $res[] = $e->getMessage();
+            }
+        }
+        $res[] = $s->values();
+
+        class BaseMagic {
+            private string $sec = 'kept';
+            public array $calls = [];
+            public function __isset(string $n): bool { $this->calls[] = ['isset', bin2hex($n)]; return false; }
+            public function __unset(string $n): void { $this->calls[] = ['unset', bin2hex($n)]; }
+            public function secret(): string { return $this->sec; }
+        }
+        class SubMagic extends BaseMagic {}
+        $m = new SubMagic();
+        $km = "\0BaseMagic\0sec";
+        $res[] = isset($m->$km);
+        unset($m->$km);
+        $res[] = $m->calls;
+        $res[] = $m->secret();
+        echo json_encode($res);
+    "#);
+    let expected = r#"[false,true,false,true,"Cannot access property starting with \"\\0\"","Cannot access property starting with \"\\0\"",["top","fixed"],false,[["isset","00426173654d6167696300736563"],["unset","00426173654d6167696300736563"]],"kept"]"#;
+    assert_eq!(out, expected);
+}

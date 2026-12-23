@@ -1312,7 +1312,7 @@ fn walk(vm: &mut Vm, c: &mut Call, deep: bool) -> NativeResult {
     let f = c.args[1].clone();
     let extra = c.has(2).then(|| c.args[2].clone());
     let id = match c.args[0] {
-        Value::Array(_) => c.own_array(vm, 0),
+        Value::Array(_) => c.own_array(vm, 0)?,
         // Properties are walked as a copy with references to them.
         Value::Object(oid) => match vm.property_references(c.frames, oid) {
             Value::Array(id) => id,
@@ -1511,7 +1511,7 @@ fn move_cursor(vm: &mut Vm, c: &mut Call, how: Move) -> NativeResult {
     if array_arg(c, 0).is_none() {
         return object_cursor(vm, c);
     }
-    let id = c.own_array(vm, 0);
+    let id = c.own_array(vm, 0)?;
     let arr = vm.heap.array_mut(id);
     match how {
         Move::Next => arr.advance(),
@@ -1597,7 +1597,7 @@ fn extract(vm: &mut Vm, c: &mut Call) -> NativeResult {
         return Err(c.value_error(vm, 2, "prefix", "must be a valid identifier"));
     }
     let id = if by_ref {
-        c.own_array(vm, 0)
+        c.own_array(vm, 0)?
     } else {
         array_arg(c, 0).expect("declared as array")
     };
@@ -1998,7 +1998,7 @@ fn array_slice(vm: &mut Vm, c: &mut Call) -> NativeResult {
 }
 
 fn array_pop(vm: &mut Vm, c: &mut Call) -> NativeResult {
-    let id = c.own_array(vm, 0);
+    let id = c.own_array(vm, 0)?;
     let popped = vm.heap.array_mut(id).pop();
     vm.heap.array_mut(id).rewind();
     let Some(raw) = popped else {
@@ -2010,8 +2010,8 @@ fn array_pop(vm: &mut Vm, c: &mut Call) -> NativeResult {
 }
 
 fn array_push(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let id = c.own_array(vm, 0)?;
     let values: Vec<Value> = c.args.drain(1..).collect();
-    let id = c.own_array(vm, 0);
     for v in values {
         if !vm.heap.array(id).can_push() {
             vm.heap.release_value(&v);

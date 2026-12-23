@@ -417,6 +417,7 @@ Zend/tests/bug80194.phpt
 Zend/tests/bug80255.phpt
 Zend/tests/bug80404.phpt
 Zend/tests/bug80781.phpt
+Zend/tests/bug81070.phpt
 Zend/tests/bug81104.phpt
 Zend/tests/bug81159.phpt
 Zend/tests/bug81626.phpt
@@ -1520,6 +1521,7 @@ Zend/tests/magic_methods/bug48248.phpt
 Zend/tests/magic_methods/bug48533.phpt
 Zend/tests/magic_methods/bug51822.phpt
 Zend/tests/magic_methods/bug52361.phpt
+Zend/tests/magic_methods/bug52484.phpt
 Zend/tests/magic_methods/bug52879.phpt
 Zend/tests/magic_methods/bug53826.phpt
 Zend/tests/magic_methods/bug54372.phpt
@@ -1826,6 +1828,7 @@ Zend/tests/offsets/null_offset_no_uaf.phpt
 Zend/tests/offsets/null_offset_unset_via_error_handler.phpt
 Zend/tests/offsets/object_container_offset_behaviour.phpt
 Zend/tests/offsets/string_offset_read_warning_frees_string.phpt
+Zend/tests/oom_SplFixedArray___unserialize.phpt
 Zend/tests/oom_SplFixedArray_fromArray_001.phpt
 Zend/tests/oom_SplFixedArray_fromArray_002.phpt
 Zend/tests/oom_array_fill_001.phpt
@@ -1858,6 +1861,8 @@ Zend/tests/oom_range_004.phpt
 Zend/tests/oom_soft_limit_exceeded.phpt
 Zend/tests/oom_soft_limit_exceeded_fcall.phpt
 Zend/tests/oom_str_repeat.phpt
+Zend/tests/oom_unserialize_006.phpt
+Zend/tests/oom_unserialize_007.phpt
 Zend/tests/oom_unserialize_013.phpt
 Zend/tests/oom_unserialize_015.phpt
 Zend/tests/optimizer/nan_warning_switch.phpt
@@ -3240,6 +3245,7 @@ ext/json/tests/json_decode_basic.phpt
 ext/json/tests/json_decode_error.phpt
 ext/json/tests/json_decode_exceptions.phpt
 ext/json/tests/json_decode_invalid_utf8.phpt
+ext/json/tests/json_decode_oom_utf8_substitute.phpt
 ext/json/tests/json_encode_basic.phpt
 ext/json/tests/json_encode_basic_utf8.phpt
 ext/json/tests/json_encode_exceptions.phpt
@@ -6247,6 +6253,7 @@ ext/standard/tests/strings/wordwrap.phpt
 ext/standard/tests/strings/wordwrap_basic.phpt
 ext/standard/tests/strings/wordwrap_memory_limit_002.phpt
 ext/standard/tests/strings/wordwrap_memory_limit_003.phpt
+ext/standard/tests/strings/wordwrap_memory_limit_004.phpt
 ext/standard/tests/strings/wordwrap_trailing_break.phpt
 ext/standard/tests/strings/wordwrap_variation5.phpt
 ext/standard/tests/time/001.phpt

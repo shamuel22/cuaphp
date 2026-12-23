@@ -1597,11 +1597,19 @@ impl Vm {
                     fallback,
                 } => {
                     let name = unit_bytes(&unit, name);
+                    let const_bytes = self
+                        .constants
+                        .get(name)
+                        .or_else(|| fallback.and_then(|f| self.constants.get(unit_bytes(&unit, f))))
+                        .map_or(0, |v| self.value_copy_bytes(v));
+                    if const_bytes >= 4096 {
+                        self.reserve_memory(frames, const_bytes)?;
+                    }
                     let found = self
                         .constant(name)
                         .or_else(|| fallback.and_then(|f| self.constant(unit_bytes(&unit, f))));
                     let val = match found {
-                        Some(v) => v.clone(),
+                        Some(v) => v,
                         None => match name.to_ascii_lowercase().as_slice() {
                             b"true" => Value::Bool(true),
                             b"false" => Value::Bool(false),
@@ -1617,11 +1625,15 @@ impl Vm {
                     self.write_temp(frames, dst, val);
                 }
                 Instruction::Move { dst, src } => {
-                    let val = self.read_deref(frames, src);
+                    let val = self.checked_read_deref(frames, src)?;
                     self.write_temp(frames, dst, val);
                 }
                 Instruction::AssignVar { dst, slot, src } => {
-                    let val = self.read_deref(frames, src);
+                    let val = self.checked_read_deref(frames, src)?;
+                    if let Err(diag) = self.reserve_copy(frames, &val) {
+                        self.heap.release_value(&val);
+                        return Err(diag);
+                    }
                     self.heap.retain_value(&val);
                     self.assign_var_slot(frames, slot, val.clone());
                     self.write_temp(frames, dst, val);
@@ -1687,7 +1699,7 @@ impl Vm {
                         self.emit_warning(host, msg, unit_id, line);
                         self.write_temp(frames, dst, Value::Null);
                     } else {
-                        let val = self.read_deref(frames, slot);
+                        let val = self.checked_read_deref(frames, slot)?;
                         self.write_temp(frames, dst, val);
                     }
                 }
@@ -2078,7 +2090,7 @@ impl Vm {
                         let all = self.visible_variables(&frames[..1]);
                         Value::Array(self.heap.alloc_array(all))
                     } else {
-                        match self.find_var(&frames[..scopes], name) {
+                        match self.checked_find_var(&frames[..scopes], name)? {
                             Value::Undefined => {
                                 if !quiet {
                                     let var = String::from_utf8_lossy(name);
@@ -2315,7 +2327,7 @@ impl Vm {
                         self.write_temp(frames, dst, Value::Int(n));
                         continue;
                     }
-                    if let Some(union) = self.array_union(frames, lhs, rhs) {
+                    if let Some(union) = self.array_union(frames, lhs, rhs)? {
                         self.write_temp(frames, dst, union);
                         continue;
                     }
@@ -2486,9 +2498,9 @@ impl Vm {
                     self.write_temp(frames, dst, Value::Int(ord));
                 }
                 Instruction::Concat { dst, lhs, rhs } => {
-                    let l = self.read_deref(frames, lhs);
+                    let l = self.checked_read_deref(frames, lhs)?;
                     let mut out = self.stringify(frames, l, host)?;
-                    let r = self.read_deref(frames, rhs);
+                    let r = self.checked_read_deref(frames, rhs)?;
                     let r = self.stringify(frames, r, host)?;
                     self.reserve_memory(frames, out.len() + r.len())?;
                     out.extend_from_slice(&r);
@@ -2946,8 +2958,13 @@ impl Vm {
                             self.heap.retain_ref(rid);
                             captures.push(Value::Ref(rid));
                         } else {
-                            let val = self.read_deref(frames, b.src_slot);
-                            captures.push(val);
+                            match self.checked_read_deref(frames, b.src_slot) {
+                                Ok(val) => captures.push(val),
+                                Err(diag) => {
+                                    self.release_all(captures);
+                                    return Err(diag);
+                                }
+                            }
                         }
                     }
                     let target = &unit.functions[target_fn.0 as usize];
@@ -3027,10 +3044,19 @@ impl Vm {
                         return Err(self.error(frames, msg));
                     }
                     let y_val = match val {
-                        Some(r) => self.read_deref(frames, r),
+                        Some(r) => self.checked_read_deref(frames, r)?,
                         None => Value::Null,
                     };
-                    let y_key = key.map(|r| self.read_deref(frames, r));
+                    let y_key = match key {
+                        Some(r) => match self.checked_read_deref(frames, r) {
+                            Ok(k) => Some(k),
+                            Err(diag) => {
+                                self.heap.release_value(&y_val);
+                                return Err(diag);
+                            }
+                        },
+                        None => None,
+                    };
                     // Pop the active generator frame and save its exact state back to Heap!
                     let suppress_extra = self.suppress_depth;
                     let mut frame = self.pop_frame(frames).expect("active generator frame");
@@ -3135,7 +3161,7 @@ impl Vm {
                 }
                 Instruction::Return { src } => {
                     let raw_ret = match src {
-                        Some(r) => self.read_deref(frames, r),
+                        Some(r) => self.checked_read_deref(frames, r)?,
                         None => Value::Null,
                     };
                     let hint = chunk.return_type.as_ref().filter(|_| !chunk.is_generator);
@@ -5194,15 +5220,40 @@ impl Vm {
     // --- Operators needing VM services ---
 
     /// `$a + $b` on two arrays: left operand's entries win, right operand's new keys are appended.
-    fn array_union(&mut self, frames: &[CallFrame], lhs: Reg, rhs: Reg) -> Option<Value> {
+    fn array_union(
+        &mut self,
+        frames: &[CallFrame],
+        lhs: Reg,
+        rhs: Reg,
+    ) -> Result<Option<Value>, Diagnostic> {
         let regs = &frames.last().unwrap().regs;
         let (Value::Array(l), Value::Array(r)) = (
             self.heap.deref_value(&regs[lhs.0 as usize]),
             self.heap.deref_value(&regs[rhs.0 as usize]),
         ) else {
-            return None;
+            return Ok(None);
         };
         let (l, r) = (*l, *r);
+        let mut needed = if self.heap.array_refcount(l) > 1 {
+            self.array_copy_bytes(l)
+        } else {
+            0
+        };
+        {
+            let left = self.heap.array(l);
+            for (k, v) in self.heap.array(r).raw_entries().iter().flatten() {
+                if left.get(k).is_none() {
+                    needed = needed.saturating_add(crate::budget::ELEMENT);
+                    if let ArrayKey::Bytes(kb) = k {
+                        needed = needed.saturating_add(kb.len());
+                    }
+                    if let Value::Bytes(vb) = self.heap.deref_value(v) {
+                        needed = needed.saturating_add(vb.len());
+                    }
+                }
+            }
+        }
+        self.reserve_memory(frames, needed)?;
         self.heap.retain_array(l);
         let missing: Vec<(ArrayKey, Value)> = {
             let left = self.heap.array(l);
@@ -5216,14 +5267,14 @@ impl Vm {
                 .collect()
         };
         if missing.is_empty() {
-            return Some(Value::Array(l));
+            return Ok(Some(Value::Array(l)));
         }
         let out = self.heap.separate_array(l);
         for (k, v) in missing {
             let v = self.heap.clone_deref(&v);
             self.heap.array_mut(out).insert(k, v);
         }
-        Some(Value::Array(out))
+        Ok(Some(Value::Array(out)))
     }
 
     fn unsupported_operands(
@@ -5867,6 +5918,126 @@ impl Vm {
         Ok(())
     }
 
+    /// Like [`Self::find_var`], checking `memory_limit` before cloning a large string.
+    pub(crate) fn checked_find_var(
+        &mut self,
+        frames: &[CallFrame],
+        name: &[u8],
+    ) -> Result<Value, Diagnostic> {
+        if let Some(&cell) = self.superglobals.get(name) {
+            self.note_request_data();
+            let bytes = self.value_copy_bytes(&Value::Ref(cell));
+            if bytes >= 4096 {
+                self.reserve_memory(frames, bytes)?;
+            }
+            return Ok(self.heap.clone_deref(&Value::Ref(cell)));
+        }
+        if name == b"this" {
+            let this = self.current_this_object(frames);
+            return Ok(match this {
+                Some(oid) => {
+                    self.heap.retain_object(oid);
+                    Value::Object(oid)
+                }
+                None => Value::Undefined,
+            });
+        }
+        let f = &frames[self.scope_of(frames, name)];
+        let bytes = match self.var_slot(f.func_ref, name) {
+            Some(r) => self.value_copy_bytes(&f.regs[r.0 as usize]),
+            None => match f.extra_vars.get(name) {
+                Some(cell) => self.value_copy_bytes(&Value::Ref(cell)),
+                None => return Ok(Value::Undefined),
+            },
+        };
+        if bytes >= 4096 {
+            self.reserve_memory(frames, bytes)?;
+        }
+        Ok(self.find_var(frames, name))
+    }
+
+    /// Bytes directly owned by `val` that cloning it would duplicate (shallow, O(1)).
+    #[inline]
+    pub(crate) fn value_copy_bytes(&self, val: &Value) -> usize {
+        match self.heap.deref_value(val) {
+            Value::Bytes(b) => b.len(),
+            _ => 0,
+        }
+    }
+
+    /// Fail before cloning `val` if it holds a large byte string that would exceed `memory_limit`.
+    #[inline]
+    pub(crate) fn reserve_copy(
+        &mut self,
+        frames: &[CallFrame],
+        val: &Value,
+    ) -> Result<(), Diagnostic> {
+        let bytes = self.value_copy_bytes(val);
+        if bytes >= 4096 {
+            self.reserve_memory(frames, bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Shallow bytes needed to copy `PhpArray` on CoW separation (entries + direct byte strings).
+    pub(crate) fn array_copy_bytes(&self, id: ArrayId) -> usize {
+        let arr = self.heap.array(id);
+        let mut bytes = arr.len().saturating_mul(crate::budget::ELEMENT);
+        for (k, v) in arr.raw_entries().iter().flatten() {
+            if let ArrayKey::Bytes(kb) = k {
+                bytes = bytes.saturating_add(kb.len());
+            }
+            if let Value::Bytes(vb) = v {
+                bytes = bytes.saturating_add(vb.len());
+            }
+        }
+        bytes
+    }
+
+    /// Shallow bytes needed to clone an `ObjectInstance` (properties + direct byte strings).
+    pub(crate) fn object_copy_bytes(&self, oid: ObjectId) -> usize {
+        let obj = self.heap.object(oid);
+        let mut bytes = obj.props.len().saturating_mul(crate::budget::ELEMENT);
+        for v in obj.props.values() {
+            let inner = match v {
+                Value::Ref(rid) if self.heap.ref_refcount(*rid) > 1 => continue,
+                other => self.heap.deref_value(other),
+            };
+            if let Value::Bytes(vb) = inner {
+                bytes = bytes.saturating_add(vb.len());
+            }
+        }
+        bytes
+    }
+
+    /// Guard a temporary operand copy: fail if `memory_limit` is already exceeded, or if this
+    /// copy would approach the allocator's hard abort ceiling.
+    #[inline]
+    pub(crate) fn reserve_operand_copy(
+        &mut self,
+        frames: &[CallFrame],
+        bytes: usize,
+    ) -> Result<(), Diagnostic> {
+        if bytes >= 4096
+            && (self.meter.would_exceed_memory(0) || self.meter.would_hit_hard_ceiling(bytes))
+        {
+            return Err(self.limit_error(frames, LimitKind::Memory, bytes));
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::read_deref`], checking memory limits before cloning a large string.
+    #[inline]
+    pub(crate) fn checked_read_deref(
+        &mut self,
+        frames: &[CallFrame],
+        reg: Reg,
+    ) -> Result<Value, Diagnostic> {
+        let bytes = self.value_copy_bytes(&frames.last().unwrap().regs[reg.0 as usize]);
+        self.reserve_operand_copy(frames, bytes)?;
+        Ok(self.read_deref(frames, reg))
+    }
+
     #[inline]
     pub(crate) fn read_deref(&mut self, frames: &[CallFrame], reg: Reg) -> Value {
         let raw = &frames.last().unwrap().regs[reg.0 as usize];
@@ -5964,35 +6135,42 @@ impl Vm {
         &mut self,
         frames: &mut [CallFrame],
         slot: Reg,
-    ) -> ArrayId {
-        match frames.last().unwrap().regs[slot.0 as usize].clone() {
+    ) -> Result<ArrayId, Diagnostic> {
+        let raw = frames.last().unwrap().regs[slot.0 as usize].clone();
+        match raw {
             Value::Array(id) => {
+                if self.heap.array_refcount(id) > 1 {
+                    let bytes = self.array_copy_bytes(id);
+                    self.reserve_memory(frames, bytes)?;
+                }
                 let sep = self.heap.separate_array(id);
                 frames.last_mut().unwrap().regs[slot.0 as usize] = Value::Array(sep);
-                sep
+                Ok(sep)
             }
             Value::Ref(rid) => match self.heap.ref_val(rid).clone() {
                 Value::Array(id) => {
                     if self.heap.array_refcount(id) == 1 {
-                        id
+                        Ok(id)
                     } else {
+                        let bytes = self.array_copy_bytes(id);
+                        self.reserve_memory(frames, bytes)?;
                         self.heap.retain_array(id);
                         let sep = self.heap.separate_array(id);
                         self.heap.set_ref_val(rid, Value::Array(sep));
-                        sep
+                        Ok(sep)
                     }
                 }
                 _ => {
                     let id = self.heap.alloc_array(PhpArray::new());
                     self.heap.set_ref_val(rid, Value::Array(id));
-                    id
+                    Ok(id)
                 }
             },
             old => {
                 let id = self.heap.alloc_array(PhpArray::new());
                 frames.last_mut().unwrap().regs[slot.0 as usize] = Value::Array(id);
                 self.heap.release_value(&old);
-                id
+                Ok(id)
             }
         }
     }
@@ -6232,6 +6410,27 @@ impl Vm {
             );
             let exc = self.reject_call(target.new_instance, b"Error", msg, &site);
             return Err(self.raise(exc));
+        }
+
+        let mut copy_bytes = 0usize;
+        if let Some(frame) = frames.last() {
+            for arg in &spec.args {
+                if !arg.is_temp() {
+                    copy_bytes = copy_bytes
+                        .saturating_add(self.value_copy_bytes(&frame.regs[arg.reg.0 as usize]));
+                }
+            }
+        }
+        if let Some(cid) = target.closure {
+            for v in &self.heap.closure(cid).captures {
+                copy_bytes = copy_bytes.saturating_add(self.value_copy_bytes(v));
+            }
+        }
+        if copy_bytes >= 4096
+            && let Err(diag) = self.reserve_memory(frames, copy_bytes)
+        {
+            self.abandon_instance(target.new_instance);
+            return Err(diag);
         }
 
         let unit = Arc::clone(&self.units[target.func_ref.unit.0]);
@@ -6849,9 +7048,13 @@ impl Vm {
             }
             b"strlen" => {
                 let len = spec.args.first().map_or(0, |a| {
-                    frames.last().unwrap().regs[a.reg.0 as usize]
-                        .to_echo_bytes(&self.heap)
-                        .len() as i64
+                    match self
+                        .heap
+                        .deref_value(&frames.last().unwrap().regs[a.reg.0 as usize])
+                    {
+                        Value::Bytes(b) => b.len() as i64,
+                        other => other.to_echo_bytes(&self.heap).len() as i64,
+                    }
                 });
                 Ok(Value::Int(len))
             }

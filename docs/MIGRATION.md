@@ -60,7 +60,7 @@ INI directives PHPX does not implement are ignored in the CLI, as PHP does with 
 
 - The cookie is named `PHPXSESSID`, so PHP and PHPX can serve one host name without mixing up their sessions. Change it with `session_name()` or `-d session.name=...`.
 - The cookie is `HttpOnly` by default.
-- An ID the server did not create is always replaced (`session.use_strict_mode`).
+- An ID sent in a client cookie that the server did not create is always replaced (`session.use_strict_mode`). Calling `session_id()` explicitly in a script still sets the ID, as in PHP; do not pass untrusted client data to `session_id()`.
 - Session files are PHPX's own. PHP and PHPX do not share sessions: users log in again when they change runtime.
 - `session_set_save_handler()` is not available.
 

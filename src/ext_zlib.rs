@@ -94,7 +94,11 @@ fn decode(vm: &mut Vm, c: &mut Call, format: ZlibFormat) -> NativeResult {
         !out_of_memory
     });
     if out_of_memory {
-        vm.reserve_memory(c.frames, checked.max(4096))?;
+        return Err(crate::native::Fail::Abort(vm.limit_error(
+            c.frames,
+            crate::budget::LimitKind::Memory,
+            checked.max(4096),
+        )));
     }
     match result {
         Ok(out) => Ok(Value::Bytes(out)),

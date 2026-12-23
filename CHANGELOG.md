@@ -13,10 +13,16 @@ Found by a last pass of the security audit, over the interactions between compon
 - Searching, sorting, and comparing many references to one long string checks the time limit.
 - `similar_text()` and `levenshtein()` check the time limit. Comparing a long text with many short ones no longer reads all of it each time to see whether it is a number.
 - The compiled regular expressions that a worker keeps take at most 8 MiB. No limit counted them.
+- Formatting a long chain of exceptions (`Throwable::__toString()` and uncaught exception reporting) takes linear time and respects `memory_limit` instead of aborting the worker process.
+- Copying large strings across variables, arrays, properties, calls, CoW array separation, and object cloning checks memory limits before allocating, and `ini_set()` / `ini_restore()` refuse to lower `memory_limit` below current memory usage with PHP's warning instead of aborting the worker.
+- Unknown PDO driver errors report `"could not find driver"` without echoing the DSN (which may contain a password), matching PHP.
+- `isset()`, `empty()`, and `unset()` with NUL-prefixed property names no longer reach private or `readonly` parent properties (`unset` throws `Error: Cannot access property starting with "\0"`, matching PHP).
 
 ### Fixed
 - With `--snapshot`, `max_execution_time` set by the bootstrap file is enforced. In `0.1.0-rc.3`, once that time had passed, the script went on, and comparing arrays could throw "Nesting level too deep" by mistake.
 - `fprintf()` and `vfprintf()` with an array or object in place of the stream could end the process.
+- `gzencode()`, `gzcompress()`, and `gzdeflate()` shrink their output buffers instead of retaining the full uncompressed input capacity, and `gzdecode()` / `gzuncompress()` / `gzinflate()` reliably raise PHP's fatal memory error when stopping at `memory_limit`.
+- Documented `--session-dir` in `docs/SERVICE.md` for multi-user hosts and clarified `session_id()` behavior under `session.use_strict_mode` in `docs/MIGRATION.md`.
 
 ## [0.1.0-rc.3] - 2026-12-23
 

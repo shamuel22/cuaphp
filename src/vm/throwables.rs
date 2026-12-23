@@ -19,7 +19,8 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
         Ok(Value::Bytes(text))
     }),
     ("phpx\\describe_throwable(object $e)", |vm, c| {
-        Ok(Value::Bytes(vm.describe_throwable(&c.args[0]).into_bytes()))
+        let text = vm.describe_throwable_budgeted(c.frames, &c.args[0])?;
+        Ok(Value::Bytes(text.into_bytes()))
     }),
     (
         "debug_backtrace(int $options = 1, int $limit = 0)",
@@ -665,17 +666,49 @@ impl Vm {
         )
     }
 
-    /// A throwable and the previous ones, as `Throwable::__toString()` prints them.
-    pub(super) fn describe_throwable(&self, val: &Value) -> String {
-        let mut out = String::new();
-        let mut seen: Vec<ObjectId> = Vec::new();
-        let mut cur = self.heap.deref_value(val).clone();
-        while let Value::Object(oid) = cur {
-            if seen.contains(&oid) {
+    /// Chain of throwables from innermost cause to outermost, stopping on cycles.
+    fn collect_throwable_chain(&self, val: &Value) -> Vec<ObjectId> {
+        let mut chain = Vec::new();
+        let mut cur = self.heap.deref_value(val);
+        while let Value::Object(oid) = *cur {
+            if chain.contains(&oid) {
                 break;
             }
-            seen.push(oid);
-            let (class, mut msg, file, line) = self.throwable_parts(&cur);
+            chain.push(oid);
+            let key = self.throwable_key(oid, b"previous");
+            let Some(prev) = self.heap.object(oid).props.get(&key) else {
+                break;
+            };
+            cur = self.heap.deref_value(prev);
+        }
+        chain.reverse();
+        chain
+    }
+
+    fn throwable_message_len(&self, oid: ObjectId) -> usize {
+        self.heap
+            .object(oid)
+            .props
+            .get(b"message".as_slice())
+            .map_or(0, |v| match self.heap.deref_value(v) {
+                Value::Bytes(b) => b.len(),
+                _ => 64,
+            })
+    }
+
+    /// A throwable and the previous ones, as `Throwable::__toString()` prints them, checking
+    /// memory and time budgets before growing the result.
+    pub(super) fn describe_throwable_budgeted(
+        &mut self,
+        frames: &[CallFrame],
+        val: &Value,
+    ) -> Result<String, Diagnostic> {
+        let chain = self.collect_throwable_chain(val);
+        let mut out = String::new();
+        for (idx, oid) in chain.into_iter().enumerate() {
+            let msg_len = self.throwable_message_len(oid);
+            self.reserve_memory(frames, msg_len)?;
+            let (class, mut msg, file, line) = self.throwable_parts(&Value::Object(oid));
             if self.class_is_instance_of(class.as_bytes(), b"TypeError")
                 && msg.contains(", called in ")
             {
@@ -683,19 +716,102 @@ impl Vm {
             }
             let file = file.map(|f| f.display().to_string()).unwrap_or_default();
             let sep = if msg.is_empty() { "" } else { ": " };
-            let props = &self.heap.object(oid).props;
-            let trace = props
-                .get(&self.throwable_key(oid, b"trace"))
+            let trace_key = self.throwable_key(oid, b"trace");
+            let trace = self
+                .heap
+                .object(oid)
+                .props
+                .get(&trace_key)
                 .map_or_else(|| b"#0 {main}".to_vec(), |t| self.trace_string(t));
-            let next = if out.is_empty() { "" } else { "\n\nNext " };
-            // The innermost cause comes first.
-            out = format!(
-                "{class}{sep}{msg} in {file}:{line}\nStack trace:\n{}{next}{out}",
-                String::from_utf8_lossy(&trace)
-            );
-            cur = props
-                .get(&self.throwable_key(oid, b"previous"))
-                .map_or(Value::Null, |v| self.heap.deref_value(v).clone());
+            let trace_str = String::from_utf8_lossy(&trace);
+            let prefix = if idx == 0 { "" } else { "\n\nNext " };
+            let piece_len = prefix.len()
+                + class.len()
+                + sep.len()
+                + msg.len()
+                + file.len()
+                + trace_str.len()
+                + 48;
+            if out.capacity() - out.len() < piece_len {
+                let grown = (out.len() + piece_len).max(out.capacity().saturating_mul(2));
+                self.reserve_memory(frames, grown - out.capacity())?;
+            }
+            self.spend(frames, piece_len.max(crate::budget::ELEMENT))?;
+            out.push_str(prefix);
+            out.push_str(&class);
+            out.push_str(sep);
+            out.push_str(&msg);
+            out.push_str(" in ");
+            out.push_str(&file);
+            out.push(':');
+            out.push_str(&line.to_string());
+            out.push_str("\nStack trace:\n");
+            out.push_str(&trace_str);
+        }
+        Ok(out)
+    }
+
+    /// A throwable and the previous ones, as `Throwable::__toString()` prints them.
+    /// Used when formatting an uncaught exception at termination; stops cleanly before exceeding
+    /// the memory limit instead of aborting the process.
+    pub(super) fn describe_throwable(&self, val: &Value) -> String {
+        let chain = self.collect_throwable_chain(val);
+        let mut out = String::new();
+        for (idx, oid) in chain.into_iter().enumerate() {
+            let msg_len = self.throwable_message_len(oid);
+            let projected = out.len().saturating_add(msg_len).saturating_add(256);
+            if self.meter.would_exceed_memory(projected) {
+                if !out.is_empty() {
+                    out.push_str("\n... (truncated: memory limit)");
+                }
+                break;
+            }
+            let (class, mut msg, file, line) = self.throwable_parts(&Value::Object(oid));
+            if self.class_is_instance_of(class.as_bytes(), b"TypeError")
+                && msg.contains(", called in ")
+            {
+                msg.push_str(" and defined");
+            }
+            let file = file.map(|f| f.display().to_string()).unwrap_or_default();
+            let sep = if msg.is_empty() { "" } else { ": " };
+            let trace_key = self.throwable_key(oid, b"trace");
+            let trace = self
+                .heap
+                .object(oid)
+                .props
+                .get(&trace_key)
+                .map_or_else(|| b"#0 {main}".to_vec(), |t| self.trace_string(t));
+            let trace_str = String::from_utf8_lossy(&trace);
+            let prefix = if idx == 0 { "" } else { "\n\nNext " };
+            let piece_len = prefix.len()
+                + class.len()
+                + sep.len()
+                + msg.len()
+                + file.len()
+                + trace_str.len()
+                + 48;
+            if out.capacity() - out.len() < piece_len {
+                let grown = (out.len() + piece_len).max(out.capacity().saturating_mul(2));
+                if self
+                    .meter
+                    .would_exceed_memory(grown.saturating_sub(out.capacity()))
+                {
+                    if !out.is_empty() {
+                        out.push_str("\n... (truncated: memory limit)");
+                    }
+                    break;
+                }
+            }
+            out.push_str(prefix);
+            out.push_str(&class);
+            out.push_str(sep);
+            out.push_str(&msg);
+            out.push_str(" in ");
+            out.push_str(&file);
+            out.push(':');
+            out.push_str(&line.to_string());
+            out.push_str("\nStack trace:\n");
+            out.push_str(&trace_str);
         }
         out
     }

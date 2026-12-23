@@ -10,6 +10,8 @@ To reduce start-up work per request, see [Optimizations](OPTIMIZATIONS.md).
 
 The service speaks plain HTTP/1.1 and closes each connection after one response. Put it behind a reverse proxy that terminates TLS and buffers slow clients. Request headers with `_` in their names are dropped, so that a client cannot replace one that the proxy sets.
 
+On a host with other local users, pass `--session-dir` (or `-d session.save_path=...`) pointing to a private directory owned by the service user; otherwise another local user could pre-create the default `/tmp/phpx_sessions_<uid>` directory and prevent the service from starting.
+
 ## Behaviour
 
 | Situation | Result |

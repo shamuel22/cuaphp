@@ -159,8 +159,20 @@ impl IniSettings {
 
     /// `memory_limit` in bytes, `None` for unlimited (`-1`).
     pub fn memory_limit(&self) -> Option<usize> {
-        let n = parse_quantity(self.get("memory_limit").unwrap_or("-1"));
+        Self::parse_memory_limit(self.get("memory_limit").unwrap_or("-1"))
+    }
+
+    /// Parse a `memory_limit` value into bytes, or `None` for unlimited (`-1`).
+    pub(crate) fn parse_memory_limit(value: &str) -> Option<usize> {
+        let n = parse_quantity(&normalize("memory_limit", value));
         usize::try_from(n).ok()
+    }
+
+    /// Configured (or default) `memory_limit` in bytes, ignoring script `ini_set` overrides.
+    pub(crate) fn configured_memory_limit(&self) -> Option<usize> {
+        let configured = self.configured.get("memory_limit").map(String::as_str);
+        let default = directive("memory_limit").map(|d| d.1);
+        Self::parse_memory_limit(configured.or(default).unwrap_or("-1"))
     }
 
     /// `max_execution_time`, `None` for unlimited (`0`).

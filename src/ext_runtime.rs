@@ -210,11 +210,34 @@ fn ini_set(vm: &mut Vm, c: &mut Call) -> NativeResult {
     if !may_set_limit(vm, c, &name, &value) {
         return Ok(Value::Bool(false));
     }
+    if name == "memory_limit" && !check_memory_floor(vm, c, IniSettings::parse_memory_limit(&value))
+    {
+        return Ok(Value::Bool(false));
+    }
     let Some(old) = vm.ini.set(&name, &value) else {
         return Ok(Value::Bool(false));
     };
     apply_ini(vm, &name);
     Ok(string(old))
+}
+
+/// PHP refuses to lower `memory_limit` below what the script is already holding.
+fn check_memory_floor(vm: &mut Vm, c: &mut Call, target: Option<usize>) -> bool {
+    let Some(bytes) = target else {
+        return true;
+    };
+    let used = vm.meter.memory_used();
+    if bytes >= used {
+        return true;
+    }
+    c.raise(
+        vm,
+        crate::vm::E_WARNING,
+        format!(
+            "Failed to set memory limit to {bytes} bytes (Current memory usage is {used} bytes)"
+        ),
+    );
+    false
 }
 
 /// In the restricted profile, the time and memory limits of the operator are the most a script can
@@ -244,6 +267,9 @@ fn apply_ini(vm: &mut Vm, name: &str) {
 
 fn ini_restore(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let name = c.text(0);
+    if name == "memory_limit" && !check_memory_floor(vm, c, vm.ini.configured_memory_limit()) {
+        return Ok(Value::Null);
+    }
     vm.ini.restore(&name);
     apply_ini(vm, &name);
     Ok(Value::Null)

@@ -400,6 +400,11 @@ impl Vm {
             );
             return Err(self.error(frames, msg));
         }
+        let copy_bytes = self.object_copy_bytes(oid);
+        if let Err(diag) = self.reserve_memory(frames, copy_bytes) {
+            self.heap.release_object(oid);
+            return Err(diag);
+        }
         let mut copy = self.heap.object(oid).clone();
         copy.destroyed = false;
         for v in copy.props.values_mut() {

@@ -480,14 +480,33 @@ impl Vm {
                 continue;
             };
             slots.push(if param.by_ref { slot } else { None });
+            let copy_bytes = {
+                let raw = &frames.last().expect("calling frame").regs[reg.0 as usize];
+                self.value_copy_bytes(raw)
+            };
+            if copy_bytes >= 4096 {
+                let check = if args.is_empty() {
+                    self.reserve_operand_copy(frames, copy_bytes)
+                } else {
+                    self.reserve_memory(frames, copy_bytes)
+                };
+                if let Err(diag) = check {
+                    self.release_all(args);
+                    return Err(Fail::Abort(diag));
+                }
+            }
             let raw = &frames.last().expect("calling frame").regs[reg.0 as usize];
             let val = match self.heap.deref_value(raw) {
                 Value::Undefined => Value::Null,
                 v => v.clone(),
             };
+            if param.hint.as_ref().is_none_or(|h| is_exactly(&val, h)) {
+                self.heap.retain_value(&val);
+                args.push(val);
+                continue;
+            }
             let bound = match &param.hint {
-                // Output parameters accept anything.
-                None => Some(val.clone()),
+                None => unreachable!("handled above"),
                 Some(h) if takes_callback(h) => {
                     let absent = matches!(val, Value::Null) && matches!(h, TypeHint::Nullable(_));
                     let usable = absent || self.is_callable_from(frames, &val, host)?;
@@ -680,20 +699,32 @@ impl Call<'_, '_> {
     }
 
     /// Array of a by-reference argument, taken out of `args` and separated from its copies.
-    pub(crate) fn own_array(&mut self, vm: &mut Vm, i: usize) -> crate::heap::ArrayId {
+    pub(crate) fn own_array(
+        &mut self,
+        vm: &mut Vm,
+        i: usize,
+    ) -> Result<crate::heap::ArrayId, Fail> {
         let arg = std::mem::replace(&mut self.args[i], Value::Null);
         match self.slots.get(i).copied().flatten() {
             Some(slot) => {
                 vm.heap.release_value(&arg);
                 vm.separate_var_array_clean(self.frames, slot)
+                    .map_err(Fail::Abort)
             }
             None => {
                 let Value::Array(id) = arg else {
                     unreachable!("declared as array")
                 };
+                if vm.heap.array_refcount(id) > 1 {
+                    let bytes = vm.array_copy_bytes(id);
+                    if let Err(diag) = vm.reserve_memory(self.frames, bytes) {
+                        vm.heap.release_array(id);
+                        return Err(Fail::Abort(diag));
+                    }
+                }
                 let id = vm.heap.separate_array(id);
                 self.args[i] = Value::Array(id);
-                id
+                Ok(id)
             }
         }
     }

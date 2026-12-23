@@ -557,7 +557,7 @@ impl Vm {
                 if self.heap.array_refcount(id) == 1 {
                     return Ok(Container::Array(id));
                 }
-                let bytes = self.heap.array(id).len() * 64;
+                let bytes = self.array_copy_bytes(id);
                 self.reserve_memory(frames, bytes)?;
                 self.heap.retain_array(id);
                 let own = self.heap.separate_array(id);
@@ -1244,20 +1244,22 @@ impl Vm {
         let Value::Object(oid) = *obj else {
             return Ok(false);
         };
-        let found = self.lookup_prop(frames, oid, name);
-        let key = match &found {
-            PropLookup::Declared(p) => &p.key,
-            _ => name,
-        };
-        if !matches!(found, PropLookup::Denied(_))
-            && let Some(v) = self.heap.object(oid).props.get(key)
-        {
-            let v = self.heap.deref_value(v);
-            return Ok(if non_empty {
-                v.to_bool(&self.heap)
-            } else {
-                !matches!(v, Value::Null | Value::Undefined)
-            });
+        if name.first() != Some(&0) {
+            let found = self.lookup_prop(frames, oid, name);
+            let key = match &found {
+                PropLookup::Declared(p) => &p.key,
+                _ => name,
+            };
+            if !matches!(found, PropLookup::Denied(_))
+                && let Some(v) = self.heap.object(oid).props.get(key)
+            {
+                let v = self.heap.deref_value(v);
+                return Ok(if non_empty {
+                    v.to_bool(&self.heap)
+                } else {
+                    !matches!(v, Value::Null | Value::Undefined)
+                });
+            }
         }
         let Some(v) = self.call_magic(frames, host, oid, Magic::Isset, name, None)? else {
             return Ok(false);
@@ -1440,6 +1442,10 @@ impl Vm {
             }
             None => (name.to_vec(), val),
         };
+        if let Err(diag) = self.reserve_copy(frames, &val) {
+            self.heap.release_value(&val);
+            return Err(diag);
+        }
         self.heap.retain_value(&val);
         self.put(frames, &mut [], Loc::Prop(oid, key), val.clone());
         Ok(val)
@@ -1593,6 +1599,13 @@ impl Vm {
         let Value::Object(oid) = *obj else {
             return Ok(());
         };
+        if name.first() == Some(&0) {
+            if let Some(v) = self.call_magic(frames, host, oid, Magic::Unset, name, None)? {
+                self.heap.release_value(&v);
+                return Ok(());
+            }
+            return self.check_prop_name(frames, name);
+        }
         let found = self.lookup_prop(frames, oid, name);
         let key = match &found {
             PropLookup::Declared(p) => p.key.clone(),

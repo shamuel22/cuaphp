@@ -117,7 +117,7 @@ pub fn compress(data: &[u8], format: ZlibFormat, level: i32) -> Result<Vec<u8>, 
 
     strm.next_in = data.as_ptr();
     strm.avail_in = avail_in;
-    let mut out = Vec::with_capacity(data.len().max(64));
+    let mut out = Vec::with_capacity(data.len().clamp(64, 65_536));
     let mut chunk = [0u8; 8192];
 
     loop {
@@ -139,6 +139,7 @@ pub fn compress(data: &[u8], format: ZlibFormat, level: i32) -> Result<Vec<u8>, 
     }
     // SAFETY: initialized above, ended once, not used afterwards.
     unsafe { deflateEnd(&mut strm) };
+    out.shrink_to_fit();
     Ok(out)
 }
 
