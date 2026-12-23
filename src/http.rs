@@ -106,6 +106,83 @@ impl Read for DeadlineReader {
     }
 }
 
+/// Connection-scoped buffered reader so bytes read ahead for pipelined or keep-alive requests are
+/// preserved across requests on the same TCP connection.
+pub(crate) struct HttpConn {
+    reader: BufReader<DeadlineReader>,
+    remote_addr: String,
+    pub(crate) requests_served: u32,
+}
+
+impl HttpConn {
+    pub(crate) fn new(stream: TcpStream) -> Self {
+        let remote_addr = stream
+            .peer_addr()
+            .map_or_else(|_| String::new(), |a| a.ip().to_string());
+        Self::from_parts(stream, remote_addr, 0)
+    }
+
+    pub(crate) fn from_parts(stream: TcpStream, remote_addr: String, requests_served: u32) -> Self {
+        Self {
+            reader: BufReader::with_capacity(
+                16 * 1024,
+                DeadlineReader {
+                    stream,
+                    deadline: Instant::now() + REQUEST_READ_DEADLINE,
+                },
+            ),
+            remote_addr,
+            requests_served,
+        }
+    }
+
+    pub(crate) fn into_parts(self) -> (TcpStream, String, u32) {
+        (
+            self.reader.into_inner().stream,
+            self.remote_addr,
+            self.requests_served,
+        )
+    }
+
+    #[inline]
+    pub(crate) fn stream(&self) -> &TcpStream {
+        &self.reader.get_ref().stream
+    }
+
+    #[inline]
+    pub(crate) fn stream_mut(&mut self) -> &mut TcpStream {
+        &mut self.reader.get_mut().stream
+    }
+
+    #[inline]
+    pub(crate) fn has_buffered_bytes(&self) -> bool {
+        !self.reader.buffer().is_empty()
+    }
+
+    /// Check non-blockingly whether the next request has already arrived (`Some(true)`), the peer
+    /// has closed (`Some(false)`), or the connection is currently idle (`None`).
+    pub(crate) fn peek_ready(&self) -> Option<bool> {
+        let s = self.stream();
+        if s.set_nonblocking(true).is_err() {
+            return Some(false);
+        }
+        let res = match s.peek(&mut [0]) {
+            Ok(0) => Some(false),
+            Ok(_) => Some(true),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+            Err(_) => Some(false),
+        };
+        if s.set_nonblocking(false).is_err() {
+            return Some(false);
+        }
+        res
+    }
+
+    fn reset_deadline(&mut self) {
+        self.reader.get_mut().deadline = Instant::now() + REQUEST_READ_DEADLINE;
+    }
+}
+
 /// Read one line of at most `limit` bytes (longer lines are cut, which callers detect by size).
 fn read_limited_line(
     reader: &mut BufReader<DeadlineReader>,
@@ -385,6 +462,19 @@ pub(crate) struct Request {
     pub(crate) body: Vec<u8>,
 }
 
+impl Request {
+    /// Whether this request allows reusing the TCP connection under HTTP/1.1.
+    pub(crate) fn wants_keep_alive(&self) -> bool {
+        if self.protocol != "HTTP/1.1" {
+            return false;
+        }
+        !self
+            .headers
+            .get("connection")
+            .is_some_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")))
+    }
+}
+
 pub(crate) enum RequestReadResult {
     Ok(Request),
     Error(u16, &'static str),
@@ -393,11 +483,10 @@ pub(crate) enum RequestReadResult {
 
 /// Method, target and version of a request line.
 ///
-/// Exactly three parts separated by single spaces, in visible ASCII (RFC 9112, section 3). Anything
-/// else could name another script here than in the proxy that checked the request.
+/// Strictly requires CRLF termination and three parts separated by single spaces in visible ASCII
+/// (RFC 9112, section 3). Anything else (including bare LF) could be framed differently by a proxy.
 fn parse_request_line(line: &str) -> Option<(&str, &str, &str)> {
-    let line = line.strip_suffix('\n')?;
-    let line = line.strip_suffix('\r').unwrap_or(line);
+    let line = line.strip_suffix("\r\n")?;
     let mut parts = line.split(' ');
     let (method, target, protocol) = (parts.next()?, parts.next()?, parts.next()?);
     let visible = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic());
@@ -424,11 +513,19 @@ pub(crate) fn read_http_request(
     let Ok(cloned) = stream.try_clone() else {
         return RequestReadResult::Closed;
     };
-    let mut reader = BufReader::new(DeadlineReader {
-        stream: cloned,
-        deadline: Instant::now() + REQUEST_READ_DEADLINE,
-    });
-    let Ok(request_line) = read_limited_line(&mut reader, MAX_HTTP_HEADER_BYTES + 1) else {
+    let mut conn = HttpConn::new(cloned);
+    read_http_request_from(&mut conn, max_body, share)
+}
+
+/// Read one HTTP request from a connection-scoped buffered reader, preserving any leftover bytes
+/// for subsequent keep-alive or pipelined requests.
+pub(crate) fn read_http_request_from(
+    conn: &mut HttpConn,
+    max_body: usize,
+    share: &mut BodyShare,
+) -> RequestReadResult {
+    conn.reset_deadline();
+    let Ok(request_line) = read_limited_line(&mut conn.reader, MAX_HTTP_HEADER_BYTES + 1) else {
         return RequestReadResult::Closed;
     };
     let n = request_line.len();
@@ -459,20 +556,28 @@ pub(crate) fn read_http_request(
     let mut total_header_bytes = n;
     loop {
         let budget = MAX_HTTP_HEADER_BYTES + 1 - total_header_bytes;
-        let Ok(line) = read_limited_line(&mut reader, budget) else {
+        let Ok(line) = read_limited_line(&mut conn.reader, budget) else {
             return RequestReadResult::Closed;
         };
         let read = line.len();
-        if read == 0 || line == "\r\n" || line == "\n" {
+        if read == 0 {
+            // Premature EOF before the blank CRLF terminator: never execute a truncated request.
+            return RequestReadResult::Closed;
+        }
+        if line == "\r\n" {
             break;
         }
         total_header_bytes += read;
         if total_header_bytes > MAX_HTTP_HEADER_BYTES || header_count >= MAX_HTTP_HEADER_COUNT {
             return RequestReadResult::Error(431, "Request Header Fields Too Large");
         }
+        // Reject bare LF or unterminated header lines to prevent proxy/server desynchronization.
+        let Some(header_line) = line.strip_suffix("\r\n") else {
+            return RequestReadResult::Error(400, "Bad Request");
+        };
         header_count += 1;
         // No space before the colon and no continuation lines: a proxy may read them otherwise.
-        let Some((k, v)) = line.split_once(':').filter(|(k, _)| is_token(k)) else {
+        let Some((k, v)) = header_line.split_once(':').filter(|(k, _)| is_token(k)) else {
             return RequestReadResult::Error(400, "Bad Request");
         };
         // In `$_SERVER`, `X_Real_IP` would take the place of the `X-Real-IP` a proxy sets.
@@ -519,17 +624,18 @@ pub(crate) fn read_http_request(
             let rest = (content_length - body.len()) as u64;
             drop(body);
             share.release();
-            let _ = std::io::copy(&mut reader.take(rest), &mut std::io::sink());
+            let _ = std::io::copy(&mut conn.reader.by_ref().take(rest), &mut std::io::sink());
             return RequestReadResult::Error(503, "Service Unavailable");
         }
-        let received = reader.by_ref().take(piece as u64).read_to_end(&mut body);
+        let received = conn
+            .reader
+            .by_ref()
+            .take(piece as u64)
+            .read_to_end(&mut body);
         if !received.is_ok_and(|n| n == piece) {
             return RequestReadResult::Error(400, "Incomplete Request Body");
         }
     }
-    let remote_addr = stream
-        .peer_addr()
-        .map_or_else(|_| String::new(), |a| a.ip().to_string());
 
     RequestReadResult::Ok(Request {
         method,
@@ -537,7 +643,7 @@ pub(crate) fn read_http_request(
         path,
         query,
         protocol: protocol.to_string(),
-        remote_addr,
+        remote_addr: conn.remote_addr.clone(),
         headers,
         body,
     })
@@ -825,6 +931,7 @@ pub(crate) fn response_head(
     status: u16,
     headers: &[(String, String)],
     framing: Framing,
+    keep_alive: bool,
 ) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
@@ -851,14 +958,20 @@ pub(crate) fn response_head(
     };
     let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
     for (k, v) in headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
+        if !k.eq_ignore_ascii_case("connection") {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
     }
     match framing {
         Framing::Length(n) => head.push_str(&format!("Content-Length: {n}\r\n")),
         Framing::Chunked => head.push_str("Transfer-Encoding: chunked\r\n"),
         Framing::Close | Framing::None => {}
     }
-    head.push_str("Connection: close\r\n\r\n");
+    if keep_alive && framing != Framing::Close {
+        head.push_str("Connection: keep-alive\r\n\r\n");
+    } else {
+        head.push_str("Connection: close\r\n\r\n");
+    }
     head.into_bytes()
 }
 
@@ -870,7 +983,12 @@ fn write_http_response(
     is_head: bool,
 ) -> std::io::Result<()> {
     let mut resp = Vec::with_capacity(256 + if is_head { 0 } else { body.len() });
-    resp.extend_from_slice(&response_head(status, headers, Framing::Length(body.len())));
+    resp.extend_from_slice(&response_head(
+        status,
+        headers,
+        Framing::Length(body.len()),
+        false,
+    ));
     if !is_head {
         resp.extend_from_slice(body);
     }

@@ -146,8 +146,12 @@ def main():
                 service = [f"--root={root}/public", f"--port={back}", f"--workers={args.workers}"]
                 service += ["--max-requests=100000000", "--no-access-log", "--queue=512"]
                 start(name, [args.engine, *extra, "serve", *service])
+                up = name.replace("-", "_")
                 servers.append(
-                    f"server {{ listen 127.0.0.1:{ports[name]}; location / {{ proxy_pass http://127.0.0.1:{back}; }} }}"
+                    f"upstream {up} {{ server 127.0.0.1:{back}; keepalive 64; }}"
+                    f" server {{ listen 127.0.0.1:{ports[name]}; location / {{"
+                    f" proxy_pass http://{up}; proxy_http_version 1.1;"
+                    f' proxy_set_header Connection ""; }} }}'
                 )
             Path(work, "nginx.conf").write_text(NGINX.format(work=work, servers="\n  ".join(servers)))
             start("nginx", ["nginx", "-p", work, "-e", f"{work}/nginx.log", "-c", f"{work}/nginx.conf"])

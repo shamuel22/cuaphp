@@ -981,3 +981,83 @@ fn nul_prefixed_property_names_cannot_reach_parent_privates() {
     let expected = r#"[false,true,false,true,"Cannot access property starting with \"\\0\"","Cannot access property starting with \"\\0\"",["top","fixed"],false,[["isset","00426173654d6167696300736563"],["unset","00426173654d6167696300736563"]],"kept"]"#;
     assert_eq!(out, expected);
 }
+
+/// Strict CRLF framing and keep-alive safety: reject bare LF, refuse `Transfer-Encoding` alongside
+/// `Content-Length`, and never execute a script on premature EOF before `\r\n\r\n`.
+#[test]
+fn http_strict_crlf_and_premature_eof_prevent_smuggling() {
+    let dir = TempDir::new("smuggle");
+    let root = dir.0.join("www");
+    fs::create_dir(&root).unwrap();
+    let marker = dir.0.join("executed");
+    fs::write(
+        root.join("side.php"),
+        format!(
+            "<?php file_put_contents({}, 'ran', FILE_APPEND); echo 'ran';",
+            serde_like_php_string(&marker)
+        ),
+    )
+    .unwrap();
+    let server = start_http_server(HttpServerConfig {
+        host: "127.0.0.1".to_string(),
+        port: 0,
+        doc_root: root,
+        session_dir: dir.0.join("sessions"),
+        ..HttpServerConfig::default()
+    })
+    .expect("start server");
+
+    let send_raw = |raw: &[u8]| {
+        let mut s = TcpStream::connect(&server.addr).expect("connect");
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.write_all(raw).unwrap();
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut buf = Vec::new();
+        let _ = s.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    // Bare LF in request line or header line must be rejected with 400 and Connection: close.
+    for bad in [
+        b"GET /side.php HTTP/1.1\nHost: x\n\n".as_slice(),
+        b"GET /side.php HTTP/1.1\r\nHost: x\n\r\n".as_slice(),
+        b"GET /side.php HTTP/1.1\r\nHost: x\r\n\n".as_slice(),
+    ] {
+        let resp = send_raw(bad);
+        assert!(resp.starts_with("HTTP/1.1 400 "), "{bad:?} -> {resp:?}");
+        assert!(resp.contains("Connection: close\r\n"), "{resp:?}");
+    }
+
+    // Transfer-Encoding alongside Content-Length must be rejected with 501 and Connection: close.
+    let te_cl = send_raw(
+        b"POST /side.php HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+    );
+    assert!(te_cl.starts_with("HTTP/1.1 501 "), "{te_cl:?}");
+    assert!(te_cl.contains("Connection: close\r\n"), "{te_cl:?}");
+
+    // Premature EOF before the blank CRLF terminator must NOT execute the script.
+    let truncated = send_raw(b"GET /side.php HTTP/1.1\r\nHost: x\r\n");
+    assert!(
+        truncated.is_empty(),
+        "expected closed without response: {truncated:?}"
+    );
+    assert!(
+        !marker.exists(),
+        "script executed on premature EOF or invalid request!"
+    );
+
+    // Valid CRLF request executes normally.
+    let ok = send_raw(b"GET /side.php HTTP/1.1\r\nHost: x\r\n\r\n");
+    assert!(
+        ok.starts_with("HTTP/1.1 200 ") && ok.ends_with("ran"),
+        "{ok:?}"
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "ran");
+
+    server.stop();
+}
+
+fn serde_like_php_string(path: &Path) -> String {
+    let s = path.display().to_string();
+    format!("'{}'", s.replace('\\', "\\\\").replace('\'', "\\'"))
+}

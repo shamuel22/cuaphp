@@ -10,7 +10,8 @@ compile_error!("cuaphp-os only supports 64-bit Linux");
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::ffi::{CString, c_char, c_int, c_long, c_ulong};
+use std::ffi::{CString, c_char, c_int, c_long, c_short, c_ulong};
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -139,6 +140,13 @@ struct Rlimit {
     max: u64,
 }
 
+#[repr(C)]
+struct PollFd {
+    fd: c_int,
+    events: c_short,
+    revents: c_short,
+}
+
 const CLOCK_MONOTONIC: c_int = 1;
 const CLOCK_THREAD_CPUTIME_ID: c_int = 3;
 const RLIMIT_NOFILE: c_int = 7;
@@ -149,6 +157,10 @@ const SIGINT: c_int = 2;
 const SIGKILL: c_int = 9;
 const SIGTERM: c_int = 15;
 const SIG_ERR: usize = usize::MAX;
+const POLLIN: c_short = 0x0001;
+const POLLERR: c_short = 0x0008;
+const POLLHUP: c_short = 0x0010;
+const POLLNVAL: c_short = 0x0020;
 
 unsafe extern "C" {
     fn clock_gettime(clock: c_int, ts: *mut Timespec) -> c_int;
@@ -158,6 +170,7 @@ unsafe extern "C" {
     fn signal(signum: c_int, handler: usize) -> usize;
     fn geteuid() -> u32;
     fn access(path: *const c_char, mode: c_int) -> c_int;
+    fn poll(fds: *mut PollFd, nfds: c_ulong, timeout: c_int) -> c_int;
 }
 
 // --- Clocks ---
@@ -295,6 +308,44 @@ pub fn take_reload_request() -> bool {
     RELOAD.swap(0, Ordering::SeqCst) > 0
 }
 
+// --- Readiness polling ---
+
+/// Wait up to `timeout` for any descriptor in `fds` to become readable, hang up, or error.
+/// Returns the indices of ready entries (empty on timeout or `EINTR`).
+pub fn poll_readable(fds: &[BorrowedFd<'_>], timeout: Duration) -> std::io::Result<Vec<usize>> {
+    if fds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pfds: Vec<PollFd> = fds
+        .iter()
+        .map(|fd| PollFd {
+            fd: fd.as_raw_fd(),
+            events: POLLIN,
+            revents: 0,
+        })
+        .collect();
+    let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: `pfds` points to `pfds.len()` initialized `PollFd` structs valid for the call,
+    // and every descriptor in `fds` is borrowed alive for the duration of `poll`.
+    let rc = unsafe { poll(pfds.as_mut_ptr(), pfds.len() as c_ulong, ms) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(Vec::new());
+        }
+        return Err(err);
+    }
+    if rc == 0 {
+        return Ok(Vec::new());
+    }
+    let mask = POLLIN | POLLERR | POLLHUP | POLLNVAL;
+    Ok(pfds
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| ((p.revents & mask) != 0).then_some(i))
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -339,5 +390,24 @@ mod tests {
             .find(|l| l.starts_with("Max open files"))
             .unwrap();
         assert_eq!(line.split_whitespace().nth(3), Some("200"));
+    }
+
+    #[test]
+    fn poll_readable_wakes_on_data_and_eof() {
+        use std::io::Write;
+        use std::os::fd::AsFd;
+        use std::os::unix::net::UnixStream;
+
+        let (mut tx, rx) = UnixStream::pair().unwrap();
+        let ready = poll_readable(&[rx.as_fd()], Duration::from_millis(10)).unwrap();
+        assert!(ready.is_empty());
+
+        tx.write_all(b"x").unwrap();
+        let ready = poll_readable(&[rx.as_fd()], Duration::from_millis(100)).unwrap();
+        assert_eq!(ready, vec![0]);
+
+        drop(tx);
+        let ready = poll_readable(&[rx.as_fd()], Duration::from_millis(100)).unwrap();
+        assert_eq!(ready, vec![0]);
     }
 }

@@ -6,9 +6,9 @@
 
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{self, BufReader, Write};
+use std::io::{self, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -20,8 +20,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::capability::Capabilities;
 use crate::codecache::{CodeCache, CodeCacheMode};
 use crate::http::{
-    BodyShare, ConnectionSlot, Framing, HttpServerConfig, REQUEST_READ_DEADLINE, RequestEnv,
-    RequestReadResult, prepare_session_dir, read_http_request, response_head, write_error,
+    BodyShare, ConnectionSlot, Framing, HttpConn, HttpServerConfig, REQUEST_READ_DEADLINE,
+    RequestEnv, RequestReadResult, prepare_session_dir, read_http_request_from, response_head,
+    write_error,
 };
 use crate::ini::IniSettings;
 use crate::ipc::{self, End, WorkerConfig};
@@ -40,6 +41,14 @@ const CRASH_BURST: usize = 5;
 const CRASH_WINDOW: Duration = Duration::from_secs(10);
 const MAX_RESTART_DELAY: Duration = Duration::from_secs(10);
 const MANAGER_TICK: Duration = Duration::from_millis(50);
+/// Idle HTTP/1.1 keep-alive connections are closed after this long without a new request.
+const KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum parked idle keep-alive connections held by the `poll(2)` loop.
+const MAX_IDLE_KEEPALIVE: usize = 256;
+/// Maximum sequential requests served on one HTTP/1.1 keep-alive connection before closing.
+const MAX_KEEPALIVE_REQUESTS: u32 = 10_000;
+/// Idle client handler threads wait this long for another connection before exiting.
+const CLIENT_THREAD_IDLE: Duration = Duration::from_secs(2);
 
 /// Settings of the supervised service.
 #[derive(Debug, Clone)]
@@ -141,14 +150,80 @@ struct Stats {
     started: AtomicU64,
 }
 
+struct IdleConn {
+    stream: TcpStream,
+    remote_addr: String,
+    requests_served: u32,
+    expires: Instant,
+}
+
+/// Parks idle HTTP/1.1 keep-alive sockets in one `poll(2)` thread so they hold neither a client
+/// thread nor a `ConnectionSlot`, and close immediately on drain or idle timeout.
+struct IdlePool {
+    incoming: Mutex<Vec<IdleConn>>,
+    wake: Mutex<UnixStream>,
+}
+
+impl IdlePool {
+    fn new() -> io::Result<(Self, UnixStream)> {
+        let (tx, rx) = UnixStream::pair()?;
+        tx.set_nonblocking(true)?;
+        rx.set_nonblocking(true)?;
+        Ok((
+            Self {
+                incoming: Mutex::new(Vec::new()),
+                wake: Mutex::new(tx),
+            },
+            rx,
+        ))
+    }
+
+    fn park(&self, stream: TcpStream, remote_addr: String, requests_served: u32) {
+        let mut q = self.incoming.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= MAX_IDLE_KEEPALIVE {
+            q.remove(0);
+        }
+        q.push(IdleConn {
+            stream,
+            remote_addr,
+            requests_served,
+            expires: Instant::now() + KEEPALIVE_IDLE_TIMEOUT,
+        });
+        drop(q);
+        self.wake();
+    }
+
+    fn wake(&self) {
+        if let Ok(mut tx) = self.wake.lock() {
+            let _ = tx.write(&[1u8]);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ClientQueue {
+    jobs: VecDeque<(ConnectionSlot, HttpConn)>,
+    idle_threads: usize,
+    stopping: bool,
+}
+
+/// Bounded pool of reusable client handler threads (avoids spawning a thread per request).
+#[derive(Default)]
+struct ClientPool {
+    queue: Mutex<ClientQueue>,
+    ready: Condvar,
+}
+
 struct Service {
     config: ServiceConfig,
     state: Mutex<PoolState>,
     changed: Condvar,
     stats: Stats,
     accepting: AtomicBool,
-    /// Accepted connections not finished yet.
+    /// Connections currently handling a request (excludes parked idle keep-alive sockets).
     active: AtomicU64,
+    idle_pool: IdlePool,
+    client_pool: ClientPool,
 }
 
 fn describe_exit(status: ExitStatus) -> String {
@@ -368,114 +443,145 @@ impl Service {
 
     // --- Requests ---
 
-    fn handle_client(&self, mut client: TcpStream) {
-        let _ = client.set_nodelay(true);
-        let _ = client.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
-        let mut share = BodyShare::new(&self.config.http);
+    fn handle_client(&self, mut conn: HttpConn) {
+        let _ = conn.stream().set_nodelay(true);
+        let _ = conn.stream().set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
         let max_body = self.config.http.max_body;
-        let mut request = match read_http_request(&client, max_body, &mut share) {
-            RequestReadResult::Ok(r) => r,
-            RequestReadResult::Error(code, msg) => {
-                write_error(&mut client, code, msg, false);
-                return;
-            }
-            RequestReadResult::Closed => return,
-        };
-        let arrived = Instant::now();
-        let seq = self.stats.requests.fetch_add(1, Ordering::Relaxed) + 1;
-        // Without the query string, which often carries secrets.
-        let what = format!("{} {}", loggable(&request.method), loggable(&request.path));
-        let is_head = request.method == "HEAD";
-        let frame = ipc::encode_request(seq, &request);
-        // It is in the frame now. Requests can wait long, so one copy has to do.
-        request.body = Vec::new();
-
-        let mut worker = loop {
-            let mut w = match self.acquire(&client) {
-                Ok(w) => w,
-                Err(refused) => {
-                    self.stats.refused.fetch_add(1, Ordering::Relaxed);
-                    log(&format!("req={seq} \"{what}\" not started: {refused:?}"));
-                    if refused != Refused::ClientGone {
-                        write_error(&mut client, 503, "Service Unavailable", is_head);
-                    }
+        loop {
+            let mut share = BodyShare::new(&self.config.http);
+            let mut request = match read_http_request_from(&mut conn, max_body, &mut share) {
+                RequestReadResult::Ok(r) => r,
+                RequestReadResult::Error(code, msg) => {
+                    write_error(conn.stream_mut(), code, msg, false);
                     return;
                 }
+                RequestReadResult::Closed => return,
             };
-            let _ = w.reader.get_ref().set_write_timeout(Some(STARTUP_TIMEOUT));
-            // A worker acts only on complete frames, so if this write fails the request cannot
-            // have started and another worker may take it.
-            match ipc::write_frame(w.reader.get_mut(), ipc::TAG_REQUEST, &frame) {
-                Ok(()) => break w,
-                Err(e) => self.discard(w, &format!("did not accept a request: {e}")),
-            }
-        };
-        drop(frame);
-        drop(share);
-        let started = Instant::now();
-        worker.served += 1;
-        let mut relay = Relay {
-            client: &mut client,
-            http10: request.protocol == "HTTP/1.0",
-            is_head,
-            worker_header: self
-                .config
-                .worker_header
-                .then(|| format!("{}:{}", worker.id, worker.child.id())),
-            framing: None,
-            status: 0,
-            sent: 0,
-            client_ok: true,
-        };
-        let deadline = started + self.config.request_timeout + BACKSTOP_GRACE;
-        let outcome = relay.run(&mut worker, seq, deadline);
-        let (status, sent, answered) = (relay.status, relay.sent, relay.framing.is_some());
-        let aborted = !relay.client_ok;
-        let id = worker.id;
-        let pid = worker.child.id();
-        let detail = match outcome {
-            Ok(end) => {
-                let mut d = format!("peak={}", end.completion.peak_memory);
-                if let Some(l) = end.completion.limit {
-                    d.push_str(&format!(" limit={l:?}"));
-                }
-                self.release(worker, end.retire);
-                d
-            }
-            Err(e) => {
-                let blocked = is_timeout(&e);
-                let (code, text, why) = if blocked {
-                    self.stats.killed.fetch_add(1, Ordering::Relaxed);
-                    (
-                        504,
-                        "Gateway Timeout",
-                        "killed: no answer in time".to_string(),
-                    )
-                } else {
-                    self.stats.crashes.fetch_add(1, Ordering::Relaxed);
-                    (
-                        502,
-                        "Bad Gateway",
-                        format!("died during request {seq}: {e}"),
-                    )
+            let arrived = Instant::now();
+            let seq = self.stats.requests.fetch_add(1, Ordering::Relaxed) + 1;
+            // Without the query string, which often carries secrets.
+            let what = format!("{} {}", loggable(&request.method), loggable(&request.path));
+            let is_head = request.method == "HEAD";
+            let can_keep_alive = request.wants_keep_alive()
+                && conn.requests_served + 1 < MAX_KEEPALIVE_REQUESTS
+                && self.accepting.load(Ordering::SeqCst);
+            let frame = ipc::encode_request(seq, &request);
+            // It is in the frame now. Requests can wait long, so one copy has to do.
+            request.body = Vec::new();
+
+            let mut worker = loop {
+                let mut w = match self.acquire(conn.stream()) {
+                    Ok(w) => w,
+                    Err(refused) => {
+                        self.stats.refused.fetch_add(1, Ordering::Relaxed);
+                        log(&format!("req={seq} \"{what}\" not started: {refused:?}"));
+                        if refused != Refused::ClientGone {
+                            write_error(conn.stream_mut(), 503, "Service Unavailable", is_head);
+                        }
+                        return;
+                    }
                 };
-                self.discard(worker, &why);
-                if !answered {
-                    write_error(&mut client, code, text, is_head);
+                let _ = w.reader.get_ref().set_write_timeout(Some(STARTUP_TIMEOUT));
+                // A worker acts only on complete frames, so if this write fails the request cannot
+                // have started and another worker may take it.
+                match ipc::write_frame(w.reader.get_mut(), ipc::TAG_REQUEST, &frame) {
+                    Ok(()) => break w,
+                    Err(e) => self.discard(w, &format!("did not accept a request: {e}")),
                 }
-                // Otherwise the response stays visibly incomplete: closing without the final
-                // chunk, or short of Content-Length, tells the client not to trust it.
-                format!("failed={code}")
+            };
+            drop(frame);
+            drop(share);
+            let started = Instant::now();
+            worker.served += 1;
+            let mut relay = Relay {
+                client: conn.stream_mut(),
+                http10: request.protocol == "HTTP/1.0",
+                is_head,
+                want_keep_alive: can_keep_alive,
+                kept_alive: false,
+                worker_header: self
+                    .config
+                    .worker_header
+                    .then(|| format!("{}:{}", worker.id, worker.child.id())),
+                framing: None,
+                status: 0,
+                sent: 0,
+                client_ok: true,
+            };
+            let deadline = started + self.config.request_timeout + BACKSTOP_GRACE;
+            let outcome = relay.run(&mut worker, seq, deadline);
+            let (status, sent, answered, kept_alive, client_ok) = (
+                relay.status,
+                relay.sent,
+                relay.framing.is_some(),
+                relay.kept_alive,
+                relay.client_ok,
+            );
+            let aborted = !client_ok;
+            let id = worker.id;
+            let pid = worker.child.id();
+            let mut clean = false;
+            let detail = match outcome {
+                Ok(end) => {
+                    clean = true;
+                    let mut d = format!("peak={}", end.completion.peak_memory);
+                    if let Some(l) = end.completion.limit {
+                        d.push_str(&format!(" limit={l:?}"));
+                    }
+                    self.release(worker, end.retire);
+                    d
+                }
+                Err(e) => {
+                    let blocked = is_timeout(&e);
+                    let (code, text, why) = if blocked {
+                        self.stats.killed.fetch_add(1, Ordering::Relaxed);
+                        (
+                            504,
+                            "Gateway Timeout",
+                            "killed: no answer in time".to_string(),
+                        )
+                    } else {
+                        self.stats.crashes.fetch_add(1, Ordering::Relaxed);
+                        (
+                            502,
+                            "Bad Gateway",
+                            format!("died during request {seq}: {e}"),
+                        )
+                    };
+                    self.discard(worker, &why);
+                    if !answered {
+                        write_error(conn.stream_mut(), code, text, is_head);
+                    }
+                    // Otherwise the response stays visibly incomplete: closing without the final
+                    // chunk, or short of Content-Length, tells the client not to trust it.
+                    format!("failed={code}")
+                }
+            };
+            if self.config.access_log {
+                log(&format!(
+                    "req={seq} worker={id} pid={pid} \"{what}\" status={status} bytes={sent} \
+                     queue_us={} run_us={} {detail}{}",
+                    (started - arrived).as_micros(),
+                    started.elapsed().as_micros(),
+                    if aborted { " client=gone" } else { "" }
+                ));
             }
-        };
-        if self.config.access_log {
-            log(&format!(
-                "req={seq} worker={id} pid={pid} \"{what}\" status={status} bytes={sent} \
-                 queue_us={} run_us={} {detail}{}",
-                (started - arrived).as_micros(),
-                started.elapsed().as_micros(),
-                if aborted { " client=gone" } else { "" }
-            ));
+            conn.requests_served += 1;
+            if !(clean && kept_alive && client_ok && self.accepting.load(Ordering::SeqCst)) {
+                return;
+            }
+            if conn.has_buffered_bytes() {
+                continue;
+            }
+            match conn.peek_ready() {
+                Some(true) => continue,
+                Some(false) => return,
+                None => {
+                    let (stream, remote_addr, served) = conn.into_parts();
+                    self.idle_pool.park(stream, remote_addr, served);
+                    return;
+                }
+            }
         }
     }
 
@@ -605,6 +711,8 @@ impl Service {
     fn drain(&self, listener_addr: std::net::SocketAddr) -> bool {
         log("draining: no new connections");
         self.accepting.store(false, Ordering::SeqCst);
+        // Close parked idle keep-alive connections immediately so they never stall drain.
+        self.idle_pool.wake();
         // Wake the accept loop so that it closes the listening socket.
         let mut wake = listener_addr;
         if wake.ip().is_unspecified() {
@@ -617,6 +725,20 @@ impl Service {
             && cuaphp_os::terminate_requests() < 2
         {
             std::thread::sleep(Duration::from_millis(10));
+        }
+        self.idle_pool
+            .incoming
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        {
+            let mut cq = self
+                .client_pool
+                .queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            cq.stopping = true;
+            self.client_pool.ready.notify_all();
         }
         let left = self.active.load(Ordering::SeqCst);
         let idle = {
@@ -672,12 +794,25 @@ struct Relay<'a> {
     client: &'a mut TcpStream,
     http10: bool,
     is_head: bool,
+    want_keep_alive: bool,
+    kept_alive: bool,
     worker_header: Option<String>,
     /// Set once the head has been sent.
     framing: Option<Framing>,
     status: u16,
     sent: u64,
     client_ok: bool,
+}
+
+fn close_on_status(status: u16) -> bool {
+    matches!(status, 400 | 413 | 431 | 501 | 502 | 503 | 504 | 505)
+}
+
+fn script_requests_close(headers: &[(String, String)]) -> bool {
+    headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("connection")
+            && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close"))
+    })
 }
 
 impl Relay<'_> {
@@ -747,9 +882,14 @@ impl Relay<'_> {
         } else {
             Framing::Length(head.length.unwrap_or(body.len()))
         };
+        let keep_alive = self.want_keep_alive
+            && framing != Framing::Close
+            && !close_on_status(head.status)
+            && !script_requests_close(&head.headers);
         self.framing = Some(framing);
         self.status = head.status;
-        let mut out = response_head(head.status, &head.headers, framing);
+        self.kept_alive = keep_alive;
+        let mut out = response_head(head.status, &head.headers, framing, keep_alive);
         let send_body = !self.is_head && !body.is_empty() && framing != Framing::None;
         if send_body {
             out.extend_from_slice(body);
@@ -773,9 +913,14 @@ impl Relay<'_> {
                 None => Framing::Chunked,
             }
         };
+        let keep_alive = self.want_keep_alive
+            && framing != Framing::Close
+            && !close_on_status(head.status)
+            && !script_requests_close(&head.headers);
         self.framing = Some(framing);
         self.status = head.status;
-        let bytes = response_head(head.status, &head.headers, framing);
+        self.kept_alive = keep_alive;
+        let bytes = response_head(head.status, &head.headers, framing, keep_alive);
         self.write(&bytes);
     }
 
@@ -886,6 +1031,7 @@ pub fn run_service(mut config: ServiceConfig) -> Result<(), String> {
         }
     ));
 
+    let (idle_pool, wake_rx) = IdlePool::new().map_err(|e| e.to_string())?;
     let service = Arc::new(Service {
         config,
         state: Mutex::new(PoolState {
@@ -897,7 +1043,14 @@ pub fn run_service(mut config: ServiceConfig) -> Result<(), String> {
         stats: Stats::default(),
         accepting: AtomicBool::new(true),
         active: AtomicU64::new(0),
+        idle_pool,
+        client_pool: ClientPool::default(),
     });
+    let poller = Arc::clone(&service);
+    std::thread::Builder::new()
+        .name("idle-poll".to_string())
+        .spawn(move || idle_poll_loop(&poller, wake_rx))
+        .map_err(|e| e.to_string())?;
     let acceptor = Arc::clone(&service);
     std::thread::Builder::new()
         .name("accept".to_string())
@@ -910,12 +1063,167 @@ pub fn run_service(mut config: ServiceConfig) -> Result<(), String> {
     }
 }
 
-/// Decrements the active connection count when its thread ends, even by panic.
-struct ActiveGuard(Arc<Service>);
+/// Decrements the active connection count when its request finishes, even by panic.
+struct ActiveGuard<'a>(&'a Service);
 
-impl Drop for ActiveGuard {
+impl Drop for ActiveGuard<'_> {
     fn drop(&mut self) {
         self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Service {
+    fn dispatch_connection(self: &Arc<Self>, mut conn: HttpConn) {
+        if !self.accepting.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(slot) = ConnectionSlot::acquire() else {
+            self.stats.refused.fetch_add(1, Ordering::Relaxed);
+            let _ = conn
+                .stream()
+                .set_write_timeout(Some(Duration::from_millis(100)));
+            write_error(conn.stream_mut(), 503, "Service Unavailable", false);
+            return;
+        };
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let mut cq = self
+            .client_pool
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !cq.stopping && cq.idle_threads > cq.jobs.len() {
+            cq.jobs.push_back((slot, conn));
+            self.client_pool.ready.notify_one();
+            return;
+        }
+        drop(cq);
+        let svc = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("client".to_string())
+            .stack_size(256 * 1024)
+            .spawn(move || svc.client_thread_loop(slot, conn));
+        if spawned.is_err() {
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            log("cannot start a connection thread");
+        }
+    }
+
+    fn client_thread_loop(self: Arc<Self>, first_slot: ConnectionSlot, first_conn: HttpConn) {
+        let mut current = Some((first_slot, first_conn));
+        while let Some((slot, conn)) = current.take() {
+            {
+                let _guard = ActiveGuard(&self);
+                let _slot = slot;
+                self.handle_client(conn);
+            }
+            let mut cq = self
+                .client_pool
+                .queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(next) = cq.jobs.pop_front() {
+                    current = Some(next);
+                    break;
+                }
+                if cq.stopping {
+                    return;
+                }
+                cq.idle_threads += 1;
+                let (guard, timeout) = self
+                    .client_pool
+                    .ready
+                    .wait_timeout(cq, CLIENT_THREAD_IDLE)
+                    .unwrap_or_else(|e| e.into_inner());
+                cq = guard;
+                cq.idle_threads -= 1;
+                if let Some(next) = cq.jobs.pop_front() {
+                    current = Some(next);
+                    break;
+                }
+                if timeout.timed_out() || cq.stopping {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Multiplexes parked idle keep-alive sockets using `cuaphp_os::poll_readable`.
+fn idle_poll_loop(service: &Arc<Service>, mut wake_rx: UnixStream) {
+    let mut conns: Vec<IdleConn> = Vec::new();
+    let mut drain_buf = [0u8; 64];
+    loop {
+        {
+            let mut inc = service
+                .idle_pool
+                .incoming
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            conns.append(&mut inc);
+        }
+        if !service.accepting.load(Ordering::SeqCst) {
+            conns.clear();
+            return;
+        }
+        let now = Instant::now();
+        conns.retain(|c| c.expires > now);
+        while conns.len() > MAX_IDLE_KEEPALIVE {
+            conns.remove(0);
+        }
+        let timeout = conns
+            .iter()
+            .map(|c| c.expires.saturating_duration_since(now))
+            .min()
+            .unwrap_or(Duration::from_millis(200))
+            .min(Duration::from_millis(200));
+
+        let mut fds = Vec::with_capacity(1 + conns.len());
+        fds.push(wake_rx.as_fd());
+        for c in &conns {
+            fds.push(c.stream.as_fd());
+        }
+        let ready = match cuaphp_os::poll_readable(&fds, timeout) {
+            Ok(r) => r,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        };
+        drop(fds);
+
+        let mut woke_pipe = false;
+        let mut ready_conns = Vec::new();
+        for idx in ready {
+            if idx == 0 {
+                woke_pipe = true;
+            } else {
+                ready_conns.push(idx - 1);
+            }
+        }
+        if woke_pipe {
+            while wake_rx.read(&mut drain_buf).is_ok_and(|n| n > 0) {}
+        }
+        // Remove ready connections in descending index order so `swap_remove` stays valid.
+        ready_conns.sort_unstable();
+        for idx in ready_conns.into_iter().rev() {
+            let idle = conns.swap_remove(idx);
+            let expires = idle.expires;
+            let conn = HttpConn::from_parts(idle.stream, idle.remote_addr, idle.requests_served);
+            match conn.peek_ready() {
+                Some(true) => service.dispatch_connection(conn),
+                Some(false) => {}
+                None => {
+                    let (stream, remote_addr, requests_served) = conn.into_parts();
+                    conns.push(IdleConn {
+                        stream,
+                        remote_addr,
+                        requests_served,
+                        expires,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -925,7 +1233,7 @@ fn accept_loop(service: &Arc<Service>, listener: &TcpListener) {
         if !service.accepting.load(Ordering::SeqCst) {
             return;
         }
-        let mut client = match accepted {
+        let client = match accepted {
             Ok((c, _)) => c,
             Err(_) => {
                 // Usually out of descriptors: give running requests time to free some.
@@ -934,23 +1242,6 @@ fn accept_loop(service: &Arc<Service>, listener: &TcpListener) {
             }
         };
         let _ = client.set_read_timeout(Some(REQUEST_READ_DEADLINE));
-        let Some(slot) = ConnectionSlot::acquire() else {
-            service.stats.refused.fetch_add(1, Ordering::Relaxed);
-            let _ = client.set_write_timeout(Some(Duration::from_millis(100)));
-            write_error(&mut client, 503, "Service Unavailable", false);
-            continue;
-        };
-        service.active.fetch_add(1, Ordering::SeqCst);
-        let guard = ActiveGuard(Arc::clone(service));
-        let spawned = std::thread::Builder::new()
-            .name("client".to_string())
-            .stack_size(256 * 1024)
-            .spawn(move || {
-                let _slot = slot;
-                guard.0.handle_client(client);
-            });
-        if spawned.is_err() {
-            log("cannot start a connection thread");
-        }
+        service.dispatch_connection(HttpConn::new(client));
     }
 }

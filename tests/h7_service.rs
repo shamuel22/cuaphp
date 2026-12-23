@@ -83,7 +83,11 @@ impl Service {
     fn open(&self, path: &str) -> TcpStream {
         let mut s = TcpStream::connect(&self.addr).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        write!(s, "GET {path} HTTP/1.1\r\nHost: test\r\n\r\n").unwrap();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
         s
     }
 
@@ -896,7 +900,9 @@ fn request_bodies_share_one_limit() {
     let s = Service::start(&dir, &options);
     let start = |size: usize, now: usize| {
         let mut c = TcpStream::connect(&s.addr).unwrap();
-        let head = format!("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {size}\r\n\r\n");
+        let head = format!(
+            "POST / HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {size}\r\n\r\n"
+        );
         c.write_all(head.as_bytes()).unwrap();
         c.write_all(&vec![b'x'; now]).unwrap();
         c
@@ -922,4 +928,173 @@ fn request_bodies_share_one_limit() {
     // Everything has been given back.
     assert_eq!(Response::read(start(200_000, 200_000)).body, "200000");
     assert_eq!(s.stop().0, 0);
+}
+
+/// Read one HTTP response from a persistent connection without waiting for EOF.
+fn read_framed_response(reader: &mut BufReader<TcpStream>) -> Response {
+    let mut head = String::new();
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).unwrap();
+        assert!(n > 0, "unexpected EOF while reading headers: {head:?}");
+        if line == "\r\n" {
+            break;
+        }
+        head.push_str(&line);
+    }
+    let status = head
+        .split(' ')
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let cl = head
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .map(|(_, v)| v.trim().parse::<usize>().unwrap());
+    let mut body = Vec::new();
+    if let Some(len) = cl {
+        body.resize(len, 0);
+        reader.read_exact(&mut body).unwrap();
+    }
+    Response {
+        status,
+        head: head.trim_end_matches("\r\n").to_string(),
+        body: String::from_utf8_lossy(&body).into_owned(),
+        complete: true,
+    }
+}
+
+/// HTTP/1.1 keep-alive reuses the TCP socket across sequential and pipelined requests while
+/// preserving strict A->B->A request isolation and closing cleanly on HTTP/1.0, `Connection: close`,
+/// errors, or drain.
+#[test]
+fn http11_keep_alive_pipelining_isolation_and_drain() {
+    let dir = temp_dir("keepalive");
+    fs::write(
+        dir.join("index.php"),
+        r#"<?php
+$id = $_GET['id'] ?? 'none';
+if ($id === 'pollute') {
+    $GLOBALS['leaked'] = 'secret';
+    define('LEAKED_CONST', 1);
+    ini_set('precision', '4');
+    date_default_timezone_set('Asia/Tokyo');
+    header('X-Tag: polluted');
+    echo 'polluted';
+} elseif ($id === 'close') {
+    header('Connection: close');
+    echo 'bye';
+} else {
+    $clean = !isset($GLOBALS['leaked'])
+        && !defined('LEAKED_CONST')
+        && ini_get('precision') !== '4'
+        && date_default_timezone_get() !== 'Asia/Tokyo';
+    echo json_encode(['id' => $id, 'clean' => $clean]);
+}
+"#,
+    )
+    .unwrap();
+    let s = Service::start(&dir, &["--workers=1", "--drain-timeout=10"]);
+
+    // 1. Sequential keep-alive reuse + A->B->A isolation over one TCP socket (including idle poll
+    // parking between requests).
+    let stream = TcpStream::connect(&s.addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    for (req_path, expect_body) in [
+        ("/?id=a1", r#"{"id":"a1","clean":true}"#),
+        ("/?id=pollute", "polluted"),
+        ("/?id=a2", r#"{"id":"a2","clean":true}"#),
+    ] {
+        write!(
+            reader.get_mut(),
+            "GET {req_path} HTTP/1.1\r\nHost: test\r\n\r\n"
+        )
+        .unwrap();
+        let r = read_framed_response(&mut reader);
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, expect_body);
+        assert_eq!(
+            r.header("Connection").as_deref(),
+            Some("keep-alive"),
+            "{}",
+            r.head
+        );
+        // Pause briefly so the connection parks in `poll(2)` and wakes back up on the next request.
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    // 2. Pipelined HTTP/1.1 requests sent in a single write both succeed intact.
+    reader
+        .get_mut()
+        .write_all(
+            b"GET /?id=p1 HTTP/1.1\r\nHost: test\r\n\r\n\
+              GET /?id=p2 HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+        )
+        .unwrap();
+    let p1 = read_framed_response(&mut reader);
+    let p2 = read_framed_response(&mut reader);
+    assert_eq!(p1.body, r#"{"id":"p1","clean":true}"#);
+    assert_eq!(p1.header("Connection").as_deref(), Some("keep-alive"));
+    assert_eq!(p2.body, r#"{"id":"p2","clean":true}"#);
+    assert_eq!(p2.header("Connection").as_deref(), Some("close"));
+    let mut eof = [0u8; 1];
+    assert_eq!(
+        reader.read(&mut eof).unwrap(),
+        0,
+        "expected EOF after close"
+    );
+
+    // 3. HTTP/1.0 and script-requested `Connection: close` close immediately.
+    let mut h10 = TcpStream::connect(&s.addr).unwrap();
+    h10.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    h10.write_all(b"GET /?id=v10 HTTP/1.0\r\nHost: test\r\n\r\n")
+        .unwrap();
+    let r10 = Response::read(h10);
+    assert_eq!(r10.status, 200);
+    assert_eq!(r10.header("Connection").as_deref(), Some("close"));
+
+    let mut hclose = TcpStream::connect(&s.addr).unwrap();
+    hclose
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    hclose
+        .write_all(b"GET /?id=close HTTP/1.1\r\nHost: test\r\n\r\n")
+        .unwrap();
+    let rclose = Response::read(hclose);
+    assert_eq!(rclose.status, 200);
+    assert_eq!(rclose.body, "bye");
+    assert_eq!(rclose.header("Connection").as_deref(), Some("close"));
+
+    // 4. Parked idle keep-alive sockets must NOT stall graceful drain (drain-timeout=10s).
+    let idle_stream = TcpStream::connect(&s.addr).unwrap();
+    idle_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut idle_reader = BufReader::new(idle_stream);
+    idle_reader
+        .get_mut()
+        .write_all(b"GET /?id=parked HTTP/1.1\r\nHost: test\r\n\r\n")
+        .unwrap();
+    let parked = read_framed_response(&mut idle_reader);
+    assert_eq!(parked.status, 200);
+    assert_eq!(parked.header("Connection").as_deref(), Some("keep-alive"));
+    thread::sleep(Duration::from_millis(50));
+
+    let started_stop = Instant::now();
+    let (code, log) = s.stop();
+    let elapsed = started_stop.elapsed();
+    assert_eq!(code, 0, "{log}");
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "idle keep-alive connection stalled drain: {elapsed:?}\n{log}"
+    );
+    assert!(log.contains("unfinished=0"), "{log}");
+    // Peer receives EOF once drain closes the parked socket.
+    let mut buf = [0u8; 1];
+    assert_eq!(idle_reader.read(&mut buf).unwrap(), 0);
 }
