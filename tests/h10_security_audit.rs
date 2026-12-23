@@ -467,3 +467,133 @@ fn postgres_literals_follow_the_settings_of_the_server() {
         assert_eq!(out, expected);
     }
 }
+
+/// Standard output and error of a script, and how long it took. It may end with a fatal error,
+/// but not with a signal.
+fn attempt(options: &[&str], code: &str) -> (String, Duration) {
+    let started = std::time::Instant::now();
+    let out = Command::new(env!("CARGO_BIN_EXE_phpx"))
+        .args(options)
+        .args(["-r", code])
+        .output()
+        .expect("run phpx");
+    assert!(out.status.code().is_some(), "{:?}: {code}", out.status);
+    let text = [out.stdout, out.stderr].concat();
+    (
+        String::from_utf8_lossy(&text).into_owned(),
+        started.elapsed(),
+    )
+}
+
+/// Each of these runs for minutes or longer without a limit.
+#[test]
+fn time_limits_apply_within_built_in_functions() {
+    let shared = "$f = function () { $a = [1]; for ($i = 0; $i < 60; $i++) $a = [$a, $a]; return $a; }; $x = $f(); $y = $f();";
+    let scripts = [
+        "$a = range(1, 60000); array_udiff($a, range(60001, 120000), 'strcmp');".to_string(),
+        "$a = range(1, 60000); array_diff_ukey($a, array_fill(70000, 60000, 1), 'strcmp');"
+            .to_string(),
+        "hash_pbkdf2('sha256', 'p', 's', 2000000000);".to_string(),
+        "hash_pbkdf2('sha256', 'p', str_repeat('s', 1000000), 1, 50000000);".to_string(),
+        "preg_match('/[ab]{1,50000}[bc]/', str_repeat('a', 1000000));".to_string(),
+        "preg_split('/(*UTF)(?:x|[ab]{1,50000})[bc]/', str_repeat('a', 1000000));".to_string(),
+        "strtr(str_repeat('a', 1000000), ['b' => 1, str_repeat('b', 500000) => 2]);".to_string(),
+        format!("{shared} $x == $y;"),
+        format!("{shared} $x <=> $y;"),
+        format!("{shared} $x === $y;"),
+        format!("{shared} in_array($x, [$y]);"),
+        format!("{shared} $z = [$x, $y]; sort($z);"),
+    ];
+    std::thread::scope(|scope| {
+        for script in &scripts {
+            scope.spawn(move || {
+                let options = ["-d", "max_execution_time=1", "-d", "memory_limit=512M"];
+                let (text, time) = attempt(&options, script);
+                let expected = "Maximum execution time of 1 second exceeded";
+                assert!(text.contains(expected), "{script}: {text}");
+                assert!(time < Duration::from_secs(30), "{script}: {time:?}");
+            });
+        }
+    });
+}
+
+/// These took time in proportion to the product of two lengths.
+#[test]
+fn searches_and_string_offsets_take_linear_time() {
+    let (text, _) = attempt(
+        &["-d", "max_execution_time=20"],
+        r#"
+        $n = 400000;
+        $text = str_repeat('a', 2 * $n);
+        $needle = str_repeat('a', $n) . 'b';
+        $back = 'b' . str_repeat('a', $n);
+        var_dump(str_contains($text, $needle), strpos($text, $needle), stripos($text, $needle),
+            strrpos($text, $back), strstr($text, $needle), substr_count($text, $needle),
+            count(explode($needle, $text)), mb_strpos($text, $needle), mb_strrpos($text, $back),
+            mb_stristr($text, $needle), mb_substr_count($text, $needle));
+        wordwrap($text, 2 * $n, $needle, true) === $text and print("wrapped\n");
+        for ($i = 0; $i < 300000; $i++) $text[$i] = 'c';
+        echo substr_count($text, 'c'), "\n";
+        date_parse(str_repeat('a-', 200000));
+        strlen(hash_pbkdf2('sha256', str_repeat('p', 500000), 's', 1000)) === 64 and print("done\n");"#,
+    );
+    let expected = "bool(false)\nbool(false)\nbool(false)\nbool(false)\nbool(false)\nint(0)\nint(1)\nbool(false)\nbool(false)\nbool(false)\nint(0)\nwrapped\n300000\ndone\n";
+    assert_eq!(text, expected);
+}
+
+/// The process must end with the usual error, not because the allocator gave up.
+#[test]
+fn memory_limits_apply_within_built_in_functions() {
+    let dir = TempDir::new("memory");
+    let path = dir.0.join("lines");
+    fs::write(&path, vec![b'\n'; 8_000_000]).unwrap();
+    let path = path.display();
+    let scripts = [
+        format!("count(file('{path}'));"),
+        "str_getcsv(str_repeat(',', 8000000), ',', '\"', '');".to_string(),
+        "$f = fopen('php://memory', 'w+'); fwrite($f, str_repeat(',', 8000000)); rewind($f); fgetcsv($f, null, ',', '\"', '');".to_string(),
+        "str_word_count(str_repeat('a ', 4000000), 1);".to_string(),
+        "preg_split('/(,)/', str_repeat(',', 8000000), -1, PREG_SPLIT_DELIM_CAPTURE);".to_string(),
+        "preg_match_all('/,/', str_repeat(',', 8000000), $m);".to_string(),
+        "ob_start(); pack('H*', str_repeat('z', 8000000));".to_string(),
+    ];
+    std::thread::scope(|scope| {
+        for script in &scripts {
+            scope.spawn(move || {
+                let options = ["-d", "memory_limit=32M", "-d", "display_errors=1"];
+                let (text, _) = attempt(&options, script);
+                assert!(
+                    text.contains("Allowed memory size of 33554432 bytes exhausted"),
+                    "{script}: {}",
+                    text.chars().take(300).collect::<String>()
+                );
+            });
+        }
+    });
+}
+
+#[test]
+fn built_in_functions_follow_php_on_hostile_text() {
+    check_fixture("hostile_text");
+}
+
+/// The supervisor ends a worker that sends it a response head it cannot accept.
+#[test]
+fn response_heads_stay_acceptable() {
+    let out = run(r#"
+        ini_set('display_errors', '1');
+        for ($i = 0; $i < 20000; $i++) @header("X-$i: " . str_repeat('v', 100));
+        echo count(headers_list()) < 3000 ? 'cut ' : 'all ';
+        @header('HTTP/1.1 99 Low'); @header('X: y', true, 7);
+        echo json_encode(error_get_last()['message']);"#);
+    assert_eq!(out, "cut \"The headers of the response are too large\"");
+}
+
+/// A certificate that any public authority signed says nothing about the server if its name is not
+/// checked.
+#[test]
+fn verify_ca_needs_a_root_certificate() {
+    let server = [b"S".to_vec()];
+    let (out, _) = with_fake_postgres("sslmode=verify-ca", &server, "echo 'connected';");
+    assert!(out.contains("verify-ca needs sslrootcert"), "{out}");
+}

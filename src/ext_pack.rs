@@ -134,6 +134,8 @@ fn pack(vm: &mut Vm, c: &mut Call) -> NativeResult {
                         nibbles.push(match char::from(b).to_digit(16) {
                             Some(d) => d as u8,
                             None => {
+                                // A warning costs far more than the digit it is about.
+                                vm.spend(c.frames, 1024)?;
                                 c.warn(
                                     vm,
                                     format!("Type {shown}: illegal hex digit {}", char::from(b)),

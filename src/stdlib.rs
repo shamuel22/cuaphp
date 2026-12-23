@@ -1130,7 +1130,9 @@ impl Vm {
                     self.emit_warning(host, msg, unit_id, line);
                     return Ok(Some(BuiltinOutcome::Value(Value::Null)));
                 }
-                self.http.add_header(&line_str, replace, code);
+                if let Err(msg) = self.http.add_header(&line_str, replace, code) {
+                    self.emit_warning(host, msg, unit_id, line);
+                }
                 Ok(Some(BuiltinOutcome::Value(Value::Null)))
             }
             b"http_response_code" => {
@@ -1260,9 +1262,12 @@ impl Vm {
                     self.emit_warning(host, msg, unit_id, line);
                     return BuiltinOutcome::Value(Value::Bool(false));
                 }
-                self.http
-                    .add_header(&format!("Set-Cookie: {cookie}"), false, None);
-                BuiltinOutcome::Value(Value::Bool(true))
+                let header = format!("Set-Cookie: {cookie}");
+                let added = self.http.add_header(&header, false, None);
+                if let Err(msg) = added {
+                    self.emit_warning(host, msg, unit_id, line);
+                }
+                BuiltinOutcome::Value(Value::Bool(added.is_ok()))
             }
             Err((class, msg)) => BuiltinOutcome::Throw(self.alloc_exc(
                 class,

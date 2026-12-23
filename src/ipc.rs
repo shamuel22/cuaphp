@@ -35,11 +35,14 @@ fn invalid(what: &str) -> io::Error {
 
 pub(crate) fn write_frame(w: &mut impl Write, tag: u8, payload: &[u8]) -> io::Result<()> {
     let len = u32::try_from(payload.len()).map_err(|_| invalid("too large"))?;
-    let mut frame = Vec::with_capacity(5 + payload.len());
+    // The usual frame goes out in one write. A large one is not worth another copy.
+    let (first, rest) = payload.split_at(payload.len().min(MAX_CHUNK));
+    let mut frame = Vec::with_capacity(5 + first.len());
     frame.push(tag);
     frame.extend_from_slice(&len.to_le_bytes());
-    frame.extend_from_slice(payload);
-    w.write_all(&frame)
+    frame.extend_from_slice(first);
+    w.write_all(&frame)?;
+    w.write_all(rest)
 }
 
 /// Read one frame of at most `max` payload bytes. `None` at a clean end of stream.
@@ -266,6 +269,7 @@ pub(crate) fn encode_request(seq: u64, r: &Request) -> Vec<u8> {
             .collect::<Vec<_>>()
             .into_iter(),
     );
+    e.0.reserve_exact(8 + r.body.len());
     e.bytes(&r.body);
     e.0
 }

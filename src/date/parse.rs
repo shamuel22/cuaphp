@@ -878,9 +878,11 @@ const FORMATS: &[Format] = &[
             return Some(Item::Zone(zone));
         }
         let start = s.at;
-        while s.peek().is_some_and(|c| {
-            c.is_ascii_alphabetic() || s.at > start && matches!(c, b'/' | b'_' | b'-')
-        }) {
+        let in_name = |c: u8, at: usize| {
+            c.is_ascii_alphabetic() || at > start && matches!(c, b'/' | b'_' | b'-')
+        };
+        // Looking further ahead at every place would take time quadratic in the text.
+        while s.at - start <= LONGEST_ZONE && s.peek().is_some_and(|c| in_name(c, s.at)) {
             s.at += 1;
         }
         // A sign belongs to the name only if the name exists (`Etc/GMT+5`).
@@ -890,7 +892,9 @@ const FORMATS: &[Format] = &[
                 break None;
             }
             let text = std::str::from_utf8(&s.b[start..end]).ok()?;
-            if let Some(zone) = Zone::parse(text) {
+            if text.len() <= LONGEST_ZONE
+                && let Some(zone) = Zone::parse(text)
+            {
                 break Some(zone);
             }
             match text.rfind(['+', '-']) {
@@ -902,6 +906,10 @@ const FORMATS: &[Format] = &[
             s.at = end;
         } else {
             (s.at > start).then_some(())?;
+            // The unknown name is one problem, however long it is.
+            while s.peek().is_some_and(|c| in_name(c, s.at)) {
+                s.at += 1;
+            }
         }
         if open {
             s.one(b")");
@@ -909,6 +917,9 @@ const FORMATS: &[Format] = &[
         Some(Item::Zone(zone))
     },
 ];
+
+/// Longer than the name of any time zone. Each prefix of a name can cost a look into the database.
+const LONGEST_ZONE: usize = 64;
 
 pub(crate) fn parse(text: &[u8]) -> Parsed {
     let lower = text.to_ascii_lowercase();

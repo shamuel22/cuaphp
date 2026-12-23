@@ -468,25 +468,26 @@ impl Vm {
 
     // --- Locations ---
 
-    /// Value stored at a location, as it is there (possibly a reference). Borrowed.
-    fn peek(&self, frames: &[CallFrame], held: &[Value], loc: &Loc) -> Value {
+    /// Value stored at a location, as it is there (possibly a reference). Not to be cloned if it
+    /// is a string, which can be long: writing to its offsets one by one would take a copy each.
+    fn peek<'a>(&'a self, frames: &'a [CallFrame], held: &'a [Value], loc: &Loc) -> &'a Value {
         match loc {
-            Loc::Slot(r) => frames.last().expect("active frame").regs[r.0 as usize].clone(),
-            Loc::Ref(rid) => self.heap.ref_val(*rid).clone(),
-            Loc::Elem(id, k) => self
-                .heap
-                .array(*id)
-                .get(k)
-                .cloned()
-                .unwrap_or(Value::Undefined),
-            Loc::Prop(oid, k) => self
-                .heap
-                .object(*oid)
-                .props
-                .get(k)
-                .cloned()
-                .unwrap_or(Value::Undefined),
-            Loc::Temp(i) => held[*i].clone(),
+            Loc::Slot(r) => &frames.last().expect("active frame").regs[r.0 as usize],
+            Loc::Ref(rid) => self.heap.ref_val(*rid),
+            Loc::Elem(id, k) => self.heap.array(*id).get(k).unwrap_or(&Value::Undefined),
+            Loc::Prop(oid, k) => {
+                let props = &self.heap.object(*oid).props;
+                props.get(k).unwrap_or(&Value::Undefined)
+            }
+            Loc::Temp(i) => &held[*i],
+        }
+    }
+
+    /// Value at a location for a decision on its type: a string is left out as an empty one.
+    fn kind(&self, frames: &[CallFrame], held: &[Value], loc: &Loc) -> Value {
+        match self.peek(frames, held, loc) {
+            Value::Bytes(_) => Value::Bytes(Vec::new()),
+            v => v.clone(),
         }
     }
 
@@ -531,7 +532,7 @@ impl Vm {
     /// Follow a reference stored at `loc`.
     fn settle(&self, frames: &[CallFrame], held: &[Value], loc: Loc) -> Loc {
         match self.peek(frames, held, &loc) {
-            Value::Ref(rid) => Loc::Ref(rid),
+            Value::Ref(rid) => Loc::Ref(*rid),
             _ => loc,
         }
     }
@@ -551,7 +552,7 @@ impl Vm {
         loc: Loc,
     ) -> Res<Container> {
         let loc = self.settle(frames, held, loc);
-        match self.peek(frames, held, &loc) {
+        match self.kind(frames, held, &loc) {
             Value::Array(id) => {
                 if self.heap.array_refcount(id) == 1 {
                     return Ok(Container::Array(id));
@@ -913,7 +914,7 @@ impl Vm {
             self.heap.retain_ref(rid);
             return rid;
         }
-        if let Value::Ref(rid) = self.peek(frames, held, &loc) {
+        if let Value::Ref(rid) = *self.peek(frames, held, &loc) {
             self.heap.retain_ref(rid);
             return rid;
         }
@@ -941,7 +942,7 @@ impl Vm {
             let (loc, last) = vm.walk(frames, host, held, path)?;
             if let Value::Bytes(_) = {
                 let loc = vm.settle(frames, held, loc.clone());
-                vm.peek(frames, held, &loc)
+                vm.kind(frames, held, &loc)
             } {
                 let msg = if last.is_some() {
                     "Cannot create references to/from string offsets"
@@ -1009,7 +1010,7 @@ impl Vm {
             let mut loc = path.root.clone();
             for k in prefix {
                 let at = vm.settle(frames, held, loc.clone());
-                match vm.peek(frames, held, &at) {
+                match vm.kind(frames, held, &at) {
                     Value::Undefined | Value::Null | Value::Bool(false) => return Ok(()),
                     Value::Array(id) => {
                         let k = vm.array_offset(frames, host, k)?;
@@ -1029,7 +1030,7 @@ impl Vm {
                 loc = vm.descend(frames, host, held, loc, Some(k))?;
             }
             let at = vm.settle(frames, held, loc.clone());
-            match vm.peek(frames, held, &at) {
+            match vm.kind(frames, held, &at) {
                 Value::Undefined | Value::Null => Ok(()),
                 Value::Bool(false) => {
                     let msg = "Automatic conversion of false to array is deprecated";

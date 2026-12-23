@@ -885,3 +885,41 @@ fn malformed_requests_do_not_reach_a_worker() {
     );
     assert!(s.stop().1.contains("requests=1 "));
 }
+
+/// Bodies of an acceptable size must not exhaust the memory of the supervisor together.
+#[test]
+fn request_bodies_share_one_limit() {
+    let dir = temp_dir("bodies");
+    let script = "<?php echo strlen(file_get_contents('php://input'));";
+    fs::write(dir.join("index.php"), script).unwrap();
+    let options = ["--workers=1", "--max-body=200000", "--max-bodies=300000"];
+    let s = Service::start(&dir, &options);
+    let start = |size: usize, now: usize| {
+        let mut c = TcpStream::connect(&s.addr).unwrap();
+        let head = format!("POST / HTTP/1.1\r\nHost: x\r\nContent-Length: {size}\r\n\r\n");
+        c.write_all(head.as_bytes()).unwrap();
+        c.write_all(&vec![b'x'; now]).unwrap();
+        c
+    };
+    // The first client keeps its place in memory for as long as it takes. If the second one is
+    // faster, the first is refused, and they start again.
+    let end = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(Instant::now() < end, "never refused");
+        let mut slow = start(200_000, 199_999);
+        if !(0..20).any(|_| Response::read(start(150_000, 150_000)).status == 503) {
+            continue;
+        }
+        assert_eq!(Response::read(start(5, 5)).body, "5");
+        slow.write_all(b"x").unwrap();
+        let answer = Response::read(slow);
+        if answer.status == 200 {
+            assert_eq!(answer.body, "200000");
+            break;
+        }
+        assert_eq!(answer.status, 503);
+    }
+    // Everything has been given back.
+    assert_eq!(Response::read(start(200_000, 200_000)).body, "200000");
+    assert_eq!(s.stop().0, 0);
+}

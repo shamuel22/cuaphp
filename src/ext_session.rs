@@ -261,7 +261,7 @@ fn session_start(vm: &mut Vm, c: &mut Call) -> NativeResult {
         return Ok(Value::Bool(false));
     }
     if !from_cookie {
-        send_cookie(vm);
+        send_cookie(vm, c);
     }
     limit_caching(vm, c);
     let file = vm.units.get(c.unit.0).and_then(|u| u.source_path.clone());
@@ -461,11 +461,11 @@ fn regenerate(vm: &mut Vm, c: &mut Call) -> NativeResult {
         return Ok(Value::Bool(false));
     }
     let _ = data_path(&vm.http.session_dir, &vm.http.session.id).and_then(|p| create(&p, true));
-    send_cookie(vm);
+    send_cookie(vm, c);
     Ok(Value::Bool(true))
 }
 
-fn send_cookie(vm: &mut Vm) {
+fn send_cookie(vm: &mut Vm, c: &mut Call) {
     let ini = |name: &str| vm.ini.get(name).unwrap_or("").to_string();
     let on = |name: &str| !matches!(vm.ini.get(name), None | Some("" | "0"));
     let name = ini("session.name");
@@ -501,8 +501,10 @@ fn send_cookie(vm: &mut Vm) {
     vm.http
         .headers
         .retain(|(k, v)| !(k.eq_ignore_ascii_case("set-cookie") && v.starts_with(&prefix)));
-    vm.http
-        .add_header(&format!("Set-Cookie: {cookie}"), false, None);
+    let header = format!("Set-Cookie: {cookie}");
+    if let Err(msg) = vm.http.add_header(&header, false, None) {
+        c.warn(vm, msg);
+    }
 }
 
 fn http_date(ts: i64) -> String {
@@ -510,7 +512,7 @@ fn http_date(ts: i64) -> String {
 }
 
 /// Headers that keep shared caches from storing personal pages (`session.cache_limiter`).
-fn limit_caching(vm: &mut Vm, c: &Call) {
+fn limit_caching(vm: &mut Vm, c: &mut Call) {
     const PAST: &str = "Expires: Thu, 19 Nov 1981 08:52:00 GMT";
     let seconds = vm.ini.number("session.cache_expire").saturating_mul(60);
     let mut headers = match vm.ini.get("session.cache_limiter").unwrap_or("") {
@@ -541,7 +543,9 @@ fn limit_caching(vm: &mut Vm, c: &Call) {
         }
     }
     for header in headers {
-        vm.http.add_header(&header, true, None);
+        if let Err(msg) = vm.http.add_header(&header, true, None) {
+            c.warn(vm, msg);
+        }
     }
 }
 

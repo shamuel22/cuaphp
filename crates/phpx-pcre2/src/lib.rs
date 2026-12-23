@@ -2,10 +2,11 @@
 //!
 //! Contract: a [`Regex`] owns one compiled pattern, a [`Search`] borrows a pattern and a subject
 //! and owns the match data. All offsets handed out lie within the subject. Matching stops at the
-//! given limits.
+//! given limits, or when the caller's [`Expired`] says so.
 
 use std::ffi::{c_int, c_void};
 use std::ptr;
+use std::time::{Duration, Instant};
 
 macro_rules! opaque {
     ($($name:ident)*) => {$(
@@ -40,9 +41,17 @@ const INFO_NAMETABLE: u32 = 19;
 
 const ERROR_NOMATCH: c_int = -1;
 const ERROR_BADUTFOFFSET: c_int = -36;
+const ERROR_CALLOUT: c_int = -37;
 const ERROR_MATCHLIMIT: c_int = -47;
 const ERROR_DEPTHLIMIT: c_int = -53;
 const ERROR_HEAPLIMIT: c_int = -63;
+/// Item put before every pattern. It makes PCRE2 call [`on_attempt`] wherever it tries to match:
+/// the match limit is for one place only, and a subject can have millions of them.
+const CALLOUT: &[u8] = b"(?C)";
+/// Attempts between two looks at the clock, and the time between two questions whether the time is
+/// up, which can take a system call.
+const ATTEMPTS: u32 = 16;
+const INTERVAL: Duration = Duration::from_millis(1);
 /// Most memory one match may use for backtracking.
 const HEAP_LIMIT_KIB: u32 = 64 * 1024;
 
@@ -67,6 +76,11 @@ unsafe extern "C" {
     fn pcre2_set_match_limit_8(mcontext: *mut MatchContext, value: u32) -> c_int;
     fn pcre2_set_depth_limit_8(mcontext: *mut MatchContext, value: u32) -> c_int;
     fn pcre2_set_heap_limit_8(mcontext: *mut MatchContext, value: u32) -> c_int;
+    fn pcre2_set_callout_8(
+        mcontext: *mut MatchContext,
+        callout: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>,
+        callout_data: *mut c_void,
+    ) -> c_int;
     fn pcre2_match_8(
         code: *const Code,
         subject: *const u8,
@@ -88,7 +102,45 @@ pub enum MatchError {
     BadUtf8,
     /// The offset is within a UTF-8 character.
     BadOffset,
+    /// The time is up.
+    Expired,
     Other,
+}
+
+/// Whether matching should stop. Must not panic. `None` if it never has to, which is faster.
+pub type Expired = Option<fn() -> bool>;
+
+struct Watch {
+    expired: fn() -> bool,
+    attempts: u32,
+    asked: Instant,
+}
+
+/// Called by PCRE2 at the start of each attempt to match, and for callouts of the pattern itself.
+unsafe extern "C" fn on_attempt(_: *mut c_void, data: *mut c_void) -> c_int {
+    // SAFETY: `find` passes its `Watch` here, which is alive and not used by anything else while
+    // PCRE2 runs.
+    let watch = unsafe { &mut *data.cast::<Watch>() };
+    watch.attempts = watch.attempts.wrapping_add(1);
+    if !watch.attempts.is_multiple_of(ATTEMPTS) || watch.asked.elapsed() < INTERVAL {
+        return 0;
+    }
+    watch.asked = Instant::now();
+    if (watch.expired)() { ERROR_CALLOUT } else { 0 }
+}
+
+/// Length of the settings such as `(*UTF)` and `(*LIMIT_MATCH=9)`, which must come first.
+fn settings(pattern: &[u8]) -> usize {
+    let mut at = 0;
+    while let Some(item) = pattern[at..].strip_prefix(b"(*") {
+        let name = |b: &&u8| b.is_ascii_uppercase() || b.is_ascii_digit() || b"_=".contains(b);
+        let len = item.iter().take_while(name).count();
+        if len == 0 || item.get(len) != Some(&b')') {
+            break;
+        }
+        at += len + 3;
+    }
+    at
 }
 
 /// A compiled pattern.
@@ -103,6 +155,8 @@ pub struct Regex {
 impl Regex {
     /// Compile a pattern, without delimiters. The error is PCRE2's message and offset.
     pub fn new(pattern: &[u8], options: u32) -> Result<Self, String> {
+        let start = settings(pattern);
+        let pattern = [&pattern[..start], CALLOUT, &pattern[start..]].concat();
         let mut error: c_int = 0;
         let mut offset: usize = 0;
         // SAFETY: `pattern` is valid for its length (PCRE2 copies what it needs), both
@@ -123,6 +177,9 @@ impl Regex {
             let len = unsafe { pcre2_get_error_message_8(error, buf.as_mut_ptr(), buf.len()) };
             let len = usize::try_from(len).unwrap_or(0).min(buf.len());
             let msg = String::from_utf8_lossy(&buf[..len]);
+            if offset > start {
+                offset = offset.saturating_sub(CALLOUT.len()).max(start);
+            }
             return Err(format!("{msg} at offset {offset}"));
         }
         let mut regex = Self {
@@ -187,6 +244,7 @@ pub struct Search<'a> {
     /// Both never null, freed once in `drop`.
     data: *mut MatchData,
     limits: *mut MatchContext,
+    watch: Option<Watch>,
     /// Offset from which the subject is known to be valid UTF-8.
     valid_from: Option<usize>,
     /// Groups the last successful match has set.
@@ -194,7 +252,13 @@ pub struct Search<'a> {
 }
 
 impl<'a> Search<'a> {
-    pub fn new(regex: &'a Regex, subject: &'a [u8], match_limit: u32, depth_limit: u32) -> Self {
+    pub fn new(
+        regex: &'a Regex,
+        subject: &'a [u8],
+        match_limit: u32,
+        depth_limit: u32,
+        expired: Expired,
+    ) -> Self {
         // SAFETY: `regex.code` is live; null contexts select the default allocator.
         let (data, limits) = unsafe {
             (
@@ -214,6 +278,11 @@ impl<'a> Search<'a> {
             subject,
             data,
             limits,
+            watch: expired.map(|expired| Watch {
+                expired,
+                attempts: 0,
+                asked: Instant::now(),
+            }),
             valid_from: None,
             found: 0,
         }
@@ -239,7 +308,12 @@ impl<'a> Search<'a> {
         // SAFETY: the subject is valid for its length and `from` is within it. `data` was made
         // for this pattern. If PCRE2 is told to skip its UTF-8 check, an earlier call has done it
         // for this part of the subject, and `from` is not inside a character.
+        // `limits` is live, and `self.watch` stays where it is until the match is over.
         let result = unsafe {
+            if let Some(watch) = &mut self.watch {
+                let watch = ptr::from_mut(watch).cast::<c_void>();
+                pcre2_set_callout_8(self.limits, Some(on_attempt), watch);
+            }
             pcre2_match_8(
                 self.regex.code,
                 self.subject.as_ptr(),
@@ -256,6 +330,7 @@ impl<'a> Search<'a> {
         match result {
             ERROR_NOMATCH => Ok(false),
             ERROR_MATCHLIMIT | ERROR_HEAPLIMIT => Err(MatchError::MatchLimit),
+            ERROR_CALLOUT => Err(MatchError::Expired),
             ERROR_DEPTHLIMIT => Err(MatchError::DepthLimit),
             ERROR_BADUTFOFFSET => Err(MatchError::BadOffset),
             -23..=-3 => Err(MatchError::BadUtf8),
@@ -302,7 +377,31 @@ mod tests {
     use super::*;
 
     fn search<'a>(regex: &'a Regex, subject: &'a [u8]) -> Search<'a> {
-        Search::new(regex, subject, 1_000_000, 100_000)
+        Search::new(regex, subject, 1_000_000, 100_000, Some(|| false))
+    }
+
+    #[test]
+    fn a_match_ends_when_the_time_is_up() {
+        let subject = [b'a'; 100_000];
+        // Each place takes 200 steps, far from the limit for one.
+        for pattern in ["(?:a{1,200}|b)[cd]", "(*UTF)(*UCP)(?:b|a{1,200})[cd]"] {
+            let re = Regex::new(pattern.as_bytes(), 0).unwrap();
+            let mut late = Search::new(&re, &subject, 1_000_000, 100_000, Some(|| true));
+            assert_eq!(late.find(0, false), Err(MatchError::Expired), "{pattern}");
+            assert_eq!(search(&re, &subject).find(0, false), Ok(false));
+        }
+    }
+
+    #[test]
+    fn errors_are_placed_in_the_pattern_as_written() {
+        let offset = |pattern: &[u8]| {
+            let error = Regex::new(pattern, 0).err().expect("an error");
+            error.rsplit(' ').next().unwrap().parse::<usize>().unwrap()
+        };
+        assert_eq!(offset(b"*a"), 0);
+        assert_eq!(offset(b"(*UTF8)*a"), 7);
+        assert_eq!(offset(b"a("), 2);
+        assert_eq!(offset(b"(*UTF8)a("), 9);
     }
 
     #[test]
@@ -342,7 +441,7 @@ mod tests {
     fn limits_and_errors() {
         let re = Regex::new(b"(a+)+$", 0).unwrap();
         let subject = [&[b'a'; 40][..], b"!"].concat();
-        let mut s = Search::new(&re, &subject, 1000, 100_000);
+        let mut s = Search::new(&re, &subject, 1000, 100_000, None);
         assert_eq!(s.find(0, false), Err(MatchError::MatchLimit));
         let error = Regex::new(b"(a", 0).err().unwrap();
         assert_eq!(error, "missing closing parenthesis at offset 2");

@@ -2,6 +2,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::budget::{WORK_INTERVAL, time_is_up};
 use crate::bytecode::{ClassKind, ConstId, FuncRef, TypeHint, UnitId, Visibility};
 use crate::tables::{NameMap, PropMap};
 use crate::value::Value;
@@ -621,6 +622,8 @@ pub struct Heap {
     /// Nesting of the running recursive comparison, and whether one went too deep.
     compare_depth: Cell<u32>,
     compare_overflow: Cell<bool>,
+    /// Elements compared since the last look at the clocks.
+    compare_work: Cell<usize>,
 }
 
 /// Nested containers a comparison descends into before giving up, like PHP's recursion guard.
@@ -700,6 +703,7 @@ impl Heap {
             free_handles: self.free_handles.clone(),
             compare_depth: Cell::new(0),
             compare_overflow: Cell::new(false),
+            compare_work: Cell::new(0),
         })
     }
 
@@ -741,9 +745,20 @@ impl Heap {
         }
     }
 
-    /// Run a comparison one level deeper; `None` once the nesting is too deep to be finite.
-    pub(crate) fn compare_nested<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+    /// Compare up to `elements` elements one level deeper. `None` once the nesting is too deep to
+    /// be finite, or the time is up: arrays that share their elements can take time exponential in
+    /// their size.
+    pub(crate) fn compare_nested<T>(&self, elements: usize, f: impl FnOnce() -> T) -> Option<T> {
         let depth = self.compare_depth.get();
+        let work = self.compare_work.get().saturating_add(elements + 1);
+        if work < WORK_INTERVAL / 8 {
+            self.compare_work.set(work);
+        } else {
+            self.compare_work.set(0);
+            if time_is_up() {
+                self.compare_overflow.set(true);
+            }
+        }
         if depth >= MAX_COMPARE_DEPTH || self.compare_overflow.get() {
             self.compare_overflow.set(true);
             return None;

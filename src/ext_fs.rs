@@ -5,6 +5,7 @@ use std::io::{self, IsTerminal, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
+use crate::budget::ELEMENT;
 use crate::capability::{Checked, WriteMode};
 use crate::heap::{ArrayKey, PhpArray};
 use crate::native::{Call, Fail, NativeDecl, NativeResult, array_value, string};
@@ -188,21 +189,6 @@ impl Stream {
             return Ok(false);
         }
         Ok(true)
-    }
-
-    /// The rest of the current line with its end; empty at the end of the file.
-    pub(crate) fn line(&mut self) -> Vec<u8> {
-        let mut scanned = 0;
-        loop {
-            let window = &self.buf[self.pos..];
-            if let Some(i) = window[scanned..].iter().position(|b| *b == b'\n') {
-                return self.take(scanned + i + 1);
-            }
-            scanned = window.len();
-            if !matches!(self.fill(), Ok(true)) {
-                return self.take(usize::MAX);
-            }
-        }
     }
 
     fn available(&self) -> usize {
@@ -400,6 +386,7 @@ fn file(vm: &mut Vm, c: &mut Call) -> NativeResult {
     };
     let mut out = PhpArray::new();
     for line in data.split_inclusive(|b| *b == b'\n') {
+        vm.spend(c.frames, ELEMENT + line.len())?;
         let mut line = line;
         if flags & IGNORE_NEW_LINES != 0 {
             line = line.strip_suffix(b"\n").unwrap_or(line);
@@ -572,9 +559,8 @@ fn stream_get_line(vm: &mut Vm, c: &mut Call) -> NativeResult {
             if !end.is_empty() {
                 // The delimiter may have arrived in two pieces.
                 let from = scanned.saturating_sub(end.len() - 1);
-                let found = window[from..]
-                    .windows(end.len())
-                    .position(|w| w == end.as_slice());
+                vm.spend(c.frames, window.len() - from)?;
+                let found = crate::search::find(&window[from..], &end);
                 if let Some(i) = found.map(|i| from + i).filter(|i| *i <= max) {
                     let line = s.take(i);
                     s.take(end.len());
@@ -739,27 +725,37 @@ fn fgets(vm: &mut Vm, c: &mut Call) -> NativeResult {
         if !s.readable {
             return not_readable(vm, c);
         }
-        let mut scanned = 0;
-        loop {
-            let window = &s.buf[s.pos..];
-            if let Some(i) = window[scanned..].iter().position(|b| *b == b'\n') {
-                return Ok(Value::Bytes(s.take((scanned + i + 1).min(max))));
-            }
-            scanned = window.len();
-            if scanned >= max {
-                return Ok(Value::Bytes(s.take(max)));
-            }
-            vm.reserve_memory(c.frames, scanned)?;
-            if !matches!(s.fill(), Ok(true)) {
-                let rest = s.take(max);
-                return Ok(if rest.is_empty() {
-                    Value::Bool(false)
-                } else {
-                    Value::Bytes(rest)
-                });
-            }
-        }
+        let line = read_line(vm, c, s, max)?;
+        Ok(if line.is_empty() && max > 0 {
+            Value::Bool(false)
+        } else {
+            Value::Bytes(line)
+        })
     })
+}
+
+/// The next line with its end, or as much of it as `max` bytes. Empty at the end of the stream.
+pub(crate) fn read_line(
+    vm: &mut Vm,
+    c: &Call,
+    s: &mut Stream,
+    max: usize,
+) -> Result<Vec<u8>, Fail> {
+    let mut scanned = 0;
+    loop {
+        let window = &s.buf[s.pos..];
+        if let Some(i) = window[scanned..].iter().position(|b| *b == b'\n') {
+            return Ok(s.take((scanned + i + 1).min(max)));
+        }
+        scanned = window.len();
+        if scanned >= max {
+            return Ok(s.take(max));
+        }
+        vm.reserve_memory(c.frames, scanned)?;
+        if !matches!(s.fill(), Ok(true)) {
+            return Ok(s.take(max));
+        }
+    }
 }
 
 fn fgetc(vm: &mut Vm, c: &mut Call) -> NativeResult {

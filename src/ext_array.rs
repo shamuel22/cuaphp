@@ -2,6 +2,7 @@
 
 use std::cmp::Ordering;
 
+use crate::budget::ELEMENT;
 use crate::heap::{ArrayId, ArrayKey, PhpArray};
 use crate::native::{Call, Fail, NativeDecl, NativeResult, array_value};
 use crate::value::{Number, Value, given_type_name, parse_strict_numeric_string};
@@ -361,6 +362,8 @@ fn compare_user(
     b: &Value,
     warned: &mut bool,
 ) -> Result<i64, Fail> {
+    // The dispatch loop, which checks the limits, does not run for a built-in function.
+    vm.spend(c.frames, ELEMENT)?;
     let v = call(vm, c, f, &[a, b])?;
     if let Value::Bool(greater) = v {
         if !std::mem::replace(warned, true) {
@@ -704,6 +707,8 @@ fn set_op(vm: &mut Vm, c: &mut Call, common: bool, values: Test, keys: Test) -> 
                 _ => {
                     let mut found = false;
                     for (m, (k2, w)) in theirs.iter().enumerate() {
+                        // Every pair may be compared, and by a built-in function at that.
+                        vm.spend(c.frames, ELEMENT)?;
                         let value_matches = match values {
                             Test::Ignore => true,
                             Test::User => {
@@ -2168,7 +2173,7 @@ fn explode(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let mut rest = c.bytes(1);
     let mut parts: Vec<&[u8]> = Vec::new();
     while limit < 0 || (parts.len() as i64) < limit.max(1) - 1 {
-        let Some(at) = crate::ext_string::find_bytes(rest, sep) else {
+        let Some(at) = crate::search::find(rest, sep) else {
             break;
         };
         if parts.len() == parts.capacity() {

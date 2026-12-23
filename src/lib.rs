@@ -42,6 +42,7 @@ pub mod pdo;
 pub mod pdo_pgsql;
 pub mod phpinfo;
 mod prelude;
+mod search;
 pub mod service;
 pub mod source;
 pub mod stdlib;

@@ -20,8 +20,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - PostgreSQL: the client refuses a server that changes the authentication method half-way or skips the proof that SCRAM requires. **It sends the password in clear text only over a verified TLS connection or to the same machine; `require_auth=password` allows it elsewhere.** The option `require_auth` of libpq is available.
 - PostgreSQL: `sslmode=require` with `sslrootcert` verifies the certificate, as in libpq. Connection strings follow libpq's grammar, with spaces around `=` and quoted values. **Options that PHPX does not support are errors.** They used to be ignored, even if they were about security.
 - PostgreSQL: `PDO::quote()` follows the `standard_conforming_strings` of the server.
+- PostgreSQL: **`sslmode=verify-ca` without `sslrootcert` is an error**, as in libpq. It used to accept a certificate from any public authority, for any host.
+- Time limits apply within built-in functions: comparisons of nested arrays and objects, regular expressions, `array_udiff()` and its relatives, `usort()` with a built-in callback, `hash_pbkdf2()`, and `strtr()`. Such a call used to run to its end, however long that took.
+- Searches for text, in `str_contains()`, `strpos()`, `explode()`, `mb_strpos()`, and others, take linear time whatever the text. So do time zone names in dates. Writing to the offsets of a long string no longer copies it. `hash_pbkdf2()` digests a long password once instead of in every round.
+- `memory_limit` applies while `file()`, `str_getcsv()`, `fgetcsv()`, `str_word_count()`, `preg_split()`, `preg_match_all()`, and `pack()` build their results. The process used to end instead, and with it the worker.
+- `parse_str()` accepts `max_input_vars` variables, with PHP's warning for more.
+- `strip_tags()` leaves `<` and `>` out of the tags it keeps, as PHP does. A tag nested in an allowed one, or in its quotes, used to get through: with `<b>` allowed, `<b <script>…</script>>` kept the script.
+- Numeric strings beyond 64 bits are compared as text if they are the same as floats, as in PHP. `'100000000000000000000' == '100000000000000000001'` used to be true.
+- `header()` refuses to go beyond 256 KiB of response headers, with a warning, and ignores a status outside 100–999. Both used to end the worker.
+- The service holds at most 256 MiB of request bodies at a time (`--max-bodies`) and answers 503 beyond that. It keeps one copy of a body that waits for a worker instead of two.
 
 ### Fixed
+- `fgetcsv()` cuts the first line at its `$length`, and only a quote at the start of a field encloses it. A quote within a field, as in `5" pipe`, used to join the line with the next one. A line break alone is a row with one null in `str_getcsv()` too.
 - `call_user_func_array()` passes string keys as named arguments. It used to pass all by position.
 - `unserialize()` accepts `r:` only for objects, as PHP does, and does not ask autoloaders for built-in classes.
 - In the restricted profile, `symlink()` resolves a relative target from the directory of the link, as the operating system does.

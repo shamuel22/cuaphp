@@ -32,11 +32,19 @@ use crate::vm::startup::Startup;
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_HEADER_COUNT: usize = 128;
+/// Most that the headers of a response may take, with [`HEADER_COST`] for each. The supervisor
+/// ends a worker that sends it a frame of more than a megabyte.
+const MAX_RESPONSE_HEADERS: usize = 256 * 1024;
+const HEADER_COST: usize = 32;
+/// Request bodies are read in pieces of this size, each of which has to fit in what is left of `max_bodies`.
+const BODY_PIECE: usize = 64 * 1024;
 pub(crate) const MAX_HTTP_CONNECTIONS: usize = 256;
 /// Time a client has to deliver its complete request, however slowly it trickles in.
 pub(crate) const REQUEST_READ_DEADLINE: Duration = Duration::from_secs(30);
 
 static ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+/// Memory taken by request bodies, over all connections.
+static BODY_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// One slot of the connection cap, returned when the connection ends (even by panic).
 pub(crate) struct ConnectionSlot;
@@ -158,16 +166,20 @@ impl HttpContext {
 
     /// Add or replace an HTTP response header (preserving multiple `Set-Cookie` headers).
     /// Rejects CR, LF, and NUL bytes to prevent HTTP response splitting.
-    pub fn add_header(&mut self, raw_line: &str, replace: bool, status_override: Option<u16>) {
+    pub fn add_header(
+        &mut self,
+        raw_line: &str,
+        replace: bool,
+        status_override: Option<u16>,
+    ) -> Result<(), &'static str> {
         if self.headers_sent {
-            return;
+            return Ok(());
         }
         if raw_line.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
-            return;
+            return Ok(());
         }
-        if let Some(code) = status_override
-            && code > 0
-        {
+        let valid = |code: &u16| (100..=999).contains(code);
+        if let Some(code) = status_override.filter(valid) {
             self.status_code = code;
         }
         let trimmed = raw_line.trim();
@@ -176,27 +188,34 @@ impl HttpContext {
                 .split_whitespace()
                 .nth(1)
                 .and_then(|s| s.parse::<u16>().ok())
+                .filter(valid)
             {
                 self.status_code = code;
             }
-            return;
+            return Ok(());
         }
         if let Some((name, val)) = trimmed.split_once(':') {
             let hname = name.trim().to_string();
             let hval = val.trim().to_string();
             if hname.is_empty() {
-                return;
+                return Ok(());
             }
             let is_set_cookie = hname.eq_ignore_ascii_case("set-cookie");
             if replace && !is_set_cookie {
                 self.headers
                     .retain(|(k, _)| !k.eq_ignore_ascii_case(&hname));
             }
+            let size = |k: &str, v: &str| k.len() + v.len() + HEADER_COST;
+            let held: usize = self.headers.iter().map(|(k, v)| size(k, v)).sum();
+            if held + size(&hname, &hval) > MAX_RESPONSE_HEADERS {
+                return Err("The headers of the response are too large");
+            }
             if hname.eq_ignore_ascii_case("location") && self.status_code == 200 {
                 self.status_code = 302;
             }
             self.headers.push((hname, hval));
         }
+        Ok(())
     }
 }
 
@@ -210,6 +229,40 @@ pub struct HttpServerConfig {
     pub session_dir: PathBuf,
     /// Largest accepted request body.
     pub max_body: usize,
+    /// Most that the request bodies being read or waiting for a worker may take together.
+    pub max_bodies: usize,
+}
+
+/// What one request takes of the memory for bodies, given back when dropped. Without a limit for
+/// all of them, a client could exhaust it with many requests of an acceptable size.
+pub(crate) struct BodyShare {
+    bytes: usize,
+    max: usize,
+}
+
+impl BodyShare {
+    pub(crate) fn new(config: &HttpServerConfig) -> Self {
+        Self {
+            bytes: 0,
+            max: config.max_bodies.max(config.max_body),
+        }
+    }
+
+    /// Take `more` bytes, if there are that many left.
+    fn grow(&mut self, more: usize) -> bool {
+        self.bytes += more;
+        BODY_BYTES.fetch_add(more, Ordering::Relaxed) + more <= self.max
+    }
+
+    fn release(&mut self) {
+        BODY_BYTES.fetch_sub(std::mem::take(&mut self.bytes), Ordering::Relaxed);
+    }
+}
+
+impl Drop for BodyShare {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 impl Default for HttpServerConfig {
@@ -221,6 +274,7 @@ impl Default for HttpServerConfig {
             router: None,
             session_dir: default_session_dir(),
             max_body: 16 * 1024 * 1024,
+            max_bodies: 256 * 1024 * 1024,
         }
     }
 }
@@ -362,7 +416,11 @@ fn is_token(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || special(b))
 }
 
-pub(crate) fn read_http_request(stream: &TcpStream, max_body: usize) -> RequestReadResult {
+pub(crate) fn read_http_request(
+    stream: &TcpStream,
+    max_body: usize,
+    share: &mut BodyShare,
+) -> RequestReadResult {
     let Ok(cloned) = stream.try_clone() else {
         return RequestReadResult::Closed;
     };
@@ -454,9 +512,20 @@ pub(crate) fn read_http_request(stream: &TcpStream, max_body: usize) -> RequestR
 
     // Grow with the data received, not with the announced length.
     let mut body = Vec::new();
-    let received = reader.take(content_length as u64).read_to_end(&mut body);
-    if received.is_err() || body.len() != content_length {
-        return RequestReadResult::Error(400, "Incomplete Request Body");
+    while body.len() < content_length {
+        let piece = BODY_PIECE.min(content_length - body.len());
+        if !share.grow(piece) {
+            // Closing with data unread would reset the connection, and the answer be lost.
+            let rest = (content_length - body.len()) as u64;
+            drop(body);
+            share.release();
+            let _ = std::io::copy(&mut reader.take(rest), &mut std::io::sink());
+            return RequestReadResult::Error(503, "Service Unavailable");
+        }
+        let received = reader.by_ref().take(piece as u64).read_to_end(&mut body);
+        if !received.is_ok_and(|n| n == piece) {
+            return RequestReadResult::Error(400, "Incomplete Request Body");
+        }
     }
     let remote_addr = stream
         .peer_addr()
@@ -714,7 +783,8 @@ pub(crate) fn write_error(stream: &mut TcpStream, status: u16, text: &str, is_he
 }
 
 fn handle_connection(mut stream: TcpStream, config: &HttpServerConfig) {
-    let req = match read_http_request(&stream, config.max_body) {
+    let mut share = BodyShare::new(config);
+    let req = match read_http_request(&stream, config.max_body, &mut share) {
         RequestReadResult::Ok(r) => r,
         RequestReadResult::Error(code, msg) => {
             write_error(&mut stream, code, msg, false);

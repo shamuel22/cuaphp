@@ -522,6 +522,18 @@ impl Vm {
         }
     }
 
+    /// Account for work of a built-in function, in bytes handled or [`crate::budget::ELEMENT`] per
+    /// element, and check the memory and time limits now and then. For loops whose length the
+    /// script decides.
+    #[inline]
+    pub(crate) fn spend(&mut self, frames: &[CallFrame], units: usize) -> Result<(), Diagnostic> {
+        if !self.meter.spend(units) {
+            return Ok(());
+        }
+        self.reserve_memory(frames, 4096)?;
+        self.after_wait(frames)
+    }
+
     /// Fail before allocating `bytes` if the memory limit cannot accommodate them.
     pub(crate) fn reserve_memory(
         &mut self,
@@ -1344,10 +1356,11 @@ impl Vm {
         Diagnostic::runtime_error(message, path, line)
     }
 
-    /// Report a comparison of values nested too deeply to be finite.
+    /// Report a comparison that ran out of time or of values nested too deeply to be finite.
     #[inline]
     pub(crate) fn finish_compare(&mut self, frames: &[CallFrame]) -> Result<(), Diagnostic> {
         if self.heap.take_compare_overflow() {
+            self.after_wait(frames)?;
             let msg = "Nesting level too deep - recursive dependency?".to_string();
             return Err(self.raise_error(frames, b"Error", msg));
         }
@@ -6906,9 +6919,7 @@ impl Vm {
                         frames.last().unwrap().regs[x.reg.0 as usize].to_echo_bytes(&self.heap)
                     })
                     .unwrap_or_default();
-                let found =
-                    needle.is_empty() || hay.windows(needle.len()).any(|w| w == needle.as_slice());
-                Ok(Value::Bool(found))
+                Ok(Value::Bool(crate::search::find(&hay, &needle).is_some()))
             }
             _ => {
                 return Ok(BuiltinOutcome::Undefined);

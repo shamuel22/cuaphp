@@ -2,12 +2,14 @@
 
 use std::cmp::Ordering;
 
+use crate::budget::ELEMENT;
 use crate::ext_array::natural_cmp;
 use crate::heap::{ArrayKey, PhpArray};
 use crate::html_entities::HTML401;
 use crate::native::{
     Call, Fail, MAX_NESTING, NativeDecl, NativeResult, TOO_NESTED, array_value, string,
 };
+use crate::search::{find, find_last};
 use crate::value::Value;
 use crate::vm::{E_DEPRECATED, Vm};
 
@@ -92,13 +94,7 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
     ("rawurldecode(string $string)", |_, c| Ok(string(url_decode(c.bytes(0), false)))),
     ("parse_url(string $url, int $component = -1)", parse_url),
     ("http_build_query(array|object $data, string $numeric_prefix = \"\", ?string $arg_separator = null, int $encoding_type = PHP_QUERY_RFC1738)", http_build_query),
-    ("parse_str(string $string, mixed &$result)", |vm, c| {
-        let text = c.text(0);
-        let out = crate::http::parse_query_string(&text, usize::MAX, &mut vm.heap);
-        let out = array_value(vm, out);
-        c.assign(vm, 1, out);
-        Ok(Value::Null)
-    }),
+    ("parse_str(string $string, mixed &$result)", parse_str),
     ("str_getcsv(string $string, string $separator = \",\", string $enclosure = \"\\\"\", string $escape = \"\\\\\")", str_getcsv),
     ("uniqid(string $prefix = \"\", bool $more_entropy = false)", uniqid),
     ("md5_file(string $filename, bool $binary = false)", |vm, c| file_digest(vm, c, "md5")),
@@ -116,6 +112,21 @@ pub(crate) const FUNCTIONS: &[NativeDecl] = &[
     ("ip2long(string $ip)", |_, c| Ok(c.text(0).parse::<std::net::Ipv4Addr>().map_or(Value::Bool(false), |ip| Value::Int(i64::from(u32::from(ip)))))),
     ("long2ip(int $ip)", |_, c| Ok(string(std::net::Ipv4Addr::from(c.int(0, 0) as u32).to_string()))),
 ];
+
+fn parse_str(vm: &mut Vm, c: &mut Call) -> NativeResult {
+    let text = c.text(0);
+    let max = usize::try_from(vm.ini.number("max_input_vars")).unwrap_or(0);
+    let out = crate::http::parse_query_string(&text, max, &mut vm.heap);
+    if text.split('&').filter(|p| !p.is_empty()).nth(max).is_some() {
+        let msg = format!(
+            "Input variables exceeded {max}. To increase the limit change max_input_vars in php.ini."
+        );
+        c.warn(vm, msg);
+    }
+    let out = array_value(vm, out);
+    c.assign(vm, 1, out);
+    Ok(Value::Null)
+}
 
 /// Bytes of an array element where a string is expected.
 fn element(vm: &mut Vm, c: &mut Call, v: &Value) -> Result<Vec<u8>, Fail> {
@@ -371,6 +382,7 @@ fn strtr(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let mut at = 0;
     'scan: while at < text.len() {
         for n in (shortest..=longest.min(text.len() - at)).rev() {
+            vm.spend(c.frames, n)?;
             if let Some(to) = map.get(&text[at..at + n]) {
                 vm.reserve_memory(c.frames, out.len().saturating_add(to.len()))?;
                 out.extend_from_slice(to);
@@ -386,27 +398,6 @@ fn strtr(vm: &mut Vm, c: &mut Call) -> NativeResult {
 
 // --- Searching ---
 
-pub(crate) fn find_bytes(text: &[u8], needle: &[u8]) -> Option<usize> {
-    let Some(first) = needle.first() else {
-        return Some(0);
-    };
-    let last = text.len().checked_sub(needle.len())?;
-    let mut at = 0;
-    while at <= last {
-        at += text[at..=last].iter().position(|b| b == first)?;
-        if text[at..].starts_with(needle) {
-            return Some(at);
-        }
-        at += 1;
-    }
-    None
-}
-
-fn find_last(text: &[u8], needle: &[u8]) -> Option<usize> {
-    let last = text.len().checked_sub(needle.len())?;
-    (0..=last).rev().find(|&i| text[i..].starts_with(needle))
-}
-
 fn folded(b: &[u8], fold: bool) -> Vec<u8> {
     if fold {
         b.to_ascii_lowercase()
@@ -417,7 +408,7 @@ fn folded(b: &[u8], fold: bool) -> Vec<u8> {
 
 fn strstr(c: &Call, fold: bool) -> Value {
     let text = c.bytes(0);
-    match find_bytes(&folded(text, fold), &folded(c.bytes(1), fold)) {
+    match find(&folded(text, fold), &folded(c.bytes(1), fold)) {
         Some(i) if c.boolean(2, false) => string(&text[..i]),
         Some(i) => string(&text[i..]),
         None => Value::Bool(false),
@@ -443,7 +434,7 @@ fn position(vm: &mut Vm, c: &mut Call, fold: bool, last: bool) -> NativeResult {
     }
     let found = if !last {
         let from = if offset < 0 { len + offset } else { offset } as usize;
-        find_bytes(&text[from..], &needle).map(|i| i + from)
+        find(&text[from..], &needle).map(|i| i + from)
     } else if offset >= 0 {
         find_last(&text[offset as usize..], &needle).map(|i| i + offset as usize)
     } else {
@@ -482,7 +473,7 @@ fn substr_count(vm: &mut Vm, c: &mut Call) -> NativeResult {
     }
     let mut text = &text[start as usize..(start + size) as usize];
     let mut n = 0;
-    while let Some(i) = find_bytes(text, &needle) {
+    while let Some(i) = find(text, &needle) {
         n += 1;
         text = &text[i + needle.len()..];
     }
@@ -681,7 +672,7 @@ fn wordwrap(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let mut rest = text.as_slice();
     while !rest.is_empty() {
         // Up to the next break that is already there.
-        let own = rest.windows(brk.len()).position(|w| w == brk);
+        let own = find(rest, &brk);
         let mut line = &rest[..own.unwrap_or(rest.len())];
         while line.len() > width {
             let is_space = |i: &usize| line[*i] == b' ';
@@ -739,73 +730,159 @@ fn nl2br(_: &mut Vm, c: &mut Call) -> NativeResult {
     Ok(string(out))
 }
 
-/// Name of a tag, for comparison: `<A href="x">` and `</a>` are both `a`.
-fn tag_name(tag: &[u8]) -> Vec<u8> {
-    let inner = tag.iter().skip(1).skip_while(|b| matches!(b, b'/' | b' '));
-    inner
-        .take_while(|b| !b.is_ascii_whitespace() && !matches!(b, b'>' | b'/'))
-        .map(u8::to_ascii_lowercase)
-        .collect()
+/// Whether a kept tag, `<A href="x">` or `</a>`, is on the list `<a><b>`.
+fn is_allowed_tag(tag: &[u8], allowed: &[u8]) -> bool {
+    let mut name = vec![b'<'];
+    for (i, &b) in tag.iter().enumerate().skip(1) {
+        match b {
+            b'>' => break,
+            b' ' | b'\t'..=b'\r' if name.len() > 1 => break,
+            b' ' | b'\t'..=b'\r' | b'<' => {}
+            // The slash of `</a>` and `<a/>`.
+            b'/' if tag[i - 1] == b'<' || tag.get(i + 1) == Some(&b'>') => {}
+            b => name.push(b.to_ascii_lowercase()),
+        }
+    }
+    name.push(b'>');
+    find(allowed, &name).is_some()
+}
+
+/// Where [`strip_markup`] is.
+#[derive(Clone, Copy, PartialEq)]
+enum Markup {
+    Text,
+    Tag,
+    /// `<? ... ?>`
+    Code,
+    /// `<! ... >`
+    Declaration,
+    /// `<!-- ... -->`
+    Comment,
+}
+
+/// `text` without tags, except for the allowed ones. This follows PHP's scanner step by step, in
+/// particular in what it leaves out of the tags it keeps: `<` and `>` within quotes or nested in
+/// the tag, which a browser would take for the end of the tag or the start of another.
+fn strip_markup(text: &[u8], allowed: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut tag = Vec::new();
+    let mut state = Markup::Text;
+    let (mut depth, mut brackets) = (0usize, 0i64);
+    // The quote the scanner is within, and the last character of note in code.
+    let (mut quote, mut last) = (None, 0u8);
+    let mut xml = false;
+    for (i, &b) in text.iter().enumerate() {
+        let before = |n: usize| i.checked_sub(n).map_or(0, |at| text[at]);
+        let precedes = |word: &[u8]| {
+            let start = i.checked_sub(word.len());
+            start.is_some_and(|at| text[at..i].eq_ignore_ascii_case(word))
+        };
+        let toggle = |quote: Option<u8>| match quote {
+            None => Some(b),
+            Some(q) if q == b => None,
+            other => other,
+        };
+        let blank_next = matches!(text.get(i + 1), Some(b' ' | b'\t'..=b'\r'));
+        match (state, b) {
+            (Markup::Text, 0) => {}
+            (Markup::Text, b'<') if !blank_next => {
+                last = b'<';
+                tag.clear();
+                tag.push(b);
+                state = Markup::Tag;
+            }
+            // Nested. A comment ends a tag, but leaves what is nested in it open.
+            (Markup::Text | Markup::Tag | Markup::Code | Markup::Declaration, b'>')
+                if depth > 0 =>
+            {
+                depth -= 1;
+            }
+            (Markup::Text, b) => out.push(b),
+            (_, b'>') if quote.is_some() => {}
+            (Markup::Tag, b'>') => {
+                last = b'>';
+                if xml && before(1) == b'-' {
+                    continue;
+                }
+                (state, xml) = (Markup::Text, false);
+                tag.push(b);
+                if !allowed.is_empty() && is_allowed_tag(&tag, allowed) {
+                    out.extend_from_slice(&tag);
+                }
+            }
+            (Markup::Code, b'>') => {
+                if brackets == 0 && last != b'"' && before(1) == b'?' {
+                    state = Markup::Text;
+                }
+            }
+            (Markup::Declaration, b'>') => state = Markup::Text,
+            (Markup::Comment, b'>') => {
+                if before(1) == b'-' && before(2) == b'-' {
+                    state = Markup::Text;
+                }
+            }
+            (Markup::Tag, 0) => {}
+            (Markup::Tag, b'<') if quote.is_some() => {}
+            (Markup::Tag, b'<') if !blank_next => depth += 1,
+            (Markup::Tag, b'!') if before(1) == b'<' => {
+                state = Markup::Declaration;
+                last = b;
+            }
+            (Markup::Tag, b'?') if before(1) == b'<' => {
+                state = Markup::Code;
+                brackets = 0;
+            }
+            (Markup::Tag, b) => {
+                if matches!(b, b'"' | b'\'') {
+                    quote = toggle(quote);
+                }
+                tag.push(b);
+            }
+            (Markup::Code, b'(' | b')') if !matches!(last, b'"' | b'\'') => {
+                last = b;
+                brackets += if b == b'(' { 1 } else { -1 };
+            }
+            (Markup::Code, b'"' | b'\'') if before(1) != b'\\' => {
+                if last == b {
+                    last = 0;
+                } else if last != b'\\' {
+                    last = b;
+                }
+                quote = toggle(quote);
+            }
+            // Not at the start of the text, as in PHP.
+            (Markup::Code, b'l' | b'L') if i > 4 && precedes(b"<?xm") => {
+                state = Markup::Tag;
+                xml = true;
+            }
+            (Markup::Declaration, b'"' | b'\'') if before(1) != b'\\' => quote = toggle(quote),
+            (Markup::Declaration, b'-') if before(1) == b'-' && before(2) == b'!' => {
+                state = Markup::Comment;
+            }
+            (Markup::Declaration, b'e' | b'E') if precedes(b"<!doctyp") => state = Markup::Tag,
+            _ => {}
+        }
+    }
+    out
 }
 
 fn strip_tags(vm: &mut Vm, c: &mut Call) -> NativeResult {
-    let allowed: Vec<Vec<u8>> = match c.args.get(1).cloned() {
+    let mut allowed = Vec::new();
+    match c.args.get(1).cloned() {
         Some(Value::Array(id)) => {
             let live = vm.heap.array(id).raw_entries().iter().flatten();
             let items: Vec<Value> = live.map(|(_, v)| v.clone()).collect();
-            let mut names = Vec::new();
             for v in &items {
-                names.push(element(vm, c, v)?.to_ascii_lowercase());
-            }
-            names
-        }
-        Some(Value::Bytes(list)) => {
-            let tags = list.split(|&b| b == b'<').skip(1);
-            tags.map(|t| tag_name(&[b"<", t].concat())).collect()
-        }
-        _ => Vec::new(),
-    };
-    let text = c.bytes(0);
-    let mut out = Vec::with_capacity(text.len());
-    let mut i = 0;
-    while i < text.len() {
-        if text[i] == 0 {
-            i += 1;
-            continue;
-        }
-        if text[i] != b'<' || text.get(i + 1).is_some_and(u8::is_ascii_whitespace) {
-            out.push(text[i]);
-            i += 1;
-            continue;
-        }
-        let rest = &text[i..];
-        if rest.starts_with(b"<!--") {
-            i += find_bytes(rest, b"-->").map_or(rest.len(), |n| n + 3);
-            continue;
-        }
-        // Quoted parts of a tag may contain `>`.
-        let (mut quote, mut depth, mut end) = (None, 0, rest.len());
-        for (n, &b) in rest.iter().enumerate().skip(1) {
-            match (quote, b) {
-                (Some(q), _) if q == b => quote = None,
-                (Some(_), _) => {}
-                (None, b'"' | b'\'') => quote = Some(b),
-                (None, b'<') => depth += 1,
-                (None, b'>') if depth > 0 => depth -= 1,
-                (None, b'>') => {
-                    end = n + 1;
-                    break;
-                }
-                _ => {}
+                allowed.push(b'<');
+                allowed.extend(element(vm, c, v)?);
+                allowed.push(b'>');
             }
         }
-        let tag = &rest[..end];
-        if !allowed.is_empty() && tag.ends_with(b">") && allowed.contains(&tag_name(tag)) {
-            out.extend_from_slice(tag);
-        }
-        i += end;
+        Some(Value::Bytes(list)) => allowed = list,
+        _ => {}
     }
-    Ok(string(out))
+    allowed.make_ascii_lowercase();
+    Ok(string(strip_markup(c.bytes(0), &allowed)))
 }
 
 fn escape(text: &[u8], special: &[u8]) -> Vec<u8> {
@@ -1123,27 +1200,27 @@ fn str_word_count(vm: &mut Vm, c: &mut Call) -> NativeResult {
     }
     let letter =
         |b: u8| b.is_ascii_alphabetic() || extra[usize::from(b)] || matches!(b, b'\'' | b'-');
-    let mut words = Vec::new();
+    let mut words = 0;
+    let mut out = PhpArray::new();
     let mut i = start;
     while i < end {
         let n = text[i..end].iter().take_while(|&&b| letter(b)).count();
         if n > 0 {
-            words.push((i, string(&text[i..i + n])));
+            words += 1;
+            let word = &text[i..i + n];
+            if format == 1 {
+                out.push(string(word));
+            } else if format == 2 {
+                out.insert(ArrayKey::Int(i as i64), string(word));
+            }
+            vm.spend(c.frames, ELEMENT + n)?;
         }
         i += n + 1;
     }
-    if format == 0 {
-        return Ok(Value::Int(words.len() as i64));
-    }
-    let mut out = PhpArray::new();
-    for (at, word) in words {
-        if format == 1 {
-            out.push(word);
-        } else {
-            out.insert(ArrayKey::Int(at as i64), word);
-        }
-    }
-    Ok(array_value(vm, out))
+    Ok(match format {
+        0 => Value::Int(words),
+        _ => array_value(vm, out),
+    })
 }
 
 fn count_chars(vm: &mut Vm, c: &mut Call) -> NativeResult {
@@ -1671,8 +1748,15 @@ fn http_build_query(vm: &mut Vm, c: &mut Call) -> NativeResult {
 
 // --- Records and digests ---
 
-/// One CSV record, and how many bytes of `text` it takes.
-pub(crate) fn csv_record(text: &[u8], sep: u8, quote: u8, escape: Option<u8>) -> Vec<Vec<u8>> {
+/// Array of the fields of one CSV record.
+pub(crate) fn csv_record(
+    vm: &mut Vm,
+    c: &Call,
+    text: &[u8],
+    sep: u8,
+    quote: u8,
+    escape: Option<u8>,
+) -> NativeResult {
     let mut end = text.len();
     if text[..end].ends_with(b"\n") {
         end -= 1;
@@ -1681,7 +1765,7 @@ pub(crate) fn csv_record(text: &[u8], sep: u8, quote: u8, escape: Option<u8>) ->
         end -= 1;
     }
     let (body, _) = text.split_at(end);
-    let mut fields = Vec::new();
+    let mut fields = PhpArray::new();
     let mut i = 0;
     loop {
         let blank = body[i..]
@@ -1723,9 +1807,10 @@ pub(crate) fn csv_record(text: &[u8], sep: u8, quote: u8, escape: Option<u8>) ->
             field.extend_from_slice(&body[i..i + n]);
             i += n;
         }
-        fields.push(field);
+        vm.spend(c.frames, ELEMENT + field.len())?;
+        fields.push(Value::Bytes(field));
         if i >= body.len() {
-            return fields;
+            return Ok(array_value(vm, fields));
         }
         i += 1;
     }
@@ -1773,23 +1858,14 @@ pub(crate) fn csv_options(
     Ok((sep, quote, escape))
 }
 
-pub(crate) fn csv_array(vm: &mut Vm, fields: Vec<Vec<u8>>) -> Value {
-    let mut out = PhpArray::new();
-    for f in fields {
-        out.push(Value::Bytes(f));
-    }
-    array_value(vm, out)
-}
-
 fn str_getcsv(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let (sep, quote, escape) = csv_options(vm, c, 1)?;
-    if c.bytes(0).is_empty() {
+    if matches!(c.bytes(0), b"" | b"\n" | b"\r" | b"\r\n") {
         let mut out = PhpArray::new();
         out.push(Value::Null);
         return Ok(array_value(vm, out));
     }
-    let fields = csv_record(c.bytes(0), sep, quote, escape);
-    Ok(csv_array(vm, fields))
+    csv_record(vm, c, c.bytes(0), sep, quote, escape)
 }
 
 fn uniqid(vm: &mut Vm, c: &mut Call) -> NativeResult {

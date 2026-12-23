@@ -282,7 +282,7 @@ impl Value {
                     .iter()
                     .flatten()
                     .zip(arr_b.raw_entries().iter().flatten());
-                heap.compare_nested(|| {
+                heap.compare_nested(arr_a.len(), || {
                     pairs.all(|((ka, va), (kb, vb))| ka == kb && va.php_identical(vb, heap))
                 })
                 .unwrap_or(false)
@@ -328,7 +328,7 @@ impl Value {
                     parse_strict_numeric_string(a),
                     parse_strict_numeric_string(b),
                 ) {
-                    compare_numbers(na, nb) == Some(Ordering::Equal)
+                    compare_numeric_text((a, na), (b, nb)) == Some(Ordering::Equal)
                 } else {
                     a == b
                 }
@@ -342,7 +342,7 @@ impl Value {
                 if arr_a.len() != arr_b.len() {
                     return false;
                 }
-                heap.compare_nested(|| {
+                heap.compare_nested(arr_a.len(), || {
                     arr_a
                         .raw_entries()
                         .iter()
@@ -366,7 +366,7 @@ impl Value {
                 oa.class_name.eq_ignore_ascii_case(&ob.class_name)
                     && oa.props.len() == ob.props.len()
                     && heap
-                        .compare_nested(|| {
+                        .compare_nested(oa.props.len(), || {
                             oa.props.iter().all(|(k, va)| {
                                 ob.props.get(k).is_some_and(|vb| va.php_eq(vb, heap))
                             })
@@ -416,18 +416,21 @@ impl Value {
                     parse_strict_numeric_string(a),
                     parse_strict_numeric_string(b),
                 ) {
-                    compare_numbers(na, nb)
+                    compare_numeric_text((a, na), (b, nb))
                 } else {
                     Some(a.as_slice().cmp(b.as_slice()))
                 }
             }
             (Self::Array(a), Self::Array(b)) => {
+                if a == b {
+                    return Some(Ordering::Equal);
+                }
                 let (arr_a, arr_b) = (heap.array(*a), heap.array(*b));
                 match arr_a.len().cmp(&arr_b.len()) {
                     Ordering::Equal => {}
                     other => return Some(other),
                 }
-                heap.compare_nested(|| {
+                heap.compare_nested(arr_a.len(), || {
                     for (k, va) in arr_a.raw_entries().iter().flatten() {
                         // Arrays with different keys are uncomparable.
                         let ord = va.php_cmp(arr_b.get(k)?, heap)?;
@@ -458,7 +461,7 @@ impl Value {
                     Ordering::Equal => {}
                     other => return Some(other),
                 }
-                heap.compare_nested(|| {
+                heap.compare_nested(oa.props.len(), || {
                     for name in &oa.prop_order {
                         let Some(va) = oa.props.get(name) else {
                             continue;
@@ -521,6 +524,31 @@ fn compare_numbers(a: Number, b: Number) -> Option<Ordering> {
     match (a, b) {
         (Number::Int(x), Number::Int(y)) => Some(x.cmp(&y)),
         (x, y) => x.as_f64().partial_cmp(&y.as_f64()),
+    }
+}
+
+/// Compare two numeric strings. Large integers that become the same float, and infinite values, are
+/// compared as text.
+fn compare_numeric_text((a, na): (&[u8], Number), (b, nb): (&[u8], Number)) -> Option<Ordering> {
+    // An integer is a float only because it does not fit in 64 bits. The side it is beyond.
+    let beyond = |text: &[u8], n: Number| match n {
+        Number::Float(f) => {
+            let text = trim_php_ascii_ws(text);
+            let unsigned = text.strip_prefix(b"-").or(text.strip_prefix(b"+"));
+            let integer = unsigned.unwrap_or(text).iter().all(u8::is_ascii_digit);
+            integer.then(|| 0.0.partial_cmp(&f)).flatten()
+        }
+        Number::Int(_) => None,
+    };
+    let (side_a, side_b) = (beyond(a, na), beyond(b, nb));
+    match (na, nb) {
+        (Number::Float(x), Number::Float(y)) if x == y => {
+            let inexact = x.is_infinite() || side_a.is_some() && side_a == side_b;
+            Some(if inexact { a.cmp(b) } else { Ordering::Equal })
+        }
+        (Number::Int(_), Number::Float(_)) if side_b.is_some() => side_b,
+        (Number::Float(_), Number::Int(_)) if side_a.is_some() => side_a.map(Ordering::reverse),
+        _ => compare_numbers(na, nb),
     }
 }
 

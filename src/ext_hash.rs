@@ -453,12 +453,17 @@ pub fn digest_algo(algo: &str, data: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Block size of an algorithm that HMAC may use.
+fn hmac_block(algo: &str) -> Option<usize> {
+    match algo.to_ascii_lowercase().as_str() {
+        "sha224" | "sha256" | "sha1" | "md5" => Some(64),
+        "sha384" | "sha512" => Some(128),
+        _ => None,
+    }
+}
+
 pub fn hmac_algo(algo: &str, key: &[u8], data: &[u8]) -> Option<Vec<u8>> {
-    let block_size = match algo.to_ascii_lowercase().as_str() {
-        "sha224" | "sha256" | "sha1" | "md5" => 64,
-        "sha384" | "sha512" => 128,
-        _ => return None,
-    };
+    let block_size = hmac_block(algo)?;
     let mut k_block = vec![0u8; block_size];
     if key.len() > block_size {
         let hashed = digest_algo(algo, key)?;
@@ -743,8 +748,15 @@ fn hash_pbkdf2(vm: &mut Vm, c: &mut Call) -> NativeResult {
         return Err(c.value_error(vm, 4, "length", what));
     };
     vm.reserve_memory(c.frames, length)?;
+    /// Bytes digested by one HMAC of a digest, about.
+    const ROUND: usize = 512;
     let (algo, binary) = (c.text(0), c.boolean(5, false));
-    let mac = |data: &[u8]| hmac_algo(&algo, c.bytes(1), data).unwrap_or_default();
+    // HMAC replaces a long key by its digest. Once is enough for all rounds.
+    let mut key = c.bytes(1).to_vec();
+    if hmac_block(&algo).is_some_and(|block| key.len() > block) {
+        key = digest_algo(&algo, &key).unwrap_or_default();
+    }
+    let mac = |data: &[u8]| hmac_algo(&algo, &key, data).unwrap_or_default();
     let size = mac(b"").len();
     let wanted = match length {
         0 => size,
@@ -758,13 +770,12 @@ fn hash_pbkdf2(vm: &mut Vm, c: &mut Call) -> NativeResult {
         }
         let mut salted = c.bytes(2).to_vec();
         salted.extend_from_slice(&block.to_be_bytes());
+        vm.spend(c.frames, ROUND + salted.len())?;
         let mut last = mac(&salted);
         let mut sum = last.clone();
-        for round in 1..rounds {
+        for _ in 1..rounds {
             // Long derivations are subject to the time limits like any other loop.
-            if round % 4096 == 0 {
-                vm.after_wait(c.frames)?;
-            }
+            vm.spend(c.frames, ROUND)?;
             last = mac(&last);
             for (s, l) in sum.iter_mut().zip(&last) {
                 *s ^= l;

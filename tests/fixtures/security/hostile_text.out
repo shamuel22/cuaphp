@@ -1,0 +1,120 @@
+string(30) "<b scriptalert(1)/script>x</b>"
+string(30) "<b scriptalert(1)/script>x</b>"
+string(1) "x"
+string(38) "<b title="scriptalert(1)/script">x</b>"
+string(38) "<b title="scriptalert(1)/script">x</b>"
+string(1) "x"
+string(33) "<b 'img src=x onerror=alert(1)'>x"
+string(33) "<b 'img src=x onerror=alert(1)'>x"
+string(1) "x"
+string(0) ""
+string(0) ""
+string(0) ""
+string(22) "<b/><B class=x>y</B >z"
+string(26) "<b/><a/><B class=x>y</B >z"
+string(2) "yz"
+string(3) "<b>"
+string(3) "<b>"
+string(0) ""
+string(4) "<b>t"
+string(4) "<b>t"
+string(1) "t"
+string(11) " a < b > c "
+string(11) " a < b > c "
+string(11) " a < b > c "
+string(8) "<b
+>x<b>"
+string(8) "<b
+>x<b>"
+string(1) "x"
+10 0-1 0-1 01 01 0-1 0-1 0-1 0-1 10 0-1 
+01 10 0-1 01 01 0-1 0-1 0-1 0-1 10 01 
+01 01 10 01 01 0-1 0-1 0-1 0-1 10 01 
+0-1 0-1 0-1 10 0-1 0-1 0-1 0-1 0-1 0-1 0-1 
+0-1 0-1 0-1 01 10 0-1 0-1 0-1 0-1 0-1 0-1 
+01 01 01 01 01 10 0-1 0-1 0-1 01 01 
+01 01 01 01 01 01 10 0-1 0-1 01 01 
+01 01 01 01 01 01 01 10 0-1 01 01 
+01 01 01 01 01 01 01 01 10 01 01 
+10 10 10 01 01 0-1 0-1 0-1 0-1 10 10 
+01 0-1 0-1 01 01 0-1 0-1 0-1 0-1 10 10 
+bool(false)
+[parse_str(): Input variables exceeded 1000. To increase the limit change max_input_vars in php.ini.]
+int(1000)
+bool(false)
+["abc","d"]
+["ef","gh"]
+["i"]
+["q1\nq2","z"]
+["abc","def","ghi"]
+["q1\nq2","z"]
+["abc","def","ghi"]
+["q1\nq2","z"]
+["5\" pipe","x"]
+["next","a\"\nb"]
+[null]
+7
+["Hello","fri","nd","you're","ok-ish","-","'x'"]
+{"0":"Hello","6":"fri","10":"nd","14":"you're","21":"ok-ish","28":"-","30":"'x'"}
+[preg_match_all(): Compilation failed: quantifier does not follow a repeatable item at offset 0]
+bool(false)
+NULL
+[preg_match_all(): Compilation failed: quantifier does not follow a repeatable item at offset 7]
+bool(false)
+NULL
+[preg_match_all(): Compilation failed: missing closing parenthesis at offset 2]
+bool(false)
+NULL
+int(2)
+array(1) {
+  [0]=>
+  array(2) {
+    [0]=>
+    string(1) "a"
+    [1]=>
+    string(1) "a"
+  }
+}
+int(4)
+array(1) {
+  [0]=>
+  array(4) {
+    [0]=>
+    string(0) ""
+    [1]=>
+    string(0) ""
+    [2]=>
+    string(0) ""
+    [3]=>
+    string(0) ""
+  }
+}
+int(2)
+array(1) {
+  [0]=>
+  array(2) {
+    [0]=>
+    string(1) "a"
+    [1]=>
+    string(1) "a"
+  }
+}
+int(2)
+array(1) {
+  [0]=>
+  array(2) {
+    [0]=>
+    string(1) "a"
+    [1]=>
+    string(1) "a"
+  }
+}
+bool(false)
+array(1) {
+  [0]=>
+  array(0) {
+  }
+}
+["aXc  z",{"k":"hello"},{"k":"Jello"}]
+c9e542285f4f81fdde72cea7fd23925cbdbd171c
+fc17be54909918c01aac2de22ea457327fdc0b70b730cef9ce4904a1579467dc87584ddbfccf5c9f448e1436eeb0afdb99572476afa6fe189f1ac54f708b1c1f

@@ -55,6 +55,7 @@ Service options:
   --max-requests=<n>         Retire a worker after this many requests (default: 1000)
   --worker-memory=<bytes>    Address space ceiling per worker process (default: 1G)
   --max-body=<bytes>         Largest accepted request body (default: 16M)
+  --max-bodies=<bytes>       Memory for all request bodies at a time before 503 (default: 256M)
   --drain-timeout=<seconds>  Wait for running requests on shutdown (default: 30)
   --display-errors           Send fatal errors to the client (development only)
   --session-dir=<path>       Session files (default: private directory in the temp directory)
@@ -376,6 +377,8 @@ impl Cli {
                 svc.worker_memory = byte_size("--worker-memory", &v)?;
             } else if let Some(v) = opt("--max-body") {
                 svc.http.max_body = byte_size("--max-body", &v)?;
+            } else if let Some(v) = opt("--max-bodies") {
+                svc.http.max_bodies = byte_size("--max-bodies", &v)?;
             } else if let Some(v) = opt("--drain-timeout") {
                 svc.drain_timeout = seconds("--drain-timeout", &v)?;
             } else if let Some(v) = opt("-d") {

@@ -4,13 +4,23 @@
 //! covers backward jumps and calls, and immediately after instructions that can allocate a lot.
 //! Waits are cut at the wall deadline. A call blocked inside a native library cannot be
 //! interrupted from here; the service supervisor kills the worker in that case.
+//!
+//! A built-in function that loops over data of the script's choosing reports what it does with
+//! `Vm::spend`, which checks memory and time now and then. Code without access to the VM, such as
+//! comparisons and the callout of PCRE2, asks [`time_is_up`] and leaves the error to its caller.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 /// Instructions between two periodic checks.
 pub(crate) const CHECK_INTERVAL: u64 = 64;
 /// Clocks are read once per this many instructions (they cost far more than a memory check).
 const CLOCK_INTERVAL: u64 = 1024;
+/// Work of a built-in function between two checks. A unit is about what handling one byte costs,
+/// so that this is well below a millisecond.
+pub(crate) const WORK_INTERVAL: usize = 64 * 1024;
+/// Units for an element of a result: memory for a value and its place in an array.
+pub(crate) const ELEMENT: usize = 64;
 /// Extra time for shutdown functions after a time limit, like PHP's `hard_timeout`.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// Extra memory for shutdown functions after the memory limit.
@@ -62,6 +72,23 @@ pub enum LimitKind {
     WallTime,
 }
 
+thread_local! {
+    /// Wall and CPU deadlines of the run on this thread.
+    static DEADLINES: Cell<(Option<Instant>, Option<Duration>)> = const { Cell::new((None, None)) };
+}
+
+/// Whether a time limit of the run on this thread has passed.
+pub(crate) fn time_is_up() -> bool {
+    let (wall, cpu) = DEADLINES.get();
+    wall.is_some_and(|d| Instant::now() >= d)
+        || cpu.is_some_and(|d| phpx_os::thread_cpu_time() >= d)
+}
+
+/// [`time_is_up`], if the run on this thread has a time limit at all.
+pub(crate) fn time_check() -> Option<fn() -> bool> {
+    (DEADLINES.get() != (None, None)).then_some(time_is_up)
+}
+
 /// Running consumption against an [`ExecutionBudget`].
 #[derive(Debug)]
 pub(crate) struct Meter {
@@ -72,6 +99,8 @@ pub(crate) struct Meter {
     wall_deadline: Option<Instant>,
     cpu_deadline: Option<Duration>,
     mem_ceiling: Option<isize>,
+    /// Work of built-in functions since the last check.
+    work: usize,
     pub(crate) hit: Option<LimitKind>,
 }
 
@@ -86,12 +115,25 @@ impl Meter {
             wall_deadline: None,
             cpu_deadline: None,
             mem_ceiling: None,
+            work: 0,
             hit: None,
         };
         meter.wall_deadline = budget.wall_time.map(|d| meter.started + d);
         meter.cpu_deadline = budget.cpu_time.map(|d| meter.cpu_base + d);
         meter.set_memory_limit(budget.memory_limit);
+        meter.publish_deadlines();
         meter
+    }
+
+    /// Let [`time_is_up`] know the current deadlines.
+    fn publish_deadlines(&self) {
+        DEADLINES.set((self.wall_deadline, self.cpu_deadline));
+    }
+
+    /// Add to the work done since the last check. Whether it is time for another one.
+    pub(crate) fn spend(&mut self, units: usize) -> bool {
+        self.work = self.work.saturating_add(units);
+        self.work >= WORK_INTERVAL && std::mem::take(&mut self.work) > 0
     }
 
     pub(crate) fn set_memory_limit(&mut self, limit: Option<usize>) {
@@ -108,6 +150,7 @@ impl Meter {
     /// `set_time_limit()` restarts the CPU timer from zero.
     pub(crate) fn restart_cpu_limit(&mut self, limit: Option<Duration>) {
         self.cpu_deadline = limit.map(|d| phpx_os::thread_cpu_time() + d);
+        self.publish_deadlines();
     }
 
     pub(crate) fn memory_used(&self) -> usize {
@@ -180,6 +223,7 @@ impl Meter {
             LimitKind::CpuTime | LimitKind::WallTime | LimitKind::Steps => {
                 self.wall_deadline = Some(Instant::now() + SHUTDOWN_GRACE);
                 self.cpu_deadline = None;
+                self.publish_deadlines();
             }
         }
     }

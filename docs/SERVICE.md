@@ -59,11 +59,12 @@ Each budget is independent, and PHP code cannot catch the error it raises.
 
 | Budget | Setting | Checked |
 |---|---|---|
-| Memory allocated by the engine | `memory_limit` (128M) | Every 64 instructions, and before or right after large allocations |
-| CPU time | `max_execution_time` (unlimited in the CLI, as in PHP) | Every 1,024 instructions |
+| Memory allocated by the engine | `memory_limit` (128M) | Every 64 instructions, before or right after large allocations, and while built-in functions build large results |
+| CPU time | `max_execution_time` (unlimited in the CLI, as in PHP) | Every 1,024 instructions, and within built-in functions whose work the script can make long, such as sorting, comparing, and regular expressions |
 | Elapsed time | `--request-timeout`, or `--max-wall-time` in the CLI | As above, and as the bound of sleeps, SQLite statements and locks, and PostgreSQL I/O |
 | Call depth | 100,000 PHP calls; 1,000 nested native callbacks | Every call |
 | Open streams | 512 | Every open |
+| Request body | `--max-body` (16M) for one, `--max-bodies` (256M) for all that are being read or wait for a worker | While reading. `413` and `503` |
 | Process address space | `--worker-memory` (1G) | By the operating system. Also covers C libraries |
 
 Memory used inside SQLite, PCRE2, and OpenSSL does not count towards `memory_limit`.

@@ -6,8 +6,9 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 
-use crate::ext_fs::{Backend, Stream, change, describe, find, permitted, with_stream};
-use crate::ext_string::{csv_array, csv_options, csv_record};
+use crate::budget::ELEMENT;
+use crate::ext_fs::{Backend, Stream, change, describe, find, permitted, read_line, with_stream};
+use crate::ext_string::{csv_options, csv_record};
 use crate::heap::{ArrayKey, PhpArray};
 use crate::native::{Call, NativeDecl, NativeResult, array_value, string};
 use crate::value::Value;
@@ -513,24 +514,33 @@ fn fgetcsv(vm: &mut Vm, c: &mut Call) -> NativeResult {
     }
     let (sep, quote, escape) = csv_options(vm, c, 2)?;
     let mut record = Vec::new();
+    let mut max = match c.int(1, 0) {
+        0 => usize::MAX,
+        n => usize::try_from(n).unwrap_or(usize::MAX),
+    };
     // A record goes on after a line break within quotes.
-    let mut quoted = false;
+    let (mut quoted, mut field_start) = (false, true);
     let mut i = 0;
     loop {
-        let line = with_stream(vm, c, |vm, c, s| {
-            let line = s.line();
-            vm.reserve_memory(c.frames, line.len())?;
-            Ok(line)
-        })?;
+        let line = with_stream(vm, c, |vm, c, s| read_line(vm, c, s, max))?;
+        // Only the first line is cut at the given length.
+        max = usize::MAX;
+        vm.spend(c.frames, ELEMENT + line.len())?;
         if line.is_empty() {
             break;
         }
         record.extend(line);
         while i < record.len() {
-            if escape == Some(record[i]) && escape != Some(quote) && quoted {
+            let b = record[i];
+            let quote_next = record.get(i + 1) == Some(&quote);
+            if !quoted {
+                // Only a quote at the start of a field, perhaps after blanks, encloses it.
+                quoted = b == quote && field_start;
+                field_start = b == sep || field_start && matches!(b, b' ' | b'\t');
+            } else if quote_next && (b == quote || escape == Some(b)) {
                 i += 1;
-            } else if record[i] == quote {
-                quoted = !quoted;
+            } else if b == quote {
+                quoted = false;
             }
             i += 1;
         }
@@ -541,13 +551,12 @@ fn fgetcsv(vm: &mut Vm, c: &mut Call) -> NativeResult {
     if record.is_empty() {
         return Ok(Value::Bool(false));
     }
-    if matches!(&record[..], b"\n" | b"\r\n") {
+    if matches!(&record[..], b"\n" | b"\r" | b"\r\n") {
         let mut out = PhpArray::new();
         out.push(Value::Null);
         return Ok(array_value(vm, out));
     }
-    let fields = csv_record(&record, sep, quote, escape);
-    Ok(csv_array(vm, fields))
+    csv_record(vm, c, &record, sep, quote, escape)
 }
 
 fn fputcsv(vm: &mut Vm, c: &mut Call) -> NativeResult {

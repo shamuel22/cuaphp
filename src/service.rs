@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::capability::Capabilities;
 use crate::codecache::{CodeCache, CodeCacheMode};
 use crate::http::{
-    ConnectionSlot, Framing, HttpServerConfig, REQUEST_READ_DEADLINE, RequestEnv,
+    BodyShare, ConnectionSlot, Framing, HttpServerConfig, REQUEST_READ_DEADLINE, RequestEnv,
     RequestReadResult, prepare_session_dir, read_http_request, response_head, write_error,
 };
 use crate::ini::IniSettings;
@@ -356,7 +356,9 @@ impl Service {
     fn handle_client(&self, mut client: TcpStream) {
         let _ = client.set_nodelay(true);
         let _ = client.set_write_timeout(Some(CLIENT_WRITE_TIMEOUT));
-        let request = match read_http_request(&client, self.config.http.max_body) {
+        let mut share = BodyShare::new(&self.config.http);
+        let max_body = self.config.http.max_body;
+        let mut request = match read_http_request(&client, max_body, &mut share) {
             RequestReadResult::Ok(r) => r,
             RequestReadResult::Error(code, msg) => {
                 write_error(&mut client, code, msg, false);
@@ -370,6 +372,8 @@ impl Service {
         let what = format!("{} {}", loggable(&request.method), loggable(&request.path));
         let is_head = request.method == "HEAD";
         let frame = ipc::encode_request(seq, &request);
+        // It is in the frame now. Requests can wait long, so one copy has to do.
+        request.body = Vec::new();
 
         let mut worker = loop {
             let mut w = match self.acquire(&client) {
@@ -391,6 +395,8 @@ impl Service {
                 Err(e) => self.discard(w, &format!("did not accept a request: {e}")),
             }
         };
+        drop(frame);
+        drop(share);
         let started = Instant::now();
         worker.served += 1;
         let mut relay = Relay {

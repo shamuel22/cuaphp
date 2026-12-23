@@ -6,6 +6,7 @@ use std::rc::Rc;
 
 use phpx_pcre2::{self as pcre, MatchError, Regex, Search};
 
+use crate::budget::{ELEMENT, time_check};
 use crate::ext_array::{entries, keep, text};
 use crate::heap::{ArrayKey, PhpArray};
 use crate::native::{Call, Fail, NativeDecl, NativeResult, array_value, string};
@@ -154,7 +155,7 @@ impl<'a> Matches<'a> {
         };
         let (steps, depth) = (limit("pcre.backtrack_limit"), limit("pcre.recursion_limit"));
         Self {
-            search: Search::new(regex, subject, steps, depth),
+            search: Search::new(regex, subject, steps, depth, time_check()),
             subject,
             utf: regex.is_utf(),
             at,
@@ -171,7 +172,8 @@ impl<'a> Matches<'a> {
                 MatchError::DepthLimit => 3,
                 MatchError::BadUtf8 => 4,
                 MatchError::BadOffset => 5,
-                MatchError::Other => INTERNAL_ERROR,
+                // The callers check the time after every error.
+                MatchError::Expired | MatchError::Other => INTERNAL_ERROR,
             })?;
             if found {
                 let (start, end) = self.search.group(0).ok_or(INTERNAL_ERROR)?;
@@ -272,6 +274,7 @@ fn preg_match(vm: &mut Vm, c: &mut Call) -> NativeResult {
             found
         }
     };
+    vm.after_wait(c.frames)?;
     let captures = array_value(vm, captures);
     c.assign(vm, 2, captures);
     Ok(match result {
@@ -312,10 +315,12 @@ fn preg_match_all(vm: &mut Vm, c: &mut Call) -> NativeResult {
                     Ok(Some(_)) => count += 1,
                     Ok(None) => break,
                     Err(code) => {
+                        vm.after_wait(c.frames)?;
                         error = Some(code);
                         break;
                     }
                 }
+                vm.spend(c.frames, if wanted { ELEMENT * regex.groups() } else { 1 })?;
                 if !wanted {
                     continue;
                 }
@@ -327,9 +332,6 @@ fn preg_match_all(vm: &mut Vm, c: &mut Call) -> NativeResult {
                     for (i, column) in columns.iter_mut().enumerate() {
                         column.push(matches.capture(vm, i, flags));
                     }
-                }
-                if count % 256 == 0 {
-                    vm.reserve_memory(c.frames, 4096)?;
                 }
             }
         }
@@ -453,6 +455,7 @@ fn replace(
                 with.write(vm, c, &regex, &matches, out)?;
                 copied = end;
                 done += 1;
+                vm.spend(c.frames, ELEMENT)?;
                 if out.len() > checked {
                     vm.reserve_memory(c.frames, out.len())?;
                     checked = out.capacity();
@@ -460,6 +463,7 @@ fn replace(
             }
             Ok(None) => break,
             Err(code) => {
+                vm.after_wait(c.frames)?;
                 vm.last_pcre_error = code;
                 return Ok(None);
             }
@@ -620,6 +624,7 @@ fn preg_split(vm: &mut Vm, c: &mut Call) -> NativeResult {
             Ok(Some(span)) => span,
             Ok(None) => break,
             Err(code) => {
+                vm.after_wait(c.frames)?;
                 vm.last_pcre_error = code;
                 let out = array_value(vm, out);
                 vm.heap.release_value(&out);
@@ -636,9 +641,7 @@ fn preg_split(vm: &mut Vm, c: &mut Call) -> NativeResult {
             }
         }
         last = end;
-        if out.len().is_multiple_of(256) {
-            vm.reserve_memory(c.frames, 4096)?;
-        }
+        vm.spend(c.frames, ELEMENT * matches.search.found())?;
     }
     add(vm, &mut out, last, subject.len());
     Ok(array_value(vm, out))
@@ -673,6 +676,7 @@ fn preg_grep(vm: &mut Vm, c: &mut Call) -> NativeResult {
     let mut out = PhpArray::new();
     for (key, v) in entries(vm, id) {
         let subject = text(vm, c, &v)?;
+        vm.spend(c.frames, ELEMENT)?;
         match Matches::new(vm, &regex, &subject, 0).next() {
             Ok(found) => {
                 if found.is_some() != invert {
@@ -680,6 +684,7 @@ fn preg_grep(vm: &mut Vm, c: &mut Call) -> NativeResult {
                 }
             }
             Err(code) => {
+                vm.after_wait(c.frames)?;
                 vm.last_pcre_error = code;
                 break;
             }

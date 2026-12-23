@@ -184,6 +184,16 @@ impl TlsStream {
             });
         }
 
+        if verify == VerifyMode::VerifyCa && ca_file.is_none() {
+            // Anyone can get a certificate from a public authority. Without the host name, one of
+            // those proves nothing. libpq refuses this combination too.
+            // SAFETY: freeing owned `ctx` on error path.
+            unsafe { SSL_CTX_free(ctx) };
+            return Err(TlsError {
+                message: "sslmode=verify-ca needs sslrootcert; use verify-full to trust the system's certificate authorities".to_string(),
+            });
+        }
+
         if matches!(verify, VerifyMode::VerifyCa | VerifyMode::VerifyFull) {
             if let Some(path) = ca_file {
                 let path_str = path.to_str().ok_or_else(|| {

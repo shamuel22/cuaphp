@@ -8,6 +8,7 @@ use crate::heap::{ArrayKey, PhpArray};
 use crate::native::{
     Call, Fail, MAX_NESTING, NativeDecl, NativeResult, TOO_NESTED, array_value, string,
 };
+use crate::search::{find, find_last};
 use crate::value::Value;
 use crate::vm::Vm;
 
@@ -674,27 +675,6 @@ fn str_split(vm: &mut Vm, c: &mut Call) -> NativeResult {
 }
 
 // --- Searching ---
-
-fn find(hay: &[u32], needle: &[u32]) -> Option<usize> {
-    match needle {
-        [] => Some(0),
-        [first, ..] => {
-            let mut at = 0;
-            loop {
-                at += hay[at..].iter().position(|ch| ch == first)?;
-                if hay[at..].starts_with(needle) {
-                    return Some(at);
-                }
-                at += 1;
-            }
-        }
-    }
-}
-
-fn find_last(hay: &[u32], needle: &[u32]) -> Option<usize> {
-    let last = hay.len().checked_sub(needle.len())?;
-    (0..=last).rev().find(|i| hay[*i..].starts_with(needle))
-}
 
 fn fold(text: &mut [u32]) {
     for ch in text {

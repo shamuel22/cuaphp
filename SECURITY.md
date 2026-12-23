@@ -36,7 +36,8 @@ After `0.1.0-rc.1`, the whole repository was audited with AI models (Claude Opus
 
 - **Critical:** none found.
 - **High:** four, all fixed in `0.1.0-rc.2` with regression tests. The [changelog](CHANGELOG.md) describes them.
-- **Medium and low:** open. They are mostly requests that take more time or memory than the budgets allow, and ways around the file allowlist of the restricted profile. Details are published with each fix.
+- **Medium:** 43, all fixed after `0.1.0-rc.2` with regression tests, and not released yet. The [changelog](CHANGELOG.md#unreleased) describes them. **`0.1.0-rc.2` is still vulnerable to them.**
+- **Low:** open. Details are published with each fix.
 
 Until then, do not expose PHPX to clients you do not trust without limits in front of it, and do not use the restricted profile to separate parties that do not trust each other.
 
@@ -46,9 +47,9 @@ Until then, do not expose PHPX to clients you do not trust without limits in fro
 
 | Crate | `unsafe` blocks | Library | What crosses the boundary |
 |---|---:|---|---|
-| `phpx-openssl` | 30 | OpenSSL 3 | One TLS client connection per value. It owns its socket and closes it after OpenSSL has let go of it. TLS 1.2 or later. |
+| `phpx-openssl` | 31 | OpenSSL 3 | One TLS client connection per value. It owns its socket and closes it after OpenSSL has let go of it. TLS 1.2 or later. |
 | `phpx-pdo-sqlite` | 69 | SQLite 3 | One connection per value. Statements never leave a call. Text and blobs are copied in both directions. `fts3_tokenizer()`, which works with raw pointers, is refused. In the restricted profile, a file system layer of our own passes calls on to that of SQLite. |
-| `phpx-pcre2` | 11 | PCRE2 | One compiled pattern per value. Match data never leaves a call. |
+| `phpx-pcre2` | 12 | PCRE2 | One compiled pattern per value. Match data never leaves a call. While it matches, PCRE2 calls back a function of ours that asks whether the time is up. |
 | `phpx-zlib` | 9 | zlib | Nothing: each call takes and returns bytes. |
 | `phpx-os` | 12 | glibc | Numbers, one path that is copied, and the memory allocator. Clocks, limits, and signals. |
 
@@ -61,7 +62,7 @@ The project itself audited these crates before release `0.1.0-rc.1`, apart from 
 
 Known limits:
 
-- A regular expression is limited by `pcre.backtrack_limit` (1,000,000), `pcre.recursion_limit` (100,000), and 64 MiB of match heap, not by the script's time budget. Raising the limits raises the time one call can take.
+- The script's time budget ends a regular expression between two places of the subject at which it tries to match. The time at one place is limited by `pcre.backtrack_limit` (1,000,000), `pcre.recursion_limit` (100,000), and 64 MiB of match heap. Raising the limits raises the time by which a script can exceed its budget.
 - If the operating system refuses memory below `memory_limit`, the process ends at once. In the service, that is a lost worker and a `502`. Keep `--worker-memory` well above `memory_limit`.
 - Memory that these libraries allocate does not count towards `memory_limit`. In the service, the address-space limit of each worker covers it.
 
