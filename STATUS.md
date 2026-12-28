@@ -2,9 +2,9 @@
 
 ## Resume Context
 
-- **Active milestone:** H9, release candidate `0.1.0-rc.5` (**renamed from PHPX to cuaPHP / `cphp`**; 0 critical, 0 high, 0 medium open). A stable `0.1.0` now only needs the 24-hour soak and second-machine verification of the exact `cphp` binary.
-- **Session date:** 2026-12-23
-- **Last verified version:** `0.1.0-rc.5` (`cphp`, 209 workspace tests, differential and HTTP parity with each optimization on and off, 6,752 of 14,069 PHPT tests)
+- **Active milestone:** **H9 Closed — `v0.1.0` Stable** for the declared profile (Linux x86-64 CLI + `cphp serve`; 0 critical, 0 high, 0 medium open; 24-hour soak & second-machine PHP-less build verified). Active `0.2.0` work proceeds on `dev/0.2.0`.
+- **Session date:** 2026-12-28
+- **Last verified version:** `0.1.0` (`cphp`, 209 workspace tests on two Linux machines, differential and HTTP parity with each optimization on and off, 6,752 of 14,069 PHPT tests, 24-hour soak PASS with 12,016,983 requests and 0 failures)
 - **What works (with evidence):**
   - **16 built-in PHP modules (`cphp -m`):** `Core`, `ctype`, `date`, `filter`, `hash`, `json`, `mbstring`, `pcre` (`libpcre2-8`), `PDO`, `pdo_pgsql` (safe-Rust wire v3.0), `pdo_sqlite` (`libsqlite3`), `Reflection`, `session`, `SPL`, `standard`, `zlib` (`libz`).
   - **Engine hooks & modern syntax:** `static function`/`static fn`, casts `(int)`/`(float)`/`(string)`/`(bool)`/`(array)`/`(object)`, bitwise ops (`&`, `|`, `^`, `~`, `<<`, `>>`), `**`, `<=>`, `?:`, `??=`, heredoc/nowdoc, hex/bin/oct/sci numbers, shebang `#!`, `<?=`, `const`, `ob_start`/`ob_get_clean`, `ArrayAccess`, `Countable`, `__toString()`, `JsonSerializable`, `__invoke()`, `IteratorAggregate`.
@@ -24,8 +24,8 @@
   - **H8 optimizations:** code cache, preload, and bootstrap snapshot, off by default (`docs/OPTIMIZATIONS.md`; `tests/h8_optimizations.rs`, `tools/compat/matrix.py`). Benchmarks in `reports/h8-benchmarks.md`: cuaPHP starts faster than PHP but runs code much slower.
 - **Known gaps:** execution speed; Reflection; fibers and property hooks; tokenizer, DOM, cURL, and Phar; multipart uploads; and the gaps listed in `COMPATIBILITY.md`.
 - **Next objectives:**
-  1. Complete the 24-hour soak (`docs/SOAK.md`) and clean second-machine verification of the exact `cphp 0.1.0-rc.5` binary to graduate `0.1.0`.
-  2. Begin `0.2.0` on `dev/0.2.0`: VM performance (CoW strings, `array_shift()`, dispatch, HTTP concurrency), complete `Reflection`, `Fiber`, real `tokenizer`, and Tier 1 ecosystem extensions (`pdo_mysql`, `ext-openssl`, `ext-curl`, `ext-phar`, `ext-zip`, `ext-bcmath`).
+  1. Maintain `0.1.x` security/bugfix releases on `main` as needed.
+  2. Continue `0.2.0` on `dev/0.2.0`: VM performance & HTTP keep-alive (Bloque A), complete `Reflection`, `Fiber`, real `tokenizer`, and Tier 1 ecosystem extensions (`pdo_mysql`, `ext-openssl`, `ext-curl`, `ext-phar`, `ext-zip`, `ext-bcmath`).
 - **Exact reproduction command (from repo root):**
   ```bash
   cargo fmt --all -- --check && \
@@ -41,4 +41,4 @@
 - **Reference PHP CLI:** `PHP 8.5.14 (cli)` · SHA-256 `20b0ccb22d91001b18ce1616d10160ca186d2f435ad09746cfeac0555c25ba86`
 - **php-src commit:** `190cfe4561e2cb241c255bb77e81eb51312faf2b` (tag `php-8.5.14`)
 - **PostgreSQL verified locally:** PostgreSQL `18` (`/usr/lib/postgresql/18/bin/`)
-- **Rust toolchain & candidate build:** `rustc 1.97.1` / `cargo 1.97.1` · `cuaphp 0.1.0-rc.5` (`cphp`, `--release --locked`, core `#![forbid(unsafe_code)]`)
+- **Rust toolchain & release build:** `rustc 1.97.1` / `cargo 1.97.1` · `cuaphp 0.1.0` (`cphp`, `--release --locked`, core `#![forbid(unsafe_code)]`)

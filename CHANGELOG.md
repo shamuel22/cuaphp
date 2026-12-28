@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-28
+
+First stable release of **cuaPHP** (`cphp`) for its declared profile: **PHP 8.5 command-line scripts and the classic supervised HTTP service (`cphp serve`) on Linux x86-64**. No PHP language semantics changed from `0.1.0-rc.5`; this release graduates `0.1.0-rc.5` after completing the full 24-hour soak test and clean PHP-less second-machine verification.
+
+### Verified for Stable (`0.1.0`)
+- **24-hour supervised HTTP soak on clean PHP-less Ubuntu 24.04 (`reports/v0.1.0-soak-24h.json`):** `passed: true`, **0 failures**, **12,016,983 requests** across 3 workers (mixed pages, SQLite transactions, sessions, disconnects, `32M` OOMs, `2s` infinite loops), **1,191 `SIGKILL` worker kills**, **1,194 `SIGHUP` deployments**, **1,193 rollbacks**, exact write integrity (`2,403,463` acknowledged writes present once, `480,222` refused absent, 0 duplicates), bounded memory (**−109 KiB** tree growth / **+24 KiB** supervisor growth over 24 hours; 65.2 MiB cgroup peak, 0 B swap), and clean `SIGTERM` exit 0.
+- **Second-machine clean build (Ubuntu 24.04.5 LTS, no PHP installed):** `cargo fmt`, `cargo clippy -- -D warnings`, **209/209** workspace tests passing in both debug and release, verified zero-`libphp` binary execution under `env -i`.
+- **Compatibility & parity:** **20/20** Stage 4 differential cases, **10/10** Invoice HTTP/PDO parity checks across both `cphp -S` and `cphp serve`, all **7** H8 optimization combinations (`off`, `code-cache`, `preload`, `bootstrap`, `snapshot`, `all`), and **6,752 / 14,069** frozen official PHP 8.5.14 PHPT tests passing.
+- **Security posture:** `#![forbid(unsafe_code)]` in core `src/`, 5 audited FFI boundary crates (`crates/cuaphp-*`), 0 open critical, high, or medium findings from the AI-assisted security audit (`SECURITY.md`; remaining low-severity items deferred to `0.2.0`; no third-party human audit yet).
+
 ## [0.1.0-rc.5] - 2026-12-23
 
 Project identity release before `0.1.0`: **PHPX is now cuaPHP**, with Rust package `cuaphp`, CLI binary `cphp`, and the Hispaniolan cuckoo (*cúa*) mascot. No PHP language semantics changed from `0.1.0-rc.4`.

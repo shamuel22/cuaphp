@@ -4,10 +4,10 @@
 
 | Version | Security fixes |
 |---|---|
-| `0.1.0-rc.5` and later release candidates | The latest one only |
-| `0.1.0-rc.4` and earlier versions | No. `0.1.0-rc.4` preceded the `cuaPHP` (`cphp`) rename, `0.1.0-rc.3` has 2 known medium-severity defects (`str_replace`/`str_ireplace` time budget and `--snapshot` timeout), `0.1.0-rc.2` has 43 medium-severity defects, and `0.1.0-rc.1` also four of high severity |
+| `0.1.x` | Yes (latest `0.1.x` patch release) |
+| `0.1.0-rc.1` – `0.1.0-rc.5` | No. Upgrade to `0.1.0`. (`0.1.0-rc.4` preceded the `cuaPHP` rename, `0.1.0-rc.3` has 2 known medium-severity defects, `0.1.0-rc.2` has 43 medium-severity defects, and `0.1.0-rc.1` also four of high severity) |
 
-cuaPHP `0.1.0-rc.5` (`cphp`, formerly PHPX) is a **release candidate**, not a stable release. It has not completed its 24-hour soak under load on this exact `cphp` binary yet, and no person or company outside the project has audited it. Do not entrust it with production data without your own tests. Its supported profile is stated in [README.md](README.md), and how fixes are made in [docs/SERVICE.md](docs/SERVICE.md#maintenance-policy).
+cuaPHP `0.1.0` (`cphp`, formerly PHPX) is **stable for its declared profile** (Linux x86-64 CLI and `cphp serve`, verified by a 24-hour soak test and second-machine clean build). No person or company outside the project has audited it yet, and low-severity findings remain deferred to `0.2.0`. Evaluate it against your own threat model before exposing it to untrusted traffic. Its supported profile is stated in [README.md](README.md), and how fixes are made in [docs/SERVICE.md](docs/SERVICE.md#maintenance-policy).
 
 ## Reporting a Vulnerability
 
@@ -39,7 +39,7 @@ After `0.1.0-rc.1`, the whole repository was audited with AI models (Claude Opus
 - **Medium:** 43 fixed in `0.1.0-rc.3`, plus two found in the cross-component review fixed in `0.1.0-rc.4` (0 open).
 - **Low:** the highest-impact items (including worker-aborting memory copies, exception-chain formatting, compiled-regex cache caps, PDO DSN exposure, and NUL-prefixed property access) are fixed in `0.1.0-rc.4`; remaining low-severity findings are deferred to `0.2.0`. Details are published with each fix.
 
-Until those are closed and cuaPHP is stable, do not expose it to clients you do not trust without limits in front of it, and do not use the restricted profile to separate parties that do not trust each other.
+Until those low-severity items are closed and an independent third-party audit is completed, place a reverse proxy with rate/size limits in front of `cphp serve` for untrusted clients, and combine the restricted profile with OS-level isolation when separating mutually untrusted tenants.
 
 ## Native Code Audit
 

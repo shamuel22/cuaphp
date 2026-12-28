@@ -43,9 +43,9 @@ Moving the link changes nothing until the signal. A release whose `index.php` (o
 To go back to an earlier version of cuaPHP itself, keep the previous binary. Session files, databases, and code need no conversion between versions, unless the [changelog](../CHANGELOG.md) says so. The code cache of another version is never used.
 
 ```bash
-install -m 755 cphp-0.1.0-rc.5 /usr/local/lib/cuaphp/       # one file per version
-/usr/local/lib/cuaphp/cphp-0.1.0-rc.5 -r 'echo "ok\n";'     # it runs on this machine
-ln -sfn cphp-0.1.0-rc.5 /usr/local/lib/cuaphp/current
+install -m 755 cphp-0.1.0 /usr/local/lib/cuaphp/       # one file per version
+/usr/local/lib/cuaphp/cphp-0.1.0 -r 'echo "ok\n";'     # it runs on this machine
+ln -sfn cphp-0.1.0 /usr/local/lib/cuaphp/current
 systemctl restart cuaphp                                    # drains, then starts the new one
 ```
 

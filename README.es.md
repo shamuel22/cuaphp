@@ -27,10 +27,10 @@
   <a href="#contribuir">Contribuir</a>
 </p>
 
-**cuaPHP `0.1.0-rc.5` (`cphp`) es una versión candidata para un único perfil: scripts de línea de comandos de PHP 8.5 y el servicio HTTP supervisado (`cphp serve`), en Linux x86-64.** Dentro de él, las aplicaciones de PHP sin framework, con sesiones y PDO (SQLite, PostgreSQL), funcionan sin tener PHP instalado. Laravel, Symfony, WordPress y Composer todavía no funcionan, y PHP ejecuta el código más rápido. Todo lo demás que aparece en esta página y no está en ese perfil es un objetivo.
+**cuaPHP `0.1.0` (`cphp`) es una versión estable para un único perfil declarado: scripts de línea de comandos de PHP 8.5 y el servicio HTTP supervisado (`cphp serve`), en Linux x86-64.** Dentro de él, las aplicaciones de PHP sin framework, con sesiones y PDO (SQLite, PostgreSQL), funcionan sin tener PHP instalado. Laravel, Symfony, WordPress y Composer todavía no funcionan, y PHP ejecuta el código más rápido. Todo lo demás que aparece en esta página y no está en ese perfil es un objetivo.
 
 > [!IMPORTANT]
-> **Una versión candidata no es una versión estable.** Supera sus propias pruebas (209 de 209) y 6.752 de las 14.069 pruebas de la suite oficial de PHP que fijamos como corpus. Todavía no ha completado la prueba de carga de 24 horas sobre este binario exacto `cphp` y tiene [hallazgos de seguridad](SECURITY.md) de gravedad baja aplazados a `0.2.0`. Lee [Compatibilidad](COMPATIBILITY.md) y la [guía de migración](docs/MIGRATION.md) (en inglés) antes de depender de ella.
+> **Conoce su alcance antes de depender de ella.** `0.1.0` supera 209 de 209 pruebas propias en dos máquinas Linux (sin PHP instalado), 6.752 de las 14.069 pruebas oficiales congeladas de PHP 8.5.14 y una [prueba de carga de 24 horas](reports/v0.1.0-soak-24h.json) (12.016.983 peticiones, 0 fallos, −109 KiB de variación de memoria). Tiene 0 hallazgos de seguridad críticos, altos o medios abiertos tras nuestra auditoría asistida por IA, hallazgos menores aplazados a `0.2.0` y aún ninguna auditoría externa humana. Lee [Compatibilidad](COMPATIBILITY.md), [Seguridad](SECURITY.md) y la [guía de migración](docs/MIGRATION.md) (en inglés) antes de usarla.
 
 ## Pruébalo
 

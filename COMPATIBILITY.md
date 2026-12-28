@@ -9,10 +9,10 @@ cuaPHP targets observable behavioral parity with pinned official PHP releases. W
 | **PHP Version** | PHP `8.5.14` (CLI SAPI, 64-bit integers, NTS) |
 | **Platform** | Linux `x86_64` |
 | **Execution Path** | Independent Rust runtime (zero Zend / `libphp` in execution path) |
-| **cuaPHP version** | `0.1.0-rc.5` (`cphp`, versioned independently from PHP) |
+| **cuaPHP version** | `0.1.0` (`cphp`, versioned independently from PHP) |
 | **Included** | Command-line scripts. The *Classic Supervised HTTP* service: `cphp serve`, one request at a time per worker process, in the `classic` or `restricted` profile |
 | **Extensions** | Core, ctype, date, filter, hash, json, mbstring, pcre, PDO, pdo_pgsql, pdo_sqlite, Reflection, session, SPL, standard, zlib. Several are partial: see the counts and gaps below |
-| **Status** | Release candidate. Every case of the suites in this repository passes. Not done: the 24-hour soak of the exact `cphp` binary and fixes for the low-severity findings of the [security audit](SECURITY.md#security-audit-of-the-engine) deferred to `0.2.0` |
+| **Status** | **Stable for the declared profile.** Every suite in this repository passes on two Linux x86-64 machines (including a clean PHP-less host), the 24-hour soak passed with 0 failures, and 0 critical/high/medium security findings remain open (remaining low-severity findings of the [security audit](SECURITY.md#security-audit-of-the-engine) are deferred to `0.2.0`) |
 
 **Not included:** other operating systems and architectures, the development server `cphp -S` in production, other databases, ZTS, frameworks, and Composer. They may work, but nobody has verified them.
 
@@ -27,7 +27,7 @@ cuaPHP targets observable behavioral parity with pinned official PHP releases. W
 | The same suites with each optimization and all together | 7 combinations, all pass | `tools/compat/matrix.py` |
 | Official PHPT corpus | 6,752 of 14,069 pass | `tools/compat/phpt_corpus.py` |
 | Runs without PHP | No `libphp`, no `PATH` | CI, step *Verify PHP-less binary execution* |
-| Soak | Passed: 60,153 requests in 5 minutes, not 24 hours | [Report](reports/h9-soak-5min-rc4.json), [how to run it](docs/SOAK.md) |
+| Soak | **Passed: 12,016,983 requests in 24 hours** (0 failures, −109 KiB tree / +24 KiB supervisor memory growth, 1,191 worker kills, 1,194 deploys, 1,193 rollbacks) | [24h Report](reports/v0.1.0-soak-24h.json), [how to run it](docs/SOAK.md) |
 
 ## Consolidated Test Outcome Taxonomy
 

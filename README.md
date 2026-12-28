@@ -27,10 +27,10 @@
   <a href="#contributing">Contributing</a>
 </p>
 
-**cuaPHP `0.1.0-rc.5` (`cphp`) is a release candidate for one profile: PHP 8.5 command-line scripts and the supervised HTTP service (`cphp serve`), on Linux x86-64.** Within it, plain PHP applications with sessions and PDO (SQLite, PostgreSQL) run without any PHP installed. Laravel, Symfony, WordPress, and Composer do not run yet, and PHP is faster at running code. Everything else on this page that is not in that profile is a goal.
+**cuaPHP `0.1.0` (`cphp`) is a stable release for one declared profile: PHP 8.5 command-line scripts and the supervised HTTP service (`cphp serve`), on Linux x86-64.** Within it, plain PHP applications with sessions and PDO (SQLite, PostgreSQL) run without any PHP installed. Laravel, Symfony, WordPress, and Composer do not run yet, and PHP is faster at running code. Everything else on this page that is not in that profile is a goal.
 
 > [!IMPORTANT]
-> **A candidate is not a stable release.** It passes its own tests (209 of 209) and 6,752 of the 14,069 tests of PHP's official suite that we froze as a corpus. It has not yet completed the 24-hour load test on this exact `cphp` binary, and has open low-severity [security findings](SECURITY.md) deferred to `0.2.0`. Read [Compatibility](COMPATIBILITY.md) and the [migration guide](docs/MIGRATION.md) before you rely on it.
+> **Know the scope before you rely on it.** `0.1.0` passes 209 of 209 workspace tests on two Linux machines (without PHP installed), 6,752 of 14,069 frozen official PHP 8.5.14 PHPT tests, and a [24-hour soak test](reports/v0.1.0-soak-24h.json) (12,016,983 requests, 0 failures, −109 KiB memory growth). It has 0 open critical/high/medium security findings from our AI-assisted audit, remaining low-severity items deferred to `0.2.0`, and no outside human security audit yet. Read [Compatibility](COMPATIBILITY.md), [Security](SECURITY.md), and the [migration guide](docs/MIGRATION.md) first.
 
 ## Try it
 

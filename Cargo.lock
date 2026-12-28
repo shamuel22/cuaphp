@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "cuaphp"
-version = "0.1.0-rc.5"
+version = "0.1.0"
 dependencies = [
  "cuaphp-openssl",
  "cuaphp-os",
@@ -15,20 +15,20 @@ dependencies = [
 
 [[package]]
 name = "cuaphp-openssl"
-version = "0.1.0-rc.5"
+version = "0.1.0"
 
 [[package]]
 name = "cuaphp-os"
-version = "0.1.0-rc.5"
+version = "0.1.0"
 
 [[package]]
 name = "cuaphp-pcre2"
-version = "0.1.0-rc.5"
+version = "0.1.0"
 
 [[package]]
 name = "cuaphp-pdo-sqlite"
-version = "0.1.0-rc.5"
+version = "0.1.0"
 
 [[package]]
 name = "cuaphp-zlib"
-version = "0.1.0-rc.5"
+version = "0.1.0"
